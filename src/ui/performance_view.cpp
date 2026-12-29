@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "../core/format.h"
+#include "themed_menu.h"
 
 namespace {
 
@@ -347,6 +348,144 @@ void perfs_draw_mini(Canvas& c, const Theme& th, RECT r, const float* hist, doub
     perfs_plot(c, bg, inner, s, true);
     s.fill = false;
     perfs_plot(c, bg, inner, s, false);
+    c.clear_clip();
+}
+
+// ---- CPU graph display modes (shared by paint, right-click menu and harness)
+constexpr int kPerfCpuMenuOverall = 1;
+constexpr int kPerfCpuMenuGrid = 2;
+constexpr int kPerfCpuMenuCoreBase = 100;
+
+int perfs_cpu_core_count(const platform::PerformanceData& p)
+{
+    return std::max(0, std::min(platform::PerformanceData::kMaxCoreHistory,
+                                 static_cast<int>(p.per_core_percent.size())));
+}
+
+void perfs_cpu_grid_dims(int n, int& cols, int& rows)
+{
+    if (n <= 4)
+        cols = 2;
+    else if (n <= 9)
+        cols = 3;
+    else if (n <= 16)
+        cols = 4;
+    else if (n <= 36)
+        cols = 6;
+    else
+        cols = 8;
+    if (n < 1)
+        n = 1;
+    rows = (n + cols - 1) / cols;
+}
+
+std::vector<ThemedMenuSpec> perfs_cpu_menu_specs(const platform::PerformanceData& p, int mode, int core_index)
+{
+    const int count = perfs_cpu_core_count(p);
+    std::vector<ThemedMenuSpec> specs;
+    specs.emplace_back(L"Overall utilization", kPerfCpuMenuOverall, false, mode == 0, true);
+    specs.emplace_back(L"Logical processors (grid)", kPerfCpuMenuGrid, false, mode == 1 && count > 0, count > 0);
+    specs.emplace_back(L"", 0, true);
+    std::vector<ThemedMenuSpec> sub;
+    if (count <= 0) {
+        sub.emplace_back(L"Per-processor data unavailable (\u2014)", 0, false, false, false);
+    } else {
+        for (int i = 0; i < count; ++i)
+            sub.emplace_back(L"CPU " + std::to_wstring(i), kPerfCpuMenuCoreBase + i, false,
+                             mode == 2 && core_index == i, true);
+    }
+    ThemedMenuSpec single;
+    single.text = L"Single logical processor";
+    single.enabled = count > 0;
+    single.submenu = std::move(sub);
+    specs.push_back(std::move(single));
+    return specs;
+}
+
+void perfs_cpu_menu_apply(MainWindow& w, int id)
+{
+    core::Settings& cfg = w.settings();
+    const int count = perfs_cpu_core_count(w.perf());
+    if (id == kPerfCpuMenuOverall) {
+        cfg.perf_cpu_mode = 0;
+        w.persist_settings();
+    } else if (id == kPerfCpuMenuGrid) {
+        if (count > 0) {
+            cfg.perf_cpu_mode = 1;
+            w.persist_settings();
+        }
+    } else if (id >= kPerfCpuMenuCoreBase && id < kPerfCpuMenuCoreBase + platform::PerformanceData::kMaxCoreHistory) {
+        const int idx = id - kPerfCpuMenuCoreBase;
+        if (idx < count) {
+            cfg.perf_cpu_mode = 2;
+            cfg.perf_cpu_core = idx;
+            w.persist_settings();
+        }
+    }
+    if (w.hwnd())
+        InvalidateRect(w.hwnd(), nullptr, FALSE);
+}
+
+void perfs_draw_cpu_unavailable(Canvas& c, const Theme& th, const UiFonts& fonts, RECT area)
+{
+    const COLORREF gbg = blend_color(th.card, th.bg, 0.55);
+    const COLORREF gedge = blend_color(th.card, th.border, 0.9);
+    c.boxed(area.left, area.top, area.right, area.bottom, c.s(6), gbg, gedge);
+    const int cy = (area.top + area.bottom) / 2;
+    c.text(fonts.body_strong, L"Per-processor data unavailable",
+           RECT{ area.left + c.s(16), cy - c.s(22), area.right - c.s(16), cy - c.s(2) },
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+    c.text(fonts.small, L"\u2014", RECT{ area.left + c.s(16), cy, area.right - c.s(16), cy + c.s(20) },
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
+}
+
+void perfs_draw_cpu_grid(Canvas& c, const Theme& th, const UiFonts& fonts, RECT area,
+                         const platform::PerformanceData& p, POINT mouse)
+{
+    const int n = perfs_cpu_core_count(p);
+    if (n <= 0) {
+        perfs_draw_cpu_unavailable(c, th, fonts, area);
+        return;
+    }
+    int cols = 4, rows = 1;
+    perfs_cpu_grid_dims(n, cols, rows);
+    const int gap = c.s(6);
+    const int avail_w = std::max(1, static_cast<int>(area.right - area.left));
+    const int avail_h = std::max(1, static_cast<int>(area.bottom - area.top));
+    const int tile_w = std::max(1, (avail_w - gap * (cols - 1)) / cols);
+    const int tile_h = std::max(1, (avail_h - gap * (rows - 1)) / rows);
+    c.set_clip(area.left, area.top, area.right, area.bottom);
+    for (int i = 0; i < n && i < platform::PerformanceData::kMaxCoreHistory; ++i) {
+        const int col = i % cols;
+        const int row = i / cols;
+        const RECT tile{ area.left + col * (tile_w + gap), area.top + row * (tile_h + gap),
+                         area.left + col * (tile_w + gap) + tile_w, area.top + row * (tile_h + gap) + tile_h };
+        if (tile.bottom <= area.top || tile.top >= area.bottom)
+            continue;
+        const bool hover = rect_contains(tile, mouse);
+        const COLORREF fill = hover ? style_hover_card(th) : blend_color(th.card, th.bg, 0.30);
+        const COLORREF edge = hover ? blend_color(th.border, th.accent, 0.65) : th.border;
+        c.boxed(tile.left, tile.top, tile.right, tile.bottom, c.s(6), fill, edge);
+        const int pad = c.s(5);
+        const int hdr_top = tile.top + c.s(3);
+        const int hdr_bottom = hdr_top + c.s(16);
+        const std::wstring label = L"CPU " + std::to_wstring(i);
+        const bool show_pct = tile_w >= c.s(96) && tile_h >= c.s(48);
+        c.text(fonts.small_strong, label,
+               RECT{ tile.left + pad, hdr_top, tile.right - pad, hdr_bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+        if (show_pct) {
+            const double pct = i < static_cast<int>(p.per_core_percent.size())
+                                   ? p.per_core_percent[static_cast<size_t>(i)]
+                                   : 0.0;
+            c.text(fonts.small, core::format_percent(pct, 0),
+                   RECT{ tile.left + pad + c.s(44), hdr_top, tile.right - pad, hdr_bottom },
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
+        }
+        const RECT mini{ tile.left + pad, hdr_bottom + c.s(2), tile.right - pad, tile.bottom - c.s(4) };
+        if (mini.right - mini.left >= c.s(8) && mini.bottom - mini.top >= c.s(8))
+            perfs_draw_mini(c, th, mini, p.per_core_hist[i], 100.0, th.accent, fill);
+    }
     c.clear_clip();
 }
 
@@ -762,12 +901,33 @@ void MainWindow::paint_performance(Canvas& c)
         const int stats_h = perfs_stats_height(cols, row_h, s(10));
         const int stats_top = content_bottom - stats_h;
         c.fill_rect(inner_l, stats_top, inner_r, stats_top + 1, th.border);
-        PerfsGraphStyle style;
-        style.unit = L"% Utilization";
-        style.max_label = L"100%";
         const RECT graph_rect{ inner_l, content_top, inner_r, stats_top - s(12) };
-        perfs_draw_graph(c, th, fonts_, graph_rect,
-                         { PerfsSeries{ p.cpu_hist, 100.0, th.accent, true, static_cast<double>(s(2)) } }, style);
+        st.cpu_graph_rect = graph_rect;
+        const int cpu_mode = settings_.perf_cpu_mode;
+        if (cpu_mode == 1) {
+            perfs_draw_cpu_grid(c, th, fonts_, graph_rect, p, mouse_pos());
+        } else if (cpu_mode == 2) {
+            const int count = perfs_cpu_core_count(p);
+            if (count <= 0) {
+                perfs_draw_cpu_unavailable(c, th, fonts_, graph_rect);
+            } else {
+                const int ci = std::max(0, std::min(count - 1, settings_.perf_cpu_core));
+                PerfsGraphStyle style;
+                style.unit = L"CPU " + std::to_wstring(ci) + L" % Utilization";
+                style.max_label = L"100%";
+                perfs_draw_graph(c, th, fonts_, graph_rect,
+                                 { PerfsSeries{ p.per_core_hist[ci], 100.0, th.accent, true,
+                                                static_cast<double>(s(2)) } },
+                                 style);
+            }
+        } else {
+            PerfsGraphStyle style;
+            style.unit = L"% Utilization";
+            style.max_label = L"100%";
+            perfs_draw_graph(c, th, fonts_, graph_rect,
+                             { PerfsSeries{ p.cpu_hist, 100.0, th.accent, true, static_cast<double>(s(2)) } },
+                             style);
+        }
         perfs_draw_stats(c, th, fonts_, RECT{ inner_l, stats_top + s(10), inner_r, stats_top + stats_h }, cols,
                          row_h, s(20));
         break;
@@ -1081,9 +1241,25 @@ void MainWindow::paint_performance(Canvas& c)
 
 bool MainWindow::mouse_performance_down(POINT pt, bool right_button)
 {
-    if (right_button)
-        return false;
     auto& st = performance_view_;
+    if (right_button) {
+        perfs_build(*this, st);
+        if (st.selected_kind != 0)
+            return false;
+        const RECT target = st.cpu_graph_rect;
+        if (target.right <= target.left || !rect_contains(target, pt))
+            return false;
+        if (hwnd_) {
+            POINT sp = pt;
+            ClientToScreen(hwnd_, &sp);
+            const std::vector<ThemedMenuSpec> specs =
+                perfs_cpu_menu_specs(perf_data_, settings_.perf_cpu_mode, settings_.perf_cpu_core);
+            const int cmd = show_themed_menu(hwnd_, theme_, fonts_, dpi_, sp, specs);
+            if (cmd != 0)
+                perfs_cpu_menu_apply(*this, cmd);
+        }
+        return true;
+    }
     perfs_build(*this, st);
     if (!rect_contains(st.list_rect, pt))
         return false;

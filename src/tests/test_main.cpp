@@ -7,13 +7,21 @@
 
 #include "../app_version.h"
 #include "../core/alerts.h"
+#include "../core/file_lock.h"
 #include "../core/filter.h"
 #include "../core/format.h"
 #include "../core/history.h"
+#include "../core/icon_cache.h"
+#include "../core/probalance.h"
 #include "../core/process_model.h"
+#include "../core/process_tree.h"
+#include "../core/rule_engine.h"
+#include "../core/rules.h"
 #include "../core/settings.h"
+#include "../core/taskmgr_cli.h"
 #include "../core/update.h"
 #include "../platform/cleaner_bridge.h"
+#include "../platform/file_lock.h"
 #include "../platform/performance.h"
 #include "../platform/process_actions.h"
 #include "../platform/sampler.h"
@@ -58,7 +66,7 @@ static core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* n
 static void test_identity_and_dev()
 {
     // Version single source.
-    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.1.4");
+    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.0");
 
     // DEV exe name detection.
     CHECK(ltm_exe_name_is_dev(L"C:\\Apps\\LightTaskMgr-DEV.exe"));
@@ -743,6 +751,14 @@ static void test_dev_walls()
     CHECK(!du.ok && du.message == L"Blocked in DEV sandbox");
     const ActionResult rt = action_run_task(L"cmd.exe", false);
     CHECK(!rt.ok && rt.message == L"Blocked in DEV sandbox");
+    const ActionResult rs = action_restart_process(999999, L"C:\\Fake\\app.exe");
+    CHECK(!rs.ok && rs.message == L"Blocked in DEV sandbox");
+    const ActionResult af = action_set_affinity(999999, 0x3);
+    CHECK(!af.ok && af.message == L"Blocked in DEV sandbox");
+    const ActionResult st = action_smart_trim(999999);
+    CHECK(!st.ok && st.message == L"Blocked in DEV sandbox");
+    const ActionResult ch = file_lock_close_handle(999999, 0x10, L"File");
+    CHECK(!ch.ok && ch.message == L"Blocked in DEV sandbox");
 
     const ActionResult sv1 = platform::service_start(L"ltm_nonexistent_test_service");
     CHECK(!sv1.ok && sv1.message == L"Blocked in DEV sandbox");
@@ -916,11 +932,645 @@ static void test_live_samplers()
     CHECK(perf.cpu_percent >= 0.0 && perf.cpu_percent <= 100.0);
     CHECK(perf.cpu_hist[0] >= 0.0f && perf.cpu_hist[0] <= 100.0f);
     CHECK(perf.mem_hist[0] > 0.0f && perf.mem_hist[0] <= 100.0f);
+    // LightCleaner fresh launches from LightTaskMgr request the tray/minimized mode.
+    {
+        const CleanerLaunchSpec spec = cleaner_launch_spec();
+        CHECK(spec.parameters == L"--minimized");
+        CHECK(spec.show_command == SW_SHOWMINNOACTIVE);
+    }
     CHECK(perf.per_core_percent.size() == static_cast<size_t>(perf.logical));
+    {
+        const size_t tracked = std::min<size_t>(perf.per_core_percent.size(),
+                                                static_cast<size_t>(platform::PerformanceData::kMaxCoreHistory));
+        bool hist_ok = true;
+        for (size_t i = 0; i < tracked; ++i) {
+            if (perf.per_core_hist[i][0] < 0.0f || perf.per_core_hist[i][0] > 100.0f)
+                hist_ok = false;
+        }
+        CHECK(hist_ok);
+    }
     CHECK(!perf.cpu_model.empty());
     CHECK(perf.virtualization_text == L"\u2014");
     perf_sampler.reset();
     CHECK(perf.mem_hist[59] == 0.0f);
+}
+
+static core::ProcessInfo make_tree_proc(uint32_t pid, uint32_t ppid, const wchar_t* name, double cpu,
+                                        uint64_t mem_mb, uint32_t flags)
+{
+    core::ProcessInfo p = make_proc(pid, ppid, name);
+    p.cpu_percent = cpu;
+    p.working_set = mem_mb * 1024ULL * 1024ULL;
+    p.disk_read_bps = 1000;
+    p.disk_write_bps = 500;
+    p.net_sent_bps = 10;
+    p.net_recv_bps = 20;
+    p.net_known = true;
+    p.gpu_percent = 1.0;
+    p.flags = flags;
+    p.priority_class = 0x20;
+    return p;
+}
+
+static std::vector<uint32_t> tree_pids(const core::ProcessTree& tree)
+{
+    std::vector<uint32_t> out;
+    for (const core::TreeRow& r : tree.rows)
+        out.push_back(tree.nodes[static_cast<size_t>(r.node)].pid);
+    return out;
+}
+
+static void test_process_tree()
+{
+    core::Snapshot s;
+    s.processes.push_back(make_tree_proc(1, 0, L"root.exe", 1.0, 10, 0));
+    s.processes.push_back(make_tree_proc(2, 1, L"child.exe", 2.0, 20, core::ProcessFlags::Efficient));
+    s.processes.push_back(make_tree_proc(3, 2, L"grand.exe", 3.0, 30, 0));
+    s.processes.push_back(make_tree_proc(4, 1, L"other.exe", 5.0, 40, core::ProcessFlags::Suspended));
+    s.processes.push_back(make_tree_proc(5, 999, L"orphan.exe", 1.0, 5, 0));
+    s.processes.push_back(make_tree_proc(6, 5, L"orphanchild.exe", 1.0, 6, 0));
+    s.processes.push_back(make_tree_proc(7, 8, L"cycleA.exe", 1.0, 7, 0));
+    s.processes.push_back(make_tree_proc(8, 7, L"cycleB.exe", 1.0, 8, 0));
+    s.processes.push_back(make_tree_proc(9, 9, L"self.exe", 1.0, 9, 0));
+
+    core::ProcessTree tree;
+    core::build_process_tree(s, {}, tree);
+    CHECK(tree.nodes.size() == 9);
+    CHECK(tree.rows.size() == 9); // cycle-safe: every node is reachable
+    // Aggregates: root 1 owns 1,2,3,4 (cpu 11, mem 100, count 4).
+    const core::TreeNode& n1 = tree.nodes[0];
+    CHECK(n1.subtree_count == 4);
+    CHECK(n1.aggregate.process_count == 4);
+    CHECK(n1.aggregate.mem_bytes == 100ULL * 1024ULL * 1024ULL);
+    CHECK(n1.aggregate.cpu_percent > 10.99 && n1.aggregate.cpu_percent < 11.01);
+    CHECK(n1.aggregate.disk_read_bps == 4000 && n1.aggregate.disk_write_bps == 2000);
+    CHECK(n1.aggregate.net_sent_bps == 40 && n1.aggregate.net_recv_bps == 80);
+    CHECK(n1.aggregate.gpu_percent > 3.99 && n1.aggregate.gpu_percent < 4.01);
+    CHECK((n1.status_flags & core::ProcessFlags::Efficient) != 0);
+    CHECK((n1.status_flags & core::ProcessFlags::Suspended) != 0);
+    CHECK(tree.nodes[2].depth == 2 && tree.nodes[3].depth == 1);
+    CHECK(tree.nodes[0].has_children && !tree.nodes[2].has_children);
+
+    // Subtree counts (root included) and missing root.
+    CHECK(core::process_tree_count(s, 1) == 4);
+    CHECK(core::process_tree_count(s, 2) == 2);
+    CHECK(core::process_tree_count(s, 5) == 2);
+    CHECK(core::process_tree_count(s, 999) == 0);
+
+    // Filter keeps matching nodes plus ancestors; unrelated branches drop.
+    std::vector<bool> match(s.processes.size(), false);
+    match[2] = true; // pid 3
+    core::build_process_tree(s, match, tree);
+    CHECK((tree_pids(tree) == std::vector<uint32_t>{ 1, 2, 3 }));
+    CHECK(tree.rows.size() == 3 && tree.rows[0].depth == 0 && tree.rows[1].depth == 1 && tree.rows[2].depth == 2);
+    match.assign(s.processes.size(), false);
+    match[3] = true; // pid 4
+    core::build_process_tree(s, match, tree);
+    CHECK((tree_pids(tree) == std::vector<uint32_t>{ 1, 4 }));
+    CHECK(tree.rows.size() == 2 && tree.rows[1].depth == 1);
+
+    // Sorting reorders siblings by the table key (CPU desc -> pid 4 before pid 2).
+    core::build_process_tree(s, {}, tree);
+    core::sort_process_tree(tree, s, core::ProcessSortKey::Cpu, true);
+    std::vector<uint32_t> pids = tree_pids(tree);
+    CHECK(pids.size() == 9 && pids[0] == 1 && pids[1] == 4 && pids[2] == 2 && pids[3] == 3);
+}
+
+static void test_file_lock_core()
+{
+    CHECK(core::file_lock_normalize_path(L"  \"C:/Program Files/App/\"  ") == L"c:\\program files\\app");
+    CHECK(core::file_lock_normalize_path(L"\\\\?\\C:\\Windows\\System32\\drivers\\etc\\hosts") ==
+          L"c:\\windows\\system32\\drivers\\etc\\hosts");
+    CHECK(core::file_lock_normalize_path(L"\\\\?\\UNC\\server\\share\\file.txt") == L"\\\\server\\share\\file.txt");
+    CHECK(core::file_lock_normalize_path(L"C:\\") == L"c:\\");
+    CHECK(core::file_lock_normalize_path(L"C:\\\\Windows\\\\notepad.exe") == L"c:\\windows\\notepad.exe");
+    CHECK(core::file_lock_display_path(L"\"C:/Program Files/App/\"") == L"C:\\Program Files\\App");
+    CHECK(core::file_lock_paths_equal(L"C:/Data/File.TXT", L"c:\\data\\file.txt"));
+    CHECK(!core::file_lock_paths_equal(L"C:\\data\\a.txt", L"C:\\data\\b.txt"));
+
+    CHECK(core::file_lock_object_matches(L"C:\\Data\\File.TXT", L"c:\\data\\file.txt", false));
+    CHECK(!core::file_lock_object_matches(L"C:\\Data\\file.txt.bak", L"C:\\Data\\file.txt", false));
+    CHECK(core::file_lock_object_matches(L"C:\\Data\\Sub\\child.txt", L"C:\\Data", true));
+    CHECK(!core::file_lock_object_matches(L"C:\\Data2\\child.txt", L"C:\\Data", true));
+    CHECK(!core::file_lock_object_matches(L"C:\\Data\\Sub\\child.txt", L"C:\\Data", false));
+
+    std::vector<core::FileLockEntry> entries;
+    core::FileLockEntry a;
+    a.pid = 10;
+    a.name = L"edge.exe";
+    a.display_name = L"Zeta";
+    a.handle_type = L"File";
+    a.can_close = false;
+    entries.push_back(a);
+    core::FileLockEntry b;
+    b.pid = 20;
+    b.name = L"alpha.exe";
+    b.display_name = L"alpha";
+    b.handle_type = L"Section";
+    b.can_close = true;
+    b.handle_value = 42;
+    entries.push_back(b);
+    core::FileLockEntry c = a;
+    c.handle_type = L"Section";
+    c.can_close = true;
+    c.handle_value = 77;
+    entries.push_back(c);
+    core::FileLockEntry d = b;
+    d.handle_type = L"File";
+    entries.push_back(d);
+    core::FileLockEntry z;
+    z.pid = 0;
+    z.name = L"ignored.exe";
+    entries.push_back(z);
+    core::file_lock_dedupe_sort(entries, 10);
+    CHECK(entries.size() == 2);
+    CHECK(entries[0].pid == 20 && entries[0].display_name == L"alpha");
+    CHECK(entries[0].can_close && entries[0].handle_value == 42);
+    CHECK(entries[0].handle_type == L"File, Section");
+    CHECK(entries[1].pid == 10 && entries[1].display_name == L"Zeta");
+    CHECK(entries[1].can_close && entries[1].handle_value == 77);
+    CHECK(entries[1].handle_type == L"File, Section");
+    core::file_lock_dedupe_sort(entries, 1);
+    CHECK(entries.size() == 1);
+}
+
+static core::Rule make_rule(uint64_t id, const wchar_t* match)
+{
+    core::Rule r;
+    r.id = id;
+    r.match = match;
+    return r;
+}
+
+static void test_rules_core()
+{
+    CHECK(core::rule_wildcard_match(L"msedge*", L"MSEDGE.EXE"));
+    CHECK(core::rule_wildcard_match(L"*.exe", L"notepad.exe"));
+    CHECK(core::rule_wildcard_match(L"a?c", L"abc"));
+    CHECK(!core::rule_wildcard_match(L"a?c", L"ac"));
+    CHECK(!core::rule_wildcard_match(L"", L"anything"));
+    CHECK(core::rule_wildcard_match(L"*", L"x"));
+    CHECK(core::rule_wildcard_match(L"C:\\Program Files\\*\\app.exe", L"c:\\program files\\test\\app.exe"));
+    CHECK(!core::rule_wildcard_match(L"C:\\Program Files\\*\\app.exe", L"c:\\other\\app.exe"));
+
+    core::ProcessInfo p = make_proc(50, 0, L"msedge.exe");
+    p.path = L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    core::Rule exe_rule = make_rule(1, L"msedge.exe");
+    CHECK(core::rule_matches(exe_rule, p));
+    core::Rule path_rule = make_rule(2, L"*\\Edge\\Application\\*.exe");
+    CHECK(!core::rule_matches(path_rule, p));
+    path_rule.match_path = true;
+    CHECK(core::rule_matches(path_rule, p));
+    CHECK(!core::rule_matches(make_rule(3, L"chrome.exe"), p));
+
+    core::Rule full;
+    full.id = 7;
+    full.enabled = false;
+    full.match = L"C:\\a;b\\*.exe";
+    full.match_path = true;
+    full.priority_class = 0x80;
+    full.affinity_mask = 0xFF;
+    full.efficiency = 1;
+    full.watchdog_enabled = true;
+    full.cpu_threshold = 85;
+    full.duration_s = 7;
+    full.watchdog_action = core::RuleWatchAction::SmartTrim;
+    core::Rule second = make_rule(9, L"spotify.exe");
+    second.priority_class = 0x4000;
+    second.efficiency = 0;
+    const std::wstring text = core::rules_serialize({ full, second });
+    std::vector<core::Rule> parsed;
+    CHECK(core::rules_parse(text, parsed));
+    CHECK(parsed.size() == 2);
+    if (parsed.size() == 2) {
+        CHECK(parsed[0].id == 7 && !parsed[0].enabled && parsed[0].match_path);
+        CHECK(parsed[0].match == L"C:\\a;b\\*.exe");
+        CHECK(parsed[0].priority_class == 0x80 && parsed[0].affinity_mask == 0xFF);
+        CHECK(parsed[0].efficiency == 1 && parsed[0].watchdog_enabled);
+        CHECK(parsed[0].cpu_threshold == 85 && parsed[0].duration_s == 7);
+        CHECK(parsed[0].watchdog_action == core::RuleWatchAction::SmartTrim);
+        CHECK(parsed[1].id == 9 && parsed[1].priority_class == 0x4000 && parsed[1].efficiency == 0);
+        CHECK(parsed[1].watchdog_action == core::RuleWatchAction::LowerPriority);
+    }
+    std::vector<core::Rule> bad;
+    CHECK(!core::rules_parse(L"1;1;only_three_fields", bad));
+    CHECK(core::rules_next_id(parsed) == 10);
+    CHECK(core::rules_next_id({}) == 1);
+
+    const std::wstring summary = core::rule_summary(full);
+    CHECK(contains(summary, L"Path C:\\a;b\\*.exe"));
+    CHECK(contains(summary, L"Priority High"));
+    CHECK(contains(summary, L"CPU affinity 0xFF"));
+    CHECK(contains(summary, L"Efficiency mode on"));
+    CHECK(contains(summary, L"CPU \u2265 85% for 7 s"));
+    CHECK(contains(summary, L"SmartTrim memory"));
+
+    core::Snapshot snap;
+    snap.processes.push_back(p);
+    CHECK(core::rule_match_status(exe_rule, snap) == L"Matches 1 process: msedge.exe");
+    CHECK(core::rule_match_status(make_rule(4, L"chrome.exe"), snap) == L"No running process matches");
+    core::Rule disabled = exe_rule;
+    disabled.enabled = false;
+    CHECK(core::rule_match_status(disabled, snap) == L"Disabled");
+
+    // Settings round-trip for ProBalance/tree/rule/CPU-mode/window fields.
+    core::Settings cfg;
+    cfg.probalance_enabled = true;
+    cfg.probalance_threshold = 85;
+    cfg.process_tree_mode = true;
+    cfg.process_tree_expand_set = true;
+    cfg.process_tree_expanded = L"4,500,3000";
+    cfg.perf_cpu_mode = 2;
+    cfg.perf_cpu_core = 5;
+    cfg.window_x = 120;
+    cfg.window_y = 80;
+    cfg.window_w = 1400;
+    cfg.window_h = 900;
+    cfg.window_position_set = true;
+    cfg.window_maximized = true;
+    cfg.rules = { full, second };
+    const std::wstring ini = core::settings_serialize(cfg);
+    core::Settings back;
+    CHECK(core::settings_parse(ini, back));
+    CHECK(back.probalance_enabled && back.probalance_threshold == 85);
+    CHECK(back.process_tree_mode && back.process_tree_expand_set);
+    CHECK(back.process_tree_expanded == L"4,500,3000");
+    CHECK(back.perf_cpu_mode == 2 && back.perf_cpu_core == 5);
+    CHECK(back.window_x == 120 && back.window_y == 80 && back.window_w == 1400 && back.window_h == 900);
+    CHECK(back.window_position_set && back.window_maximized);
+    CHECK(back.rules.size() == 2);
+    if (back.rules.size() == 2) {
+        CHECK(back.rules[0].match == L"C:\\a;b\\*.exe" && back.rules[0].watchdog_action == core::RuleWatchAction::SmartTrim);
+        CHECK(back.rules[1].match == L"spotify.exe" && back.rules[1].priority_class == 0x4000);
+    }
+    core::Settings def;
+    CHECK(def.probalance_enabled == false); // conservative default OFF
+    CHECK(def.perf_cpu_mode == 0 && def.window_h == core::kDefaultWindowH);
+    CHECK(core::kDefaultWindowH > 760); // taller default shows the GPU resource card
+
+    // Window placement validation: off-screen rects are pulled inside the
+    // work area, oversized sizes shrink, unset positions are centered, and a
+    // valid rect is preserved (including negative multi-monitor coordinates).
+    core::WindowPlacement wp_ts;
+    wp_ts.w = 1200;
+    wp_ts.h = 800;
+    wp_ts.position_set = true;
+    wp_ts.x = 5000;
+    wp_ts.y = -5000;
+    core::WindowPlacement c1 = core::clamp_window_placement(wp_ts, 0, 0, 1920, 1040);
+    CHECK(c1.x == 720 && c1.y == 0 && c1.w == 1200 && c1.h == 800);
+    wp_ts.w = 4000;
+    wp_ts.h = 3000;
+    core::WindowPlacement c2 = core::clamp_window_placement(wp_ts, 0, 0, 1920, 1040);
+    CHECK(c2.w == 1920 && c2.h == 1040 && c2.x == 0 && c2.y == 0);
+    core::WindowPlacement centered;
+    centered.position_set = false;
+    centered.w = 1200;
+    centered.h = 800;
+    core::WindowPlacement c3 = core::clamp_window_placement(centered, 0, 0, 1920, 1040);
+    CHECK(c3.position_set && c3.x == 360 && c3.y == 120);
+    core::WindowPlacement left_mon;
+    left_mon.position_set = true;
+    left_mon.x = -1500;
+    left_mon.y = 40;
+    left_mon.w = 1200;
+    left_mon.h = 800;
+    core::WindowPlacement c4 = core::clamp_window_placement(left_mon, -1920, 0, 0, 1040);
+    CHECK(c4.x == -1500 && c4.y == 40 && c4.w == 1200 && c4.h == 800);
+    core::WindowPlacement tiny = core::clamp_window_placement(centered, 0, 0, 800, 500);
+    CHECK(tiny.w == 800 && tiny.h == 500 && tiny.x == 0 && tiny.y == 0);
+    core::Settings bad_cfg;
+    CHECK(!core::settings_parse(L"rules=not-valid-data", bad_cfg));
+    CHECK(bad_cfg.rules.empty());
+    core::Settings bad_thr;
+    CHECK(!core::settings_parse(L"probalance_threshold=5", bad_thr));
+    CHECK(bad_thr.probalance_threshold == 70);
+}
+
+static void test_rule_engine()
+{
+    core::Snapshot snap;
+    core::ProcessInfo app = make_proc(100, 0, L"app.exe");
+    app.start_time_ms = 1000;
+    app.priority_class = 0x20;
+    app.cpu_percent = 10.0;
+    core::ProcessInfo hot1 = make_proc(101, 0, L"hot.exe");
+    hot1.start_time_ms = 2000;
+    hot1.priority_class = 0x20;
+    hot1.cpu_percent = 80.0;
+    core::ProcessInfo hot2 = make_proc(102, 0, L"hot.exe");
+    hot2.start_time_ms = 3000;
+    hot2.priority_class = 0x20;
+    hot2.cpu_percent = 90.0;
+    snap.processes = { app, hot1, hot2 };
+
+    core::Rule r = make_rule(1, L"app.exe");
+    r.priority_class = 0x4000;
+    r.affinity_mask = 0x3;
+    r.efficiency = 1;
+    core::RuleEngine eng;
+    auto acts = eng.tick(1000, snap, { r });
+    CHECK(acts.size() == 3);
+    int prio = 0, aff = 0, eco = 0;
+    for (const auto& a : acts) {
+        if (a.kind == core::RuleActionKind::SetPriority && a.priority_class == 0x4000)
+            ++prio;
+        if (a.kind == core::RuleActionKind::SetAffinity && a.affinity_mask == 0x3)
+            ++aff;
+        if (a.kind == core::RuleActionKind::Efficiency && a.efficiency_enable)
+            ++eco;
+    }
+    CHECK(prio == 1 && aff == 1 && eco == 1);
+    CHECK(eng.tick(2000, snap, { r }).empty()); // applied once per process instance
+    // A reused PID with a new start time gets the rule again.
+    snap.processes[0].start_time_ms = 9999;
+    CHECK(!eng.tick(3000, snap, { r }).empty());
+    // Access denied -> notice once per rule+kind.
+    core::RuleAction failed = acts[0];
+    eng.on_result(failed, false);
+    eng.on_result(failed, false);
+    const std::wstring notice = eng.take_notice();
+    CHECK(!notice.empty() && contains(notice, L"Access denied"));
+    CHECK(eng.take_notice().empty());
+    eng.on_result(failed, true); // success adds no notice
+
+    // Watchdog: sustained CPU >= threshold for duration -> one action, cooldown.
+    core::Rule wd = make_rule(2, L"hot.exe");
+    wd.watchdog_enabled = true;
+    wd.cpu_threshold = 70;
+    wd.duration_s = 3;
+    wd.watchdog_action = core::RuleWatchAction::LowerPriority;
+    core::RuleEngine weng;
+    CHECK(weng.tick(1000, snap, { wd }).empty()); // starts timers
+    CHECK(weng.tick(3500, snap, { wd }).empty());  // < 3 s sustained
+    auto wat = weng.tick(4000, snap, { wd });
+    CHECK(wat.size() == 2);
+    for (const auto& a : wat)
+        CHECK(a.kind == core::RuleActionKind::WatchdogLowerPriority && a.priority_class == 0x4000);
+    CHECK(weng.tick(5000, snap, { wd }).empty()); // cooldown / not yet sustained again
+    CHECK(weng.tick(20000, snap, { wd }).size() == 2); // sustained + cooldown elapsed
+    // Dropping below threshold resets the sustain window.
+    snap.processes[1].cpu_percent = 10.0;
+    snap.processes[2].cpu_percent = 10.0;
+    CHECK(weng.tick(21000, snap, { wd }).empty());
+    snap.processes[1].cpu_percent = 80.0;
+    CHECK(weng.tick(22000, snap, { wd }).empty()); // restart timer
+    CHECK(weng.tick(25000, snap, { wd }).empty()); // 3s but cooldown from 20000 not elapsed
+    CHECK(weng.tick(36000, snap, { wd }).size() == 1);
+
+    // Watchdog efficiency + SmartTrim action kinds; disabled rules do nothing.
+    core::Rule we = make_rule(3, L"hot.exe");
+    we.watchdog_enabled = true;
+    we.cpu_threshold = 70;
+    we.duration_s = 1;
+    we.watchdog_action = core::RuleWatchAction::Efficiency;
+    core::RuleEngine eeng;
+    CHECK(eeng.tick(0, snap, { we }).empty());
+    auto eacts = eeng.tick(1000, snap, { we });
+    CHECK(eacts.size() >= 1 && eacts[0].kind == core::RuleActionKind::WatchdogEfficiency && eacts[0].efficiency_enable);
+    core::Rule ws = make_rule(4, L"app.exe");
+    ws.watchdog_enabled = true;
+    ws.cpu_threshold = 5;
+    ws.duration_s = 1;
+    ws.watchdog_action = core::RuleWatchAction::SmartTrim;
+    core::RuleEngine seng;
+    CHECK(seng.tick(0, snap, { ws }).empty());
+    auto sacts = seng.tick(1500, snap, { ws });
+    CHECK(sacts.size() == 1 && sacts[0].kind == core::RuleActionKind::WatchdogSmartTrim);
+    core::Rule off = make_rule(5, L"hot.exe");
+    off.enabled = false;
+    off.priority_class = 0x40;
+    core::RuleEngine offeng;
+    CHECK(offeng.tick(1000, snap, { off }).empty());
+}
+
+static void test_probalance()
+{
+    auto mk = [](uint32_t pid, const wchar_t* name, double cpu, uint32_t prio, uint32_t flags) {
+        core::ProcessInfo p = make_proc(pid, 0, name);
+        p.cpu_percent = cpu;
+        p.priority_class = prio;
+        p.flags = flags;
+        return p;
+    };
+    core::Snapshot snap;
+    snap.processes = {
+        mk(4, L"System", 99.0, 0x20, core::ProcessFlags::Protected),
+        mk(500, L"dwm.exe", 95.0, 0x20, core::ProcessFlags::Protected),
+        mk(7000, L"LightMusic.exe", 95.0, 0x20, 0),
+        mk(7001, L"LightTaskMgr.exe", 95.0, 0x20, 0),
+        mk(800, L"self.exe", 95.0, 0x20, 0),
+        mk(200, L"fg.exe", 95.0, 0x20, 0),
+        mk(300, L"below.exe", 95.0, 0x4000, 0),
+        mk(301, L"high.exe", 95.0, 0x80, 0),
+        mk(100, L"noisy.exe", 60.0, 0x20, 0),
+        mk(101, L"mid.exe", 20.0, 0x20, 0),
+        mk(102, L"edge.exe", 15.0, 0x20, 0),
+        mk(103, L"calm.exe", 1.0, 0x20, 0),
+    };
+    core::ProBalanceConfig cfg;
+    core::ProBalanceEngine eng;
+    auto acts = eng.tick(1000, snap, 90.0, 200, 800, cfg, true);
+    CHECK(acts.size() == 2); // capped at max_actions_per_tick
+    CHECK(acts[0].kind == core::ProBalanceActionKind::LowerPriority && acts[0].pid == 100 &&
+          acts[0].priority_class == 0x4000);
+    CHECK(acts[1].pid == 101);
+    CHECK(eng.is_restrained(100) && eng.is_restrained(101));
+    for (uint32_t pid : { 4u, 500u, 7000u, 7001u, 800u, 200u, 300u, 301u, 103u })
+        CHECK(!eng.is_restrained(pid));
+    auto list = eng.restrained_list();
+    CHECK(list.size() == 2 && list[0].pid == 100 && list[0].original_priority == 0x20);
+    // Next tick restrains the next candidate only; already restrained stay.
+    auto acts2 = eng.tick(2000, snap, 90.0, 200, 800, cfg, true);
+    CHECK(acts2.size() == 1 && acts2[0].pid == 102);
+    CHECK(eng.tick(3000, snap, 90.0, 200, 800, cfg, true).empty());
+    // System load drops -> all restored to original Normal priority.
+    auto restored = eng.tick(4000, snap, 50.0, 200, 800, cfg, true);
+    CHECK(restored.size() == 3);
+    for (const auto& a : restored) {
+        CHECK(a.kind == core::ProBalanceActionKind::RestorePriority && a.priority_class == 0x20);
+    }
+    CHECK(eng.restrained_list().empty());
+
+    // Process becomes quiet -> only that process restored; disable restores the rest.
+    core::ProBalanceEngine eng2;
+    eng2.tick(1000, snap, 90.0, 200, 800, cfg, true);
+    snap.processes[8].cpu_percent = 1.0; // noisy.exe (pid 100) quiet
+    auto r1 = eng2.tick(2000, snap, 90.0, 200, 800, cfg, true);
+    bool restored100 = false, restored101 = false, lowered102 = false;
+    for (const auto& a : r1) {
+        if (a.kind == core::ProBalanceActionKind::RestorePriority && a.pid == 100)
+            restored100 = true;
+        if (a.kind == core::ProBalanceActionKind::RestorePriority && a.pid == 101)
+            restored101 = true;
+        if (a.kind == core::ProBalanceActionKind::LowerPriority && a.pid == 102)
+            lowered102 = true;
+    }
+    CHECK(restored100 && !restored101 && lowered102);
+    CHECK(!eng2.is_restrained(100) && eng2.is_restrained(101) && eng2.is_restrained(102));
+    auto r2 = eng2.tick(3000, snap, 90.0, 200, 800, cfg, false);
+    CHECK(r2.size() == 2 && eng2.restrained_list().empty());
+    for (const auto& a : r2)
+        CHECK(a.kind == core::ProBalanceActionKind::RestorePriority && a.priority_class == 0x20);
+
+    // Exclude restores the process and prevents it from being restrained again.
+    snap.processes[8].cpu_percent = 60.0;
+    core::ProBalanceEngine eng3;
+    eng3.tick(1000, snap, 90.0, 200, 800, cfg, true);
+    CHECK(eng3.is_restrained(100));
+    auto ex = eng3.exclude(100);
+    CHECK(ex.size() == 1 && ex[0].kind == core::ProBalanceActionKind::RestorePriority && ex[0].pid == 100 &&
+          ex[0].priority_class == 0x20);
+    CHECK(eng3.is_excluded(100) && !eng3.is_restrained(100));
+    auto after_ex = eng3.tick(2000, snap, 90.0, 200, 800, cfg, true);
+    bool re_lowered = false;
+    for (const auto& a : after_ex)
+        if (a.pid == 100)
+            re_lowered = true;
+    CHECK(!re_lowered && !eng3.is_restrained(100));
+
+    // A process that changes its own priority is forgotten without override.
+    core::ProBalanceEngine eng4;
+    eng4.tick(1000, snap, 90.0, 200, 800, cfg, true);
+    CHECK(eng4.is_restrained(100) && eng4.is_restrained(101));
+    snap.processes[8].priority_class = 0x80; // app raised itself to High
+    auto self_changed = eng4.tick(2000, snap, 90.0, 200, 800, cfg, true);
+    bool override100 = false, restore100 = false;
+    for (const auto& a : self_changed) {
+        if (a.pid == 100 && a.kind == core::ProBalanceActionKind::LowerPriority)
+            override100 = true;
+        if (a.pid == 100 && a.kind == core::ProBalanceActionKind::RestorePriority)
+            restore100 = true;
+    }
+    CHECK(!override100 && !restore100 && !eng4.is_restrained(100));
+    auto all = eng4.restore_all();
+    bool has101 = false;
+    for (const auto& a : all)
+        if (a.pid == 101 && a.kind == core::ProBalanceActionKind::RestorePriority && a.priority_class == 0x20)
+            has101 = true;
+    CHECK(all.size() == 2 && has101 && eng4.restrained_list().empty());
+
+    CHECK(core::probalance_is_light_name(L"LightCleaner.exe"));
+    CHECK(core::probalance_is_light_name(L"lightapo-dev.exe"));
+    CHECK(!core::probalance_is_light_name(L"chrome.exe"));
+    // Drop on failed action removes restraint without scheduling a restore.
+    core::ProBalanceEngine eng5;
+    eng5.tick(1000, snap, 90.0, 200, 800, cfg, true);
+    eng5.drop(100);
+    CHECK(!eng5.is_restrained(100));
+}
+
+static void test_process_icons()
+{
+    using core::ProcessIconFallback;
+    using core::WindowIconSource;
+
+    // Fallback selection: service hosts get the gear, everything else the generic tile.
+    CHECK(core::icon_fallback_for(L"svchost.exe", L"Service Host: Audio Endpoint Builder") ==
+          ProcessIconFallback::Service);
+    CHECK(core::icon_fallback_for(L"SVCHOST.EXE", L"") == ProcessIconFallback::Service);
+    CHECK(core::icon_fallback_for(L"", L"Service Host: Windows Update") == ProcessIconFallback::Service);
+    CHECK(core::icon_fallback_for(L"svchost.exe (1024)", L"Service Host: Network Service") ==
+          ProcessIconFallback::Service);
+    CHECK(core::icon_fallback_for(L"msedge.exe", L"Microsoft Edge") == ProcessIconFallback::GenericProcess);
+    CHECK(core::icon_fallback_for(L"System", L"System") == ProcessIconFallback::GenericProcess);
+    CHECK(core::icon_fallback_for(L"dwm.exe", L"Desktop Window Manager") == ProcessIconFallback::GenericProcess);
+    CHECK(core::icon_fallback_for(L"warp-svc.exe", L"Cloudflare WARP") == ProcessIconFallback::GenericProcess);
+    CHECK(core::icon_fallback_for(L"", L"") == ProcessIconFallback::GenericProcess);
+
+    // Path-keyed cache keys: normalized, deduped across PIDs, name fallback without a path.
+    const std::wstring path = L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+    const std::wstring key1 = core::icon_cache_key(path, L"msedge.exe");
+    const std::wstring key2 = core::icon_cache_key(L"  c:\\program files (x86)\\microsoft\\edge\\application\\MSEDGE.EXE  ",
+                                                   L"msedge.exe");
+    CHECK(!key1.empty() && key1 == key2);
+    CHECK(key1.find(L"msedge.exe") != std::wstring::npos);
+    CHECK(core::icon_cache_key(L"\\\\?\\C:\\Windows\\System32\\svchost.exe", L"svchost.exe") ==
+          L"c:\\windows\\system32\\svchost.exe");
+    CHECK(core::icon_cache_key(L"", L"svchost.exe") == L"name:svchost.exe");
+    CHECK(core::icon_cache_key(L"  ", L"  DWM.EXE ") == L"name:dwm.exe");
+    CHECK(core::icon_cache_key(L"", L"").empty());
+    // Same exe path always keys the same cache entry regardless of display name.
+    CHECK(core::icon_cache_key(path, L"Microsoft Edge") == key1);
+
+    // Window icon priority: WM_GETICON big > small > class big > class small > none.
+    CHECK(core::pick_window_icon_source(true, true, true, true) == WindowIconSource::WindowBig);
+    CHECK(core::pick_window_icon_source(false, true, true, true) == WindowIconSource::WindowSmall);
+    CHECK(core::pick_window_icon_source(false, false, true, true) == WindowIconSource::ClassBig);
+    CHECK(core::pick_window_icon_source(false, false, false, true) == WindowIconSource::ClassSmall);
+    CHECK(core::pick_window_icon_source(false, false, false, false) == WindowIconSource::None);
+
+    // Request cache: one extraction per key, ready/failed states stop retries.
+    core::IconRequestCache cache;
+    CHECK(!cache.request(L""));
+    CHECK(cache.request(key1));
+    CHECK(cache.is_pending(key1) && cache.request(key1) == false && cache.size() == 1);
+    cache.complete(key1, true);
+    CHECK(cache.is_ready(key1) && !cache.is_pending(key1) && !cache.request(key1));
+    const std::wstring svc_key = core::icon_cache_key(L"", L"svchost.exe");
+    CHECK(cache.request(svc_key));
+    cache.complete(svc_key, false);
+    CHECK(cache.is_failed(svc_key) && !cache.request(svc_key));
+    cache.complete(L"never-requested", true);
+    CHECK(cache.size() == 2 && !cache.is_ready(L"never-requested"));
+    cache.clear();
+    CHECK(cache.size() == 0 && cache.request(key1));
+    // Distinct exe paths are distinct entries even with identical exe names.
+    const std::wstring other = core::icon_cache_key(L"C:\\Apps\\Other\\msedge.exe", L"msedge.exe");
+    CHECK(other != key1 && cache.request(other) && cache.size() == 2);
+}
+
+static void test_taskmgr_cli_and_shortcuts()
+{
+    using core::TaskMgrCliAction;
+    CHECK(std::wstring(core::kTaskMgrOnFlag) == L"--taskmgr-on");
+    CHECK(std::wstring(core::kTaskMgrOffFlag) == L"--taskmgr-off");
+    CHECK(std::wstring(core::kTaskMgrOnShortcutName) == L"LightTaskMgr (ON)");
+    CHECK(std::wstring(core::kTaskMgrOffShortcutName) == L"LightTaskMgr (OFF)");
+
+    // CLI parsing: case-insensitive flags, unknown args ignored, last flag wins.
+    CHECK(core::parse_taskmgr_cli_action({}) == TaskMgrCliAction::None);
+    CHECK(core::parse_taskmgr_cli_action({ L"--minimized", L"--dev" }) == TaskMgrCliAction::None);
+    CHECK(core::parse_taskmgr_cli_action({ L"--taskmgr-on" }) == TaskMgrCliAction::Enable);
+    CHECK(core::parse_taskmgr_cli_action({ L"--taskmgr-off" }) == TaskMgrCliAction::Disable);
+    CHECK(core::parse_taskmgr_cli_action({ L"--TASKMGR-ON" }) == TaskMgrCliAction::Enable);
+    CHECK(core::parse_taskmgr_cli_action({ L" --TaskMgr-Off " }) == TaskMgrCliAction::Disable);
+    CHECK(core::parse_taskmgr_cli_action({ L"--taskmgr-on", L"--unknown" }) == TaskMgrCliAction::Enable);
+    CHECK(core::parse_taskmgr_cli_action({ L"--taskmgr-on", L"--taskmgr-off" }) == TaskMgrCliAction::Disable);
+    CHECK(core::parse_taskmgr_cli_action({ L"--taskmgr-off", L"--taskmgr-on" }) == TaskMgrCliAction::Enable);
+    CHECK(std::wstring(core::taskmgr_cli_flag(TaskMgrCliAction::Enable)) == L"--taskmgr-on");
+    CHECK(std::wstring(core::taskmgr_cli_flag(TaskMgrCliAction::Disable)) == L"--taskmgr-off");
+
+    // Deterministic CLI results and exit codes (idempotent success, conflict failure, DEV block).
+    auto en_ok = core::taskmgr_cli_result(TaskMgrCliAction::Enable, true, false, L"already enabled");
+    CHECK(en_ok.ok && !en_ok.dev_blocked && en_ok.exit_code == 0 && en_ok.message == L"already enabled");
+    auto en_default = core::taskmgr_cli_result(TaskMgrCliAction::Enable, true, false, L"");
+    CHECK(en_default.ok && en_default.exit_code == 0 &&
+          en_default.message == L"Task Manager opens LightTaskMgr.");
+    auto off_ok = core::taskmgr_cli_result(TaskMgrCliAction::Disable, true, false, L"");
+    CHECK(off_ok.ok && off_ok.exit_code == 0 &&
+          off_ok.message == L"Task Manager still opens Windows Task Manager.");
+    auto fail = core::taskmgr_cli_result(TaskMgrCliAction::Enable, false, false, L"Another app owns the entry.");
+    CHECK(!fail.ok && fail.exit_code == 1 && fail.message == L"Another app owns the entry.");
+    auto fail_default = core::taskmgr_cli_result(TaskMgrCliAction::Disable, false, false, L"");
+    CHECK(!fail_default.ok && fail_default.exit_code == 1 && !fail_default.message.empty());
+    auto blocked = core::taskmgr_cli_result(TaskMgrCliAction::Enable, true, true, L"");
+    CHECK(!blocked.ok && blocked.dev_blocked && blocked.exit_code == 2 &&
+          blocked.message.find(L"DEV") != std::wstring::npos);
+    auto none = core::taskmgr_cli_result(TaskMgrCliAction::None, true, false, L"x");
+    CHECK(!none.ok && none.exit_code == 0 && none.message.empty());
+
+    // Setup shortcut specs: exact names + ON/OFF flags, ON first then OFF.
+    const std::vector<core::IntegrationShortcut> sc = core::integration_shortcuts();
+    CHECK(sc.size() == 2);
+    if (sc.size() == 2) {
+        CHECK(sc[0].name == L"LightTaskMgr (ON)" && sc[0].arguments == L"--taskmgr-on" &&
+              !sc[0].description.empty());
+        CHECK(sc[1].name == L"LightTaskMgr (OFF)" && sc[1].arguments == L"--taskmgr-off" &&
+              !sc[1].description.empty());
+        CHECK(sc[0].arguments == core::taskmgr_cli_flag(TaskMgrCliAction::Enable));
+        CHECK(sc[1].arguments == core::taskmgr_cli_flag(TaskMgrCliAction::Disable));
+    }
 }
 
 int main()
@@ -935,6 +1585,13 @@ int main()
     test_dev_walls();
     test_taskmgr_replace();
     test_update_core();
+    test_process_tree();
+    test_file_lock_core();
+    test_rules_core();
+    test_rule_engine();
+    test_probalance();
+    test_process_icons();
+    test_taskmgr_cli_and_shortcuts();
     test_live_samplers();
 
     if (g_failures == 0)

@@ -7,6 +7,9 @@
 
 #include "../core/filter.h"
 #include "../core/format.h"
+#include "../core/icon_cache.h"
+#include "../platform/process_icons.h"
+#include "process_icon_paint.h"
 #include "../platform/process_actions.h"
 #include "../platform/storage.h"
 #include "column_layout.h"
@@ -392,7 +395,7 @@ int dets_measure_col_px(MainWindow& w, const DetailsViewState& st, int col)
     int need = static_cast<int>(text_measure(f.column, kDetsHeaders[col]).cx) + w.s(8) + extra;
     for (const core::ProcessInfo& p : st.items) {
         const int tw = static_cast<int>(text_measure(f.small, dets_cell_text(w, p, col)).cx);
-        need = std::max(need, tw + w.s(8));
+        need = std::max(need, tw + w.s(8) + (col == 0 ? w.s(24) : 0));
     }
     return std::max(need, dets_col_min_px(w, col));
 }
@@ -827,7 +830,22 @@ void MainWindow::paint_details(Canvas& c)
                 switch (col) {
                 case 0: {
                     const std::wstring name = p->name.empty() ? p->display_name : p->name;
-                    c.text(fonts_.small, name, tr, fmt, th.text);
+                    const int icon_sz = s(16);
+                    const RECT ibox{ tx0 + s(2), y + (h - icon_sz) / 2, tx0 + s(2) + icon_sz,
+                                     y + (h - icon_sz) / 2 + icon_sz };
+                    const std::wstring key = core::icon_cache_key(p->path, p->name);
+                    uintptr_t win = 0;
+                    for (const core::WindowInfo& wi : snapshot_.windows) {
+                        if (wi.pid == p->pid && wi.hwnd != 0) {
+                            win = wi.hwnd;
+                            break;
+                        }
+                    }
+                    const platform::ProcessIconPtr icon =
+                        key.empty() ? nullptr : platform::icon_get(key, p->path, win);
+                    paint_process_icon(c, th, fonts_, ibox, icon, core::icon_fallback_for(p->name, p->display_name));
+                    const RECT trn{ tx0 + s(24), y, tx1, y + h };
+                    c.text(fonts_.small, name, trn, fmt, th.text);
                     break;
                 }
                 case 1:

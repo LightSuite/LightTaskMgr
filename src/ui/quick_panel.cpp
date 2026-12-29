@@ -1,6 +1,10 @@
 #include "quick_panel.h"
 
 #include <algorithm>
+
+#include "../core/icon_cache.h"
+#include "../platform/process_icons.h"
+#include "process_icon_paint.h"
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -458,8 +462,26 @@ void quick_panel_paint(Canvas& c, const Theme& theme, const UiFonts& fonts, HICO
     const std::wstring top_val = data.top_name.empty()
                                      ? std::wstring(L"\u2014")
                                      : (data.top_name + L" \u00B7 " + core::format_cpu_percent(data.top_cpu) + L" CPU");
-    c.text(fonts.body_strong, top_val, RECT{ lop.top_row.left + qs(96, dpi), lop.top_row.top, lop.top_row.right, lop.top_row.bottom },
-           DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+    RECT top_text{ lop.top_row.left + qs(96, dpi), lop.top_row.top, lop.top_row.right, lop.top_row.bottom };
+    if (!data.top_name.empty()) {
+        const int top_icon_sz = qs(16, dpi);
+        const int gap = qs(6, dpi);
+        const int text_w = static_cast<int>(c.text_size(fonts.body_strong, top_val).cx);
+        int icon_x = static_cast<int>(top_text.right) - text_w - gap - top_icon_sz;
+        if (icon_x < top_text.left) {
+            icon_x = static_cast<int>(top_text.left);
+            top_text.left += top_icon_sz + gap;
+        }
+        const int row_h = static_cast<int>(lop.top_row.bottom - lop.top_row.top);
+        const RECT ibox{ icon_x, lop.top_row.top + (row_h - top_icon_sz) / 2, icon_x + top_icon_sz,
+                         lop.top_row.top + (row_h - top_icon_sz) / 2 + top_icon_sz };
+        const std::wstring key = core::icon_cache_key(data.top_path, data.top_exe);
+        const platform::ProcessIconPtr icon =
+            key.empty() ? nullptr : platform::icon_get(key, data.top_path, 0);
+        paint_process_icon(c, th, fonts, ibox, icon, core::icon_fallback_for(data.top_exe, data.top_name));
+    }
+    c.text(fonts.body_strong, top_val, top_text, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+           th.text);
     c.text(fonts.small, L"Processes", RECT{ lop.proc_row.left, lop.proc_row.top, lop.proc_row.left + qs(96, dpi), lop.proc_row.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
     const std::wstring proc_val = core::format_uint(data.process_count) + L" \u00B7 Up " + core::format_duration(data.uptime_ms);

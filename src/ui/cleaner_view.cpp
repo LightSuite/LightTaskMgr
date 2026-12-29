@@ -19,10 +19,8 @@ struct ClnpLayout {
     RECT btn_open{};
     RECT btn_boost{};
     RECT btn_analyze{};
-    RECT btn_show{};
     RECT para1{};
     RECT para2{};
-    RECT para3{};
     RECT para4{};
     bool has_status = false;
     bool has_para4 = false;
@@ -69,25 +67,20 @@ ClnpLayout clnp_measure(MainWindow& w, Canvas& c)
     place(L.btn_open, L"Open LightCleaner", x);
     place(L.btn_boost, L"Boost", x);
     place(L.btn_analyze, L"Analyze", x);
-    place(L.btn_show, L"Show window", x);
     L.card1 = RECT{ area.left, area.top, area.right, y + btn_h + pad };
 
-    // ---- card 2
+    // ---- card 2: concise product wording (no internal/how-it-works filler)
     const int inner_w = std::max(w.s(80), inner_r - inner_l);
     const int line_h = w.s(20);
     const int para_gap = w.s(6);
-    const wchar_t* p1 =
-        L"LightTaskMgr only reads LightCleaner's LightLink status and sends boost, analyze and show_window commands.";
-    const wchar_t* p2 =
-        L"LightCleaner (an elevated peer app) applies its own safe rules and keeps its own backups.";
-    const wchar_t* p3 = L"LightTaskMgr never edits LightCleaner's config or state files.";
-    const wchar_t* p4 =
-        L"LightCleaner is not installed. Install LightCleaner to enable Boost, Analyze and Show window.";
+    const wchar_t* p1 = L"Boost clears safe temp files and frees memory.";
+    const wchar_t* p2 = L"Analyze finds junk files without deleting anything.";
+    const wchar_t* p4 = L"Install LightCleaner to enable Boost and Analyze.";
     L.has_para4 = !info.installed;
 
     int cy = L.card1.bottom + w.s(clnp_kCardGap);
     int ty = cy + pad;
-    ty += w.s(22) + w.s(6); // "How it works" title row
+    ty += w.s(22) + w.s(6); // "Boost & analyze" title row
     auto place_para = [&](RECT& r, const wchar_t* text) {
         const int h = measure_wrapped(c, w.fonts().small, text, inner_w, line_h);
         r = RECT{ inner_l, ty, inner_r, ty + h };
@@ -95,7 +88,6 @@ ClnpLayout clnp_measure(MainWindow& w, Canvas& c)
     };
     place_para(L.para1, p1);
     place_para(L.para2, p2);
-    place_para(L.para3, p3);
     if (L.has_para4)
         place_para(L.para4, p4);
     ty -= para_gap;
@@ -121,7 +113,6 @@ void MainWindow::paint_cleaner(Canvas& c)
     st.btn_open = L.btn_open;
     st.btn_boost = L.btn_boost;
     st.btn_analyze = L.btn_analyze;
-    st.btn_show = L.btn_show;
 
     // ---- card 1: LightCleaner status
     paint_card(c, L.card1);
@@ -169,30 +160,23 @@ void MainWindow::paint_cleaner(Canvas& c)
     const bool open_en = installed;
     const bool boost_en = installed && fresh;
     const bool analyze_en = installed && fresh;
-    const bool show_en = fresh;
     paint_btn(c, L.btn_open, L"Open LightCleaner", ButtonKind::Accent, rect_contains(L.btn_open, mouse_pos()),
               !open_en);
     paint_btn(c, L.btn_boost, L"Boost", ButtonKind::Neutral, rect_contains(L.btn_boost, mouse_pos()), !boost_en);
     paint_btn(c, L.btn_analyze, L"Analyze", ButtonKind::Neutral, rect_contains(L.btn_analyze, mouse_pos()),
               !analyze_en);
-    paint_btn(c, L.btn_show, L"Show window", ButtonKind::Neutral, rect_contains(L.btn_show, mouse_pos()), !show_en);
 
-    // ---- card 2: How it works
+    // ---- card 2: Boost & analyze (concise product copy)
     paint_card(c, L.card2);
-    c.text(fonts().body_strong, L"How it works",
+    c.text(fonts().body_strong, L"Boost & analyze",
            RECT{ inner_l, L.card2.top + pad, inner_r, L.card2.top + pad + s(22) },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
     const int line_h = s(20);
-    const wchar_t* p1 =
-        L"LightTaskMgr only reads LightCleaner's LightLink status and sends boost, analyze and show_window commands.";
-    const wchar_t* p2 =
-        L"LightCleaner (an elevated peer app) applies its own safe rules and keeps its own backups.";
-    const wchar_t* p3 = L"LightTaskMgr never edits LightCleaner's config or state files.";
-    const wchar_t* p4 =
-        L"LightCleaner is not installed. Install LightCleaner to enable Boost, Analyze and Show window.";
+    const wchar_t* p1 = L"Boost clears safe temp files and frees memory.";
+    const wchar_t* p2 = L"Analyze finds junk files without deleting anything.";
+    const wchar_t* p4 = L"Install LightCleaner to enable Boost and Analyze.";
     draw_wrapped(c, fonts().small, p1, L.para1, th.text2, line_h);
     draw_wrapped(c, fonts().small, p2, L.para2, th.text2, line_h);
-    draw_wrapped(c, fonts().small, p3, L.para3, th.text2, line_h);
     if (L.has_para4)
         draw_wrapped(c, fonts().small, p4, L.para4, th.text2, line_h);
 }
@@ -218,11 +202,6 @@ bool MainWindow::mouse_cleaner_down(POINT pt, bool right_button)
     if (st.btn_analyze.right > st.btn_analyze.left && rect_contains(st.btn_analyze, pt)) {
         if (installed && fresh)
             do_cleaner_analyze();
-        return true;
-    }
-    if (st.btn_show.right > st.btn_show.left && rect_contains(st.btn_show, pt)) {
-        if (fresh)
-            do_cleaner_show();
         return true;
     }
     return false;

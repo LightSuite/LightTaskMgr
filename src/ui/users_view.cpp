@@ -216,13 +216,15 @@ bool usrs_row_selected(const UsersViewState& st, const UsersViewState::Row& row)
 }
 
 void usrs_draw_cell(Canvas& c, const Theme& th, const UiFont& font, RECT cell, int y, int h, int col,
-                    const std::wstring& text, double pct, bool known)
+                    const std::wstring& text, double pct, bool known, COLORREF row_base)
 {
     if (known && pct > 0.3) {
         const double max_a = th.dark ? 0.35 : 0.30;
         const double clamped = std::max(0.0, std::min(100.0, pct));
+        // Blend the heat over the actual row surface (card, hover or selected)
+        // so hovering never leaves a light pill behind the value.
         c.round_fill(cell.left + c.s(2), y + c.s(4), cell.right - c.s(2), y + h - c.s(4), c.s(3),
-                     blend_color(th.card, usrs_heat_color(th, col), clamped / 100.0 * max_a));
+                     blend_color(row_base, usrs_heat_color(th, col), clamped / 100.0 * max_a));
     }
     c.text(font, text, RECT{ cell.left + c.s(4), y, cell.right - c.s(8), y + h },
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, known ? th.text : th.text2);
@@ -279,9 +281,9 @@ void MainWindow::paint_users(Canvas& c)
             const bool selected = usrs_row_selected(st, row);
             const int cy = static_cast<int>(mouse_.y) - st.list_area.top + st.scroll;
             const bool hover = rect_contains(st.list_area, mouse_) && cy >= row.top && cy < row.bottom;
+            const COLORREF row_base = selected ? style_current_row(th) : (hover ? style_hover_card(th) : th.card);
             if (selected || hover) {
-                c.round_fill(row_bg_left, y + s(1), row_bg_right, y + h - s(1), s(5),
-                             selected ? style_current_row(th) : style_hover_card(th));
+                c.round_fill(row_bg_left, y + s(1), row_bg_right, y + h - s(1), s(5), row_base);
             }
             if (row.session_index < 0 || row.session_index >= static_cast<int>(user_sessions_.size()))
                 continue;
@@ -305,23 +307,24 @@ void MainWindow::paint_users(Canvas& c)
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                        has_state ? (sess.active ? th.text : th.text2) : th.text2);
                 const std::wstring cpu_text = core::format_cpu_percent(sess.cpu_percent);
-                usrs_draw_cell(c, th, fonts_.body, st.col_rects[2], y, h, 2, cpu_text, sess.cpu_percent, true);
+                usrs_draw_cell(c, th, fonts_.body, st.col_rects[2], y, h, 2, cpu_text, sess.cpu_percent, true,
+                               row_base);
                 const std::wstring mem_text = core::format_bytes(sess.mem_bytes);
                 const double mem_pct = (mem_total > 0 && sess.mem_bytes > 0)
                                            ? static_cast<double>(sess.mem_bytes) * 100.0 / static_cast<double>(mem_total)
                                            : 0.0;
-                usrs_draw_cell(c, th, fonts_.body, st.col_rects[3], y, h, 3, mem_text, mem_pct, true);
+                usrs_draw_cell(c, th, fonts_.body, st.col_rects[3], y, h, 3, mem_text, mem_pct, true, row_base);
                 const uint64_t disk = sess.disk_read_bps + sess.disk_write_bps;
                 const std::wstring disk_text = core::format_disk_rate(disk);
                 const double disk_pct = std::min(100.0, static_cast<double>(disk) * 100.0 / (100.0 * 1024.0 * 1024.0));
-                usrs_draw_cell(c, th, fonts_.body, st.col_rects[4], y, h, 4, disk_text, disk_pct, true);
+                usrs_draw_cell(c, th, fonts_.body, st.col_rects[4], y, h, 4, disk_text, disk_pct, true, row_base);
                 const uint64_t net = sess.net_sent_bps + sess.net_recv_bps;
                 if (net == 0) {
-                    usrs_draw_cell(c, th, fonts_.body, st.col_rects[5], y, h, 5, L"\u2014", 0.0, false);
+                    usrs_draw_cell(c, th, fonts_.body, st.col_rects[5], y, h, 5, L"\u2014", 0.0, false, row_base);
                 } else {
                     const std::wstring net_text = core::format_net_rate(net);
                     const double net_pct = std::min(100.0, static_cast<double>(net) * 8.0 / 1e6);
-                    usrs_draw_cell(c, th, fonts_.body, st.col_rects[5], y, h, 5, net_text, net_pct, true);
+                    usrs_draw_cell(c, th, fonts_.body, st.col_rects[5], y, h, 5, net_text, net_pct, true, row_base);
                 }
             } else {
                 const core::ProcessInfo* p = core::find_process(snapshot_, row.pid);
@@ -337,20 +340,22 @@ void MainWindow::paint_users(Canvas& c)
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                        suspended ? usrs_warn_fg(th) : th.text2);
                 usrs_draw_cell(c, th, fonts_.small, st.col_rects[2], y, h, 2, core::format_cpu_percent(p->cpu_percent),
-                               p->cpu_percent, true);
+                               p->cpu_percent, true, row_base);
                 const double mem_pct = (mem_total > 0 && p->working_set > 0)
                                            ? static_cast<double>(p->working_set) * 100.0 / static_cast<double>(mem_total)
                                            : 0.0;
-                usrs_draw_cell(c, th, fonts_.small, st.col_rects[3], y, h, 3, core::format_bytes(p->working_set), mem_pct, true);
+                usrs_draw_cell(c, th, fonts_.small, st.col_rects[3], y, h, 3, core::format_bytes(p->working_set), mem_pct,
+                               true, row_base);
                 const uint64_t disk = p->disk_read_bps + p->disk_write_bps;
                 usrs_draw_cell(c, th, fonts_.small, st.col_rects[4], y, h, 4, core::format_disk_rate(disk),
-                               std::min(100.0, static_cast<double>(disk) * 100.0 / (100.0 * 1024.0 * 1024.0)), true);
+                               std::min(100.0, static_cast<double>(disk) * 100.0 / (100.0 * 1024.0 * 1024.0)), true,
+                               row_base);
                 if (!p->net_known) {
-                    usrs_draw_cell(c, th, fonts_.small, st.col_rects[5], y, h, 5, L"\u2014", 0.0, false);
+                    usrs_draw_cell(c, th, fonts_.small, st.col_rects[5], y, h, 5, L"\u2014", 0.0, false, row_base);
                 } else {
                     const uint64_t net = p->net_sent_bps + p->net_recv_bps;
                     usrs_draw_cell(c, th, fonts_.small, st.col_rects[5], y, h, 5, core::format_net_rate(net),
-                                   std::min(100.0, static_cast<double>(net) * 8.0 / 1e6), true);
+                                   std::min(100.0, static_cast<double>(net) * 8.0 / 1e6), true, row_base);
                 }
             }
         }

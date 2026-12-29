@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -11,11 +12,18 @@
 #include <windows.h>
 
 #include "../core/alerts.h"
+#include "../core/file_lock.h"
 #include "../core/history.h"
+#include "../core/probalance.h"
 #include "../core/process_model.h"
+#include "../core/process_tree.h"
+#include "../core/rule_engine.h"
+#include "../core/rules.h"
 #include "../core/settings.h"
 #include "../platform/cleaner_bridge.h"
+#include "../platform/file_lock.h"
 #include "../platform/performance.h"
+#include "../platform/process_icons.h"
 #include "../platform/sampler.h"
 #include "../platform/services.h"
 #include "../platform/startup.h"
@@ -25,10 +33,12 @@
 #include "cleaner_view.h"
 #include "details_view.h"
 #include "dialogs.h"
+#include "finder_view.h"
 #include "gfx.h"
 #include "history_view.h"
 #include "performance_view.h"
 #include "processes_view.h"
+#include "rules_view.h"
 #include "services_view.h"
 #include "settings_view.h"
 #include "startup_view.h"
@@ -40,6 +50,7 @@
 #include "widgets.h"
 
 enum class ButtonKind { Neutral, Accent, Link, Danger, Ghost };
+enum class CleanerPillAction { None, Open, Boost };
 
 // Service page actions passed to MainWindow::do_service_action().
 enum class ServiceAction { Start = 0, Stop = 1, Restart = 2, OpenConsole = 3 };
@@ -53,6 +64,12 @@ public:
     static constexpr UINT WM_APP_SHOW = WM_APP + 20;
     static constexpr UINT WM_APP_QUIT = WM_APP + 21;
     static constexpr UINT WM_APP_UPDATE = WM_APP + 22;
+    static constexpr UINT WM_APP_FINDER = WM_APP + 23;
+    static constexpr UINT WM_APP_ICONS = platform::kProcessIconReadyMessage;
+
+    struct FinderMessage {
+        FileLockScanResult result;
+    };
 
     enum class UpdateUiState { Idle, Checking, Available, Downloading, Installing, UpToDate, Error };
     struct UpdateMessage {
@@ -73,6 +90,8 @@ public:
         PageServices,
         PageCleaner,
         PageSettings,
+        PageRules,
+        PageFinder,
         PageCount
     };
     enum FocusField { FocusNone = 0, FocusSearch };
@@ -145,6 +164,12 @@ public:
     RECT nav_item_rect(int index) const;
     bool page_uses_search(int page) const;
     std::wstring cleaner_pill_label() const;
+    std::wstring cleaner_pill_state() const;
+    bool cleaner_pill_busy() const;
+    // Single source of truth for the header pill: label and click action are
+    // both derived from the same LightCleaner state ("Boost" -> boost command,
+    // "Open"/"Starting" -> open/show, busy/Boosting -> disabled None).
+    CleanerPillAction cleaner_pill_action() const;
     void draw_frame(Canvas& c);
     void draw_sidebar(Canvas& c);
     void draw_header(Canvas& c);
@@ -196,6 +221,35 @@ public:
     void do_efficiency(uint32_t pid, bool enable);
     void do_suspend(uint32_t pid, bool suspend);
     void do_priority(uint32_t pid, uint32_t cls);
+    // Batch variants: a single PID delegates to the single-item flow above.
+    void do_end_many(const std::vector<uint32_t>& pids, bool tree);
+    void do_efficiency_many(const std::vector<uint32_t>& pids, bool enable);
+    void do_suspend_many(const std::vector<uint32_t>& pids, bool suspend);
+    void do_priority_many(const std::vector<uint32_t>& pids, uint32_t cls);
+    void do_restart_process(uint32_t pid, const std::wstring& name, const std::wstring& path);
+    void do_bring_to_front(uint32_t pid);
+    void do_add_rule_for_process(uint32_t pid);
+    void do_show_in_processes(uint32_t pid);
+    void do_open_finder();
+    void do_probalance_exclude(uint32_t pid);
+    void reveal_process_pid(uint32_t pid);
+    // Automation (persistent rules + ProBalance) evaluated on refresh ticks.
+    void automation_tick(uint64_t now_ms, uint32_t foreground_pid);
+    void apply_probalance_restore_on_exit();
+    const std::wstring& automation_notice() const { return probalance_notice_; }
+    uint32_t automation_notice_pid() const { return probalance_notice_pid_; }
+    bool probalance_restrained(uint32_t pid) const { return probalance_.is_restrained(pid); }
+    // Finder helpers used by the finder page / drag-drop.
+    void finder_set_path(const std::wstring& path);
+    void finder_start_scan();
+    void finder_cancel_scan();
+    void finder_apply_result(const FileLockScanResult& result);
+    void finder_on_message(std::unique_ptr<FinderMessage> msg);
+    // Rules editor helpers.
+    void rules_open_new(const std::wstring& match, bool match_path);
+    void rules_open_edit(uint64_t rule_id);
+    void rules_commit_form();
+    void rules_persist_and_reset();
     void do_dump(uint32_t pid);
     void do_open_location(const std::wstring& path);
     void do_properties(const std::wstring& path);
@@ -292,6 +346,24 @@ public:
     void settings_apply_update_install(bool ok, const std::wstring& error);
     void settings_on_update_message(std::unique_ptr<UpdateMessage> msg);
 
+    // ---- rules page (rules_view.cpp)
+    void paint_rules(Canvas& c);
+    bool mouse_rules_down(POINT pt, bool right_button);
+    bool mouse_rules_up(POINT pt);
+    bool mouse_rules_move(POINT pt);
+    bool wheel_rules(int delta, POINT pt);
+    bool key_rules_down(UINT vk, bool ctrl, bool shift);
+    void char_rules(wchar_t ch);
+
+    // ---- locked files finder page (finder_view.cpp)
+    void paint_finder(Canvas& c);
+    bool mouse_finder_down(POINT pt, bool right_button);
+    bool mouse_finder_up(POINT pt);
+    bool mouse_finder_move(POINT pt);
+    bool wheel_finder(int delta, POINT pt);
+    bool key_finder_down(UINT vk, bool ctrl, bool shift);
+    void char_finder(wchar_t ch);
+
 private:
     // ---- data
     HINSTANCE instance_ = nullptr;
@@ -316,6 +388,11 @@ private:
     POINT mouse_{ -100000, -100000 };
     bool mouse_tracking_ = false;
     Layout lt_;
+    RECT normal_rect_{}; // tracked normal (un-maximized) outer window rect, physical px
+    bool normal_rect_valid_ = false;
+    bool in_size_move_ = false;
+    void update_normal_rect();
+    void save_window_placement(bool persist);
     std::wstring status_;
     bool status_sticky_ = false;
     int page_ = PageProcesses;
@@ -337,6 +414,16 @@ private:
     CleanerInfo cleaner_;
     TaskMgrReplaceInfo taskmgr_replace_;
     core::AlertTracker alerts_;
+    core::RuleEngine rule_engine_;
+    core::ProBalanceEngine probalance_;
+    core::ProBalanceConfig probalance_cfg_;
+    std::wstring probalance_notice_;
+    uint32_t probalance_notice_pid_ = 0;
+    bool boost_pending_ = false;
+    bool boost_seen_busy_ = false;
+    ULONGLONG boost_request_tick_ = 0;
+    bool modifier_ctrl_ = false;
+    bool modifier_shift_ = false;
     bool history_dirty_ = false;
     bool sampled_once_ = false;
     bool link_ready_ = false;
@@ -356,6 +443,9 @@ private:
     ServicesViewState services_view_;
     CleanerViewState cleaner_view_;
     SettingsViewState settings_view_;
+    RulesViewState rules_view_;
+    FinderViewState finder_view_;
+    std::shared_ptr<std::atomic<bool>> finder_cancel_;
 
     // in-app update state
     UpdateUiState update_state_ = UpdateUiState::Idle;

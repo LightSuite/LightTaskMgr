@@ -224,6 +224,11 @@ void MainWindow::paint_settings(Canvas& c)
     }
     st.toggle_row_taskmgr = RECT{};
     st.toggle_box_taskmgr = RECT{};
+    st.toggle_row_probalance = RECT{};
+    st.toggle_box_probalance = RECT{};
+    st.pb_thr_minus = RECT{};
+    st.pb_thr_val = RECT{};
+    st.pb_thr_plus = RECT{};
     st.btn_open_data = RECT{};
     st.btn_update = RECT{};
     Theme& th = theme();
@@ -254,10 +259,26 @@ void MainWindow::paint_settings(Canvas& c)
     const int tm_status_h = s(20);
     const int tm_h = pad + tm_row_h + s(4) + tm_status_h + s(12);
 
+    // "ProBalance" card metrics (checkbox row + wrapped description + threshold row).
+    const wchar_t* pb_desc =
+        L"Temporarily lowers the priority of noisy background processes while system CPU stays above the "
+        L"threshold. Never touches the foreground app, system or Light processes, or apps already running at a "
+        L"non-Normal priority. Priorities are restored when load drops, on exclude, or when LightTaskMgr exits.";
+    const int pb_desc_w = std::max(s(120), inner_r - (inner_l + s(28)));
+    const int pb_desc_line_h = s(18);
+    const int pb_desc_h =
+        std::max(pb_desc_line_h, measure_wrapped(c, fonts().small, pb_desc, pb_desc_w, pb_desc_line_h));
+    const int pb_row_h = s(24) + pb_desc_h;
+    const int pb_thr_h = s(36);
+    const int pb_h = pad + title_h + title_gap + pb_row_h + s(6) + pb_thr_h + bottom_pad;
+
     auto card_h = [&](int rows) { return pad + title_h + title_gap + rows * row_h + bottom_pad; };
     const int about_h = pad + title_h + title_gap + 3 * line_h + bottom_pad;
-    st.content_h = card_h(1) /* Updates */ + card_gap + card_h(1) + card_gap + card_h(1) + card_gap + card_h(4) +
-                   card_gap + card_h(1) + card_gap + tm_h + card_gap + about_h;
+    // Priority order: Task Manager integration (N1) first; About last with
+    // Updates immediately before it (second-to-last).
+    st.content_h = tm_h + card_gap + card_h(1) /* Appearance */ + card_gap + card_h(1) /* Refresh */ + card_gap +
+                   card_h(4) /* Behavior */ + card_gap + pb_h + card_gap + card_h(1) /* Data */ + card_gap +
+                   card_h(1) /* Updates */ + card_gap + about_h;
     const int view_h = std::max(1, static_cast<int>(area.bottom - area.top));
     setp_clamp_scroll(st);
     st.scroll_track = RECT{ area.right - s(kScrollTrackInset + kScrollTrackWidth), area.top,
@@ -278,53 +299,42 @@ void MainWindow::paint_settings(Canvas& c)
     };
     auto body_top = [&](RECT card) { return card.top + pad + title_h + title_gap; };
 
-    // ---- Updates (pinned first) -------------------------------------------
+    // ---- Windows Task Manager integration (N1, top priority) --------------
     {
-        const RECT card{ card_l, y, card_r, y + card_h(1) };
-        if (draw_card_bg(card, L"Updates")) {
-            const int ry = body_top(card);
-            const int bh = s(30);
-            const int btop = ry + (row_h - bh) / 2;
-            static const wchar_t* const kUpdateLabels[] = { L"Check for updates", L"Download & install",
-                                                            L"Checking...", L"Downloading...", L"Installing..." };
-            int bw = s(132);
-            for (const wchar_t* label : kUpdateLabels)
-                bw = std::max(bw, static_cast<int>(c.text_size(fonts().button, label).cx) + s(28));
-            st.btn_update = RECT{ inner_r - bw, btop, inner_r, btop + bh };
-            const int text_right = st.btn_update.left - s(16);
-            c.text(fonts().body, L"LightTaskMgr updates", RECT{ inner_l, ry + s(2), text_right, ry + s(24) },
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
-            const std::wstring default_status =
-                L"Current version v" LIGHTTASKMGR_VERSION_WIDE L". Check GitHub for the latest release.";
-            const std::wstring& desc = update_status_.empty() ? default_status : update_status_;
-            c.text(fonts().small, desc, RECT{ inner_l, ry + s(24), text_right, ry + s(44) },
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                   update_state_ == UpdateUiState::Error ? th.bad : th.text2);
-            std::wstring btn_label = L"Check for updates";
-            bool busy = false;
-            switch (update_state_) {
-            case UpdateUiState::Checking:
-                btn_label = L"Checking...";
-                busy = true;
-                break;
-            case UpdateUiState::Downloading:
-                btn_label = L"Downloading...";
-                busy = true;
-                break;
-            case UpdateUiState::Installing:
-                btn_label = L"Installing...";
-                busy = true;
-                break;
-            case UpdateUiState::Available:
-                btn_label = L"Download & install";
-                break;
-            default:
-                break;
-            }
-            paint_btn(c, st.btn_update, btn_label, ButtonKind::Accent,
-                      rect_contains(st.btn_update, mouse_pos()), busy);
+        const RECT card{ card_l, y, card_r, y + tm_h };
+        const TaskMgrReplaceInfo& tm = taskmgr_replace();
+        const bool tm_enabled = tm.state == TaskMgrReplaceState::Enabled;
+        const int row_top = y + pad;
+        const RECT row{ inner_l, row_top, inner_r, row_top + tm_row_h };
+        const RECT box{ inner_l, row_top + s(3), inner_l + s(18), row_top + s(21) };
+        st.toggle_row_taskmgr = row;
+        st.toggle_box_taskmgr = box;
+        paint_card(c, card);
+        if (rect_contains(row, mouse_pos()))
+            c.round_fill(inner_l - s(6), row_top + s(1), inner_r + s(6), row_top + tm_row_h - s(1), s(6),
+                         style_hover_card(th));
+        paint_check_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
+                        L"Open LightTaskMgr from the Task Manager entry", tm_enabled);
+        draw_wrapped(c, fonts().small, tm_desc,
+                     RECT{ box.right + s(10), row_top + s(24), inner_r, row_top + s(24) + tm_desc_h }, th.text2,
+                     tm_desc_line_h);
+        std::wstring status;
+        COLORREF status_fg = th.text2;
+        if (tm.state == TaskMgrReplaceState::Enabled) {
+            status = L"Task Manager opens LightTaskMgr.";
+        } else if (tm.state == TaskMgrReplaceState::Disabled) {
+            status = L"Task Manager still opens Windows Task Manager.";
+        } else if (tm.state == TaskMgrReplaceState::Conflict) {
+            status = tm.detail.empty() ? L"Another app currently owns the Task Manager entry." : tm.detail;
+            status_fg = th.warn;
+        } else {
+            status = tm.detail.empty() ? L"Could not read the Task Manager entry." : tm.detail;
+            status_fg = th.warn;
         }
-        y += card_h(1) + card_gap;
+        const int status_top = row_top + tm_row_h + s(4);
+        c.text(fonts().small, status, RECT{ inner_l, status_top, inner_r, status_top + tm_status_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, status_fg);
+        y += tm_h + card_gap;
     }
 
     // ---- Appearance -------------------------------------------------------
@@ -404,7 +414,44 @@ void MainWindow::paint_settings(Canvas& c)
         y += card_h(4) + card_gap;
     }
 
-    // ---- Data -------------------------------------------------------------
+    // ---- ProBalance (N3 behavior/automation) ------------------------------
+    {
+        const RECT card{ card_l, y, card_r, y + pb_h };
+        if (draw_card_bg(card, L"ProBalance")) {
+            const int row_top = card.top + pad + title_h + title_gap;
+            const RECT row{ inner_l, row_top, inner_r, row_top + pb_row_h };
+            const RECT box{ inner_l, row_top + s(3), inner_l + s(18), row_top + s(21) };
+            st.toggle_row_probalance = row;
+            st.toggle_box_probalance = box;
+            if (rect_contains(row, mouse_pos()))
+                c.round_fill(inner_l - s(6), row_top + s(1), inner_r + s(6), row_top + pb_row_h - s(1), s(6),
+                             style_hover_card(th));
+            paint_check_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
+                            L"Keep background apps in check under high CPU load", cfg.probalance_enabled);
+            draw_wrapped(c, fonts().small, pb_desc,
+                         RECT{ box.right + s(10), row_top + s(24), inner_r, row_top + s(24) + pb_desc_h }, th.text2,
+                         pb_desc_line_h);
+            const int thr_top = row_top + pb_row_h + s(6);
+            const int stepper_h = s(26);
+            const int stepper_y = thr_top + (pb_thr_h - stepper_h) / 2;
+            const int plus_w = s(26), val_w = s(64), minus_w = s(26);
+            st.pb_thr_plus = RECT{ inner_r - plus_w, stepper_y, inner_r, stepper_y + stepper_h };
+            st.pb_thr_val = RECT{ st.pb_thr_plus.left - val_w, stepper_y, st.pb_thr_plus.left, stepper_y + stepper_h };
+            st.pb_thr_minus = RECT{ st.pb_thr_val.left - minus_w, stepper_y, st.pb_thr_val.left,
+                                    stepper_y + stepper_h };
+            const int label_right = st.pb_thr_minus.left - s(16);
+            c.text(fonts().body, L"Contention threshold", RECT{ inner_l, thr_top, label_right, thr_top + s(22) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+            c.text(fonts().small, L"System CPU percentage that counts as high load (30\u201399%).",
+                   RECT{ inner_l, thr_top + s(18), label_right, thr_top + s(36) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+            paint_stepper(c, st.pb_thr_minus, st.pb_thr_val, st.pb_thr_plus,
+                          std::to_wstring(cfg.probalance_threshold) + L"%", mouse_pos(), cfg.probalance_enabled);
+        }
+        y += pb_h + card_gap;
+    }
+
+    // ---- Data (N4 storage/integration) ------------------------------------
     {
         const RECT card{ card_l, y, card_r, y + card_h(1) };
         if (draw_card_bg(card, L"Data")) {
@@ -427,45 +474,56 @@ void MainWindow::paint_settings(Canvas& c)
         y += card_h(1) + card_gap;
     }
 
-    // ---- Windows Task Manager (opt-in IFEO redirect) ----------------------
+    // ---- Updates (second-to-last, immediately before About) --------------
     {
-        const RECT card{ card_l, y, card_r, y + tm_h };
-        const TaskMgrReplaceInfo& tm = taskmgr_replace();
-        const bool tm_enabled = tm.state == TaskMgrReplaceState::Enabled;
-        const int row_top = y + pad;
-        const RECT row{ inner_l, row_top, inner_r, row_top + tm_row_h };
-        const RECT box{ inner_l, row_top + s(3), inner_l + s(18), row_top + s(21) };
-        st.toggle_row_taskmgr = row;
-        st.toggle_box_taskmgr = box;
-        paint_card(c, card);
-        if (rect_contains(row, mouse_pos()))
-            c.round_fill(inner_l - s(6), row_top + s(1), inner_r + s(6), row_top + tm_row_h - s(1), s(6),
-                         style_hover_card(th));
-        paint_check_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
-                        L"Open LightTaskMgr from the Task Manager entry", tm_enabled);
-        draw_wrapped(c, fonts().small, tm_desc,
-                     RECT{ box.right + s(10), row_top + s(24), inner_r, row_top + s(24) + tm_desc_h }, th.text2,
-                     tm_desc_line_h);
-        std::wstring status;
-        COLORREF status_fg = th.text2;
-        if (tm.state == TaskMgrReplaceState::Enabled) {
-            status = L"Task Manager opens LightTaskMgr.";
-        } else if (tm.state == TaskMgrReplaceState::Disabled) {
-            status = L"Task Manager still opens Windows Task Manager.";
-        } else if (tm.state == TaskMgrReplaceState::Conflict) {
-            status = tm.detail.empty() ? L"Another app currently owns the Task Manager entry." : tm.detail;
-            status_fg = th.warn;
-        } else {
-            status = tm.detail.empty() ? L"Could not read the Task Manager entry." : tm.detail;
-            status_fg = th.warn;
+        const RECT card{ card_l, y, card_r, y + card_h(1) };
+        if (draw_card_bg(card, L"Updates")) {
+            const int ry = body_top(card);
+            const int bh = s(30);
+            const int btop = ry + (row_h - bh) / 2;
+            static const wchar_t* const kUpdateLabels[] = { L"Check for updates", L"Download & install",
+                                                            L"Checking...", L"Downloading...", L"Installing..." };
+            int bw = s(132);
+            for (const wchar_t* label : kUpdateLabels)
+                bw = std::max(bw, static_cast<int>(c.text_size(fonts().button, label).cx) + s(28));
+            st.btn_update = RECT{ inner_r - bw, btop, inner_r, btop + bh };
+            const int text_right = st.btn_update.left - s(16);
+            c.text(fonts().body, L"LightTaskMgr updates", RECT{ inner_l, ry + s(2), text_right, ry + s(24) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+            const std::wstring default_status =
+                L"Current version v" LIGHTTASKMGR_VERSION_WIDE L". Check GitHub for the latest release.";
+            const std::wstring& desc = update_status_.empty() ? default_status : update_status_;
+            c.text(fonts().small, desc, RECT{ inner_l, ry + s(24), text_right, ry + s(44) },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                   update_state_ == UpdateUiState::Error ? th.bad : th.text2);
+            std::wstring btn_label = L"Check for updates";
+            bool busy = false;
+            switch (update_state_) {
+            case UpdateUiState::Checking:
+                btn_label = L"Checking...";
+                busy = true;
+                break;
+            case UpdateUiState::Downloading:
+                btn_label = L"Downloading...";
+                busy = true;
+                break;
+            case UpdateUiState::Installing:
+                btn_label = L"Installing...";
+                busy = true;
+                break;
+            case UpdateUiState::Available:
+                btn_label = L"Download & install";
+                break;
+            default:
+                break;
+            }
+            paint_btn(c, st.btn_update, btn_label, ButtonKind::Accent,
+                      rect_contains(st.btn_update, mouse_pos()), busy);
         }
-        const int status_top = row_top + tm_row_h + s(4);
-        c.text(fonts().small, status, RECT{ inner_l, status_top, inner_r, status_top + tm_status_h },
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, status_fg);
-        y += tm_h + card_gap;
+        y += card_h(1) + card_gap;
     }
 
-    // ---- About ------------------------------------------------------------
+    // ---- About (last) -----------------------------------------------------
     {
         const RECT card{ card_l, y, card_r, y + about_h };
         if (draw_card_bg(card, L"About")) {
@@ -555,6 +613,31 @@ bool MainWindow::mouse_settings_down(POINT pt, bool right_button)
             persist_settings();
             return true;
         }
+    }
+    if (st.toggle_row_probalance.right > st.toggle_row_probalance.left && rect_contains(st.toggle_row_probalance, pt)) {
+        cfg.probalance_enabled = !cfg.probalance_enabled;
+        persist_settings();
+        if (!cfg.probalance_enabled) {
+            // Turning ProBalance off restores any restrained priorities immediately.
+            automation_tick(0, 0);
+        }
+        set_status(cfg.probalance_enabled ? L"ProBalance enabled. Background apps may be throttled under high CPU load."
+                                          : L"ProBalance disabled. Restrained priorities restored.");
+        return true;
+    }
+    if (st.pb_thr_minus.right > st.pb_thr_minus.left && rect_contains(st.pb_thr_minus, pt)) {
+        if (cfg.probalance_threshold > 30) {
+            cfg.probalance_threshold -= 5;
+            persist_settings();
+        }
+        return true;
+    }
+    if (st.pb_thr_plus.right > st.pb_thr_plus.left && rect_contains(st.pb_thr_plus, pt)) {
+        if (cfg.probalance_threshold < 95) {
+            cfg.probalance_threshold += 5;
+            persist_settings();
+        }
+        return true;
     }
     if (st.toggle_row_taskmgr.right > st.toggle_row_taskmgr.left && rect_contains(st.toggle_row_taskmgr, pt)) {
         do_taskmgr_replace(taskmgr_replace().state != TaskMgrReplaceState::Enabled);

@@ -10,6 +10,7 @@
 #include <vector>
 #include <wct.h>
 #include <winternl.h>
+#include <psapi.h>
 
 #define DBGHELP_TRANSLATE_TCHAR
 #include <dbghelp.h>
@@ -589,4 +590,121 @@ ActionResult action_analyze_wait_chain(uint32_t pid)
         msg += L"Wait chain: ";
     msg += details.empty() ? (L"PID " + std::to_wstring(pid)) : details;
     return ok_msg(msg);
+}
+
+ActionResult action_restart_process(uint32_t pid, const std::wstring& path)
+{
+    ActionResult fail;
+    if (!mutation_guard(pid, fail))
+        return fail;
+    const std::wstring exe = trim_copy(path);
+    if (exe.empty())
+        return err_msg(L"This process has no accessible executable path to restart.");
+    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h)
+        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+    const std::wstring name = query_process_name(pid);
+    TerminateProcess(h, 1);
+    WaitForSingleObject(h, 2000);
+    const DWORD term_err = GetLastError();
+    CloseHandle(h);
+    (void)term_err;
+    std::wstring workdir;
+    const size_t slash = exe.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        workdir = exe.substr(0, slash);
+    std::wstring cmdline = L"\"" + exe + L"\"";
+    std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+    mutable_cmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    const BOOL started = CreateProcessW(exe.c_str(), mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                                        workdir.empty() ? nullptr : workdir.c_str(), &si, &pi);
+    const DWORD start_err = started ? 0 : GetLastError();
+    if (started) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    const std::wstring label = name.empty() ? exe : name;
+    if (!started)
+        return err_msg(L"Stopped " + label + L" but could not restart it: " + format_win_error(start_err));
+    return ok_msg(L"Restarted " + label);
+}
+
+ActionResult action_bring_to_front(uint32_t pid)
+{
+    if (pid == 0)
+        return err_msg(L"No process selected");
+    struct FindData {
+        DWORD pid = 0;
+        HWND best = nullptr;
+        int best_area = -1;
+    } data;
+    data.pid = pid;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            FindData* d = reinterpret_cast<FindData*>(lp);
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid != d->pid || !IsWindowVisible(hwnd))
+                return TRUE;
+            RECT rc{};
+            if (!GetWindowRect(hwnd, &rc))
+                return TRUE;
+            const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            if (w <= 0 || h <= 0)
+                return TRUE;
+            if (GetWindow(hwnd, GW_OWNER) != nullptr)
+                return TRUE;
+            const int area = w * h;
+            if (area > d->best_area) {
+                d->best_area = area;
+                d->best = hwnd;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&data));
+    if (!data.best)
+        return err_msg(L"This process has no visible window to bring to the front.");
+    if (IsIconic(data.best))
+        ShowWindow(data.best, SW_RESTORE);
+    else
+        ShowWindow(data.best, SW_SHOW);
+    SetForegroundWindow(data.best);
+    return ok_msg(L"Brought the window of PID " + std::to_wstring(pid) + L" to the front.");
+}
+
+ActionResult action_set_affinity(uint32_t pid, uint64_t affinity_mask)
+{
+    ActionResult fail;
+    if (!mutation_guard(pid, fail))
+        return fail;
+    if (affinity_mask == 0)
+        return err_msg(L"CPU affinity mask cannot be empty");
+    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h)
+        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+    const BOOL ok = SetProcessAffinityMask(h, static_cast<DWORD_PTR>(affinity_mask));
+    const DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok)
+        return err_msg(L"Could not set CPU affinity: " + format_win_error(err));
+    return ok_msg(L"CPU affinity updated");
+}
+
+ActionResult action_smart_trim(uint32_t pid)
+{
+    ActionResult fail;
+    if (!mutation_guard(pid, fail))
+        return fail;
+    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+    if (!h)
+        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+    const BOOL ok = EmptyWorkingSet(h);
+    const DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok)
+        return err_msg(L"Could not trim working set: " + format_win_error(err));
+    return ok_msg(L"Trimmed working set");
 }

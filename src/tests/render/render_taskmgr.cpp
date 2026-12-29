@@ -27,12 +27,14 @@
 
 // Pre-include STL headers so `#define private public` does not break them.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -76,6 +78,10 @@ void clipboard_set_text(const std::wstring& text);
 #define action_open_properties fake_action_open_properties
 #define action_run_task fake_action_run_task
 #define action_analyze_wait_chain fake_action_analyze_wait_chain
+#define action_restart_process fake_action_restart_process
+#define action_bring_to_front fake_action_bring_to_front
+#define action_set_affinity fake_action_set_affinity
+#define action_smart_trim fake_action_smart_trim
 #define enumerate_services fake_enumerate_services
 #define service_start fake_service_start
 #define service_stop fake_service_stop
@@ -94,6 +100,10 @@ void clipboard_set_text(const std::wstring& text);
 #define taskmgr_replace_query fake_taskmgr_replace_query
 #define taskmgr_replace_enable fake_taskmgr_replace_enable
 #define taskmgr_replace_disable fake_taskmgr_replace_disable
+#define icon_store_start fake_icon_store_start
+#define icon_store_stop fake_icon_store_stop
+#define icon_lookup fake_icon_lookup
+#define icon_get fake_icon_get
 
 #define private public
 #define protected public
@@ -107,6 +117,8 @@ void clipboard_set_text(const std::wstring& text);
 #include "../../ui/services_view.cpp"
 #include "../../ui/cleaner_view.cpp"
 #include "../../ui/settings_view.cpp"
+#include "../../ui/rules_view.cpp"
+#include "../../ui/finder_view.cpp"
 #include "../../ui/quick_panel.cpp"
 #undef protected
 #undef private
@@ -126,6 +138,10 @@ void clipboard_set_text(const std::wstring& text);
 #undef action_open_properties
 #undef action_run_task
 #undef action_analyze_wait_chain
+#undef action_restart_process
+#undef action_bring_to_front
+#undef action_set_affinity
+#undef action_smart_trim
 #undef enumerate_services
 #undef service_start
 #undef service_stop
@@ -144,16 +160,22 @@ void clipboard_set_text(const std::wstring& text);
 #undef taskmgr_replace_query
 #undef taskmgr_replace_enable
 #undef taskmgr_replace_disable
+#undef icon_store_start
+#undef icon_store_stop
+#undef icon_lookup
+#undef icon_get
 
 // Include the platform/core headers again under their real names (their
 // include guards were set above with the fakes; declarations unchanged).
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -200,6 +222,12 @@ struct HarnessFakes {
     int update_check_calls = 0;
     int update_download_calls = 0;
     int update_install_calls = 0;
+    // locked files finder fakes
+    FileLockScanResult file_scan_result;
+    bool file_scan_cancelled = false;
+    int file_scan_calls = 0;
+    int file_close_calls = 0;
+    bool file_close_ok = true;
 };
 HarnessFakes g_fx;
 
@@ -305,9 +333,136 @@ ActionResult fake_action_run_task(const std::wstring& command, bool elevate)
     return fake_action(elevate ? L"run_task_elevated" : L"run_task", command);
 }
 ActionResult fake_action_analyze_wait_chain(uint32_t pid) { return fake_action(L"wait_chain", std::to_wstring(pid)); }
+ActionResult fake_action_restart_process(uint32_t pid, const std::wstring& path)
+{
+    return fake_action(L"restart", std::to_wstring(pid) + L":" + path);
+}
+ActionResult fake_action_bring_to_front(uint32_t pid) { return fake_action(L"bring_to_front", std::to_wstring(pid)); }
+ActionResult fake_action_set_affinity(uint32_t pid, uint64_t mask)
+{
+    return fake_action(L"affinity", std::to_wstring(pid) + L":" + std::to_wstring(mask));
+}
+ActionResult fake_action_smart_trim(uint32_t pid) { return fake_action(L"smart_trim", std::to_wstring(pid)); }
 
-// services fakes
+// Locked files finder fakes (never scan the real system in the harness).
+FileLockScanResult harness_file_lock_scan(const std::wstring& path)
+{
+    ++g_fx.file_scan_calls;
+    if (g_fx.file_scan_cancelled) {
+        FileLockScanResult r;
+        r.cancelled = true;
+        r.display_path = core::file_lock_display_path(path);
+        return r;
+    }
+    FileLockScanResult r = g_fx.file_scan_result;
+    if (r.display_path.empty())
+        r.display_path = core::file_lock_display_path(path);
+    return r;
+}
+
+ActionResult harness_file_lock_close(uint32_t pid, uint64_t handle_value, const std::wstring& handle_type)
+{
+    ++g_fx.file_close_calls;
+    ActionResult res = fake_action(L"close_handle",
+                                   std::to_wstring(pid) + L":" + std::to_wstring(handle_value) + L":" + handle_type);
+    if (!g_fx.file_close_ok) {
+        res.ok = false;
+        res.message = L"Could not close the handle: Access is denied";
+    }
+    return res;
+}
+
+// process icon fakes: deterministic synthetic app tiles (never touch real exes
+// or the shell); empty-path / name-keyed rows keep the vector fallback.
 namespace platform {
+namespace {
+ProcessIconPtr make_fake_process_icon(const std::wstring& key)
+{
+    static std::unordered_map<std::wstring, ProcessIconPtr> cache;
+    const auto it = cache.find(key);
+    if (it != cache.end())
+        return it->second;
+    static const uint32_t kPalette[] = {
+        0x0078D4u, 0x1DB954u, 0x5865F2u, 0x6C63FFu, 0xE3A008u,
+        0xD83B01u, 0x00897Bu, 0x8E44ADu, 0x2B579Au, 0xC2185Bu,
+    };
+    uint32_t h = 2166136261u;
+    for (wchar_t ch : key)
+        h = (h ^ static_cast<uint32_t>(ch)) * 16777619u;
+    const uint32_t base = kPalette[h % (sizeof(kPalette) / sizeof(kPalette[0]))];
+    const double br = static_cast<double>((base >> 16) & 0xFF);
+    const double bg = static_cast<double>((base >> 8) & 0xFF);
+    const double bb = static_cast<double>(base & 0xFF);
+    constexpr int kSize = 48;
+    auto icon = std::make_shared<ProcessIcon>();
+    icon->size = kSize;
+    icon->bgra.assign(static_cast<size_t>(kSize) * kSize, 0);
+    const double half = kSize * 0.5;
+    const double rad = kSize * 0.22;
+    const double disc_r = kSize * 0.17;
+    for (int y = 0; y < kSize; ++y) {
+        for (int x = 0; x < kSize; ++x) {
+            double tile_cov = 0.0;
+            double disc_cov = 0.0;
+            for (int sy = 0; sy < 4; ++sy) {
+                for (int sx = 0; sx < 4; ++sx) {
+                    const double px = x + (sx + 0.5) / 4.0;
+                    const double py = y + (sy + 0.5) / 4.0;
+                    // Rounded square (inside test with corner radius).
+                    const double qx = std::fabs(px - half) - (half - 1.0 - rad);
+                    const double qy = std::fabs(py - half) - (half - 1.0 - rad);
+                    const double d = std::sqrt(std::max(qx, 0.0) * std::max(qx, 0.0) +
+                                               std::max(qy, 0.0) * std::max(qy, 0.0)) +
+                                     std::min(std::max(qx, qy), 0.0) - rad;
+                    if (d <= 0.0)
+                        tile_cov += 1.0;
+                    const double dx = px - half;
+                    const double dy = py - half;
+                    if (dx * dx + dy * dy <= disc_r * disc_r)
+                        disc_cov += 1.0;
+                }
+            }
+            tile_cov /= 16.0;
+            disc_cov /= 16.0;
+            const double a = tile_cov;
+            if (a <= 0.0)
+                continue;
+            const double white = std::min(disc_cov, 1.0) * 0.92 / (tile_cov > 0.0 ? tile_cov : 1.0);
+            const double r = br + (255.0 - br) * white;
+            const double g = bg + (255.0 - bg) * white;
+            const double b = bb + (255.0 - bb) * white;
+            const uint32_t ai = static_cast<uint32_t>(std::lround(a * 255.0));
+            auto premul = [&](double c) -> uint32_t {
+                const double v = c * a;
+                return static_cast<uint32_t>(std::clamp(std::lround(v), 0L, 255L));
+            };
+            icon->bgra[static_cast<size_t>(y) * kSize + x] =
+                (ai << 24) | (premul(r) << 16) | (premul(g) << 8) | premul(b);
+        }
+    }
+    cache.emplace(key, icon);
+    return icon;
+}
+} // namespace
+
+void fake_icon_store_start(HWND) {}
+void fake_icon_store_stop() {}
+ProcessIconPtr fake_icon_get(const std::wstring& key, const std::wstring& exe_path, uintptr_t window)
+{
+    (void)window;
+    if (key.empty() || exe_path.empty() || key.rfind(L"name:", 0) == 0)
+        return nullptr; // vector fallback (services/unknown/empty path)
+    if (key.find(L"svchost.exe") != std::wstring::npos)
+        return nullptr; // generic service gear fallback
+    return make_fake_process_icon(key);
+}
+ProcessIconPtr fake_icon_lookup(const std::wstring& key)
+{
+    if (key.empty() || key.rfind(L"name:", 0) == 0)
+        return nullptr;
+    return make_fake_process_icon(key);
+}
+
 std::vector<ServiceEntry> fake_enumerate_services() { return g_fx.services; }
 ActionResult fake_service_start(const std::wstring& name) { return fake_action(L"service_start", name); }
 ActionResult fake_service_stop(const std::wstring& name) { return fake_action(L"service_stop", name); }
@@ -657,6 +812,26 @@ core::Snapshot make_fake_snapshot()
         s.groups.push_back(make_proc_group(p, gname));
     }
 
+    // Best-effort top-level windows (used by "Bring to front" enablement).
+    {
+        core::WindowInfo w;
+        w.pid = 4100;
+        w.hwnd = 0x1001;
+        w.title = L"Microsoft Edge";
+        w.class_name = L"Chrome_WidgetWin_1";
+        s.windows.push_back(w);
+        w.pid = 5200;
+        w.hwnd = 0x1002;
+        w.title = L"Spotify";
+        w.class_name = L"Chrome_WidgetWin_1";
+        s.windows.push_back(w);
+        w.pid = 6100;
+        w.hwnd = 0x1003;
+        w.title = L"Discord";
+        w.class_name = L"Chrome_WidgetWin_1";
+        s.windows.push_back(w);
+    }
+
     // Totals (~CPU 19%, 8.3 GB of 15.9 GB)
     s.totals.cpu_percent = 15.0;
     s.totals.mem_bytes = 6200ULL * kMB;
@@ -691,6 +866,15 @@ platform::PerformanceData make_fake_perf()
     p.virtualization = true;
     p.virtualization_text = L"Enabled";
     p.per_core_percent = { 9.0, 7.5, 3.0, 4.5, 2.0, 5.0, 1.5, 6.0, 3.5, 2.5, 4.0, 5.5 };
+    for (int i = 0; i < 12; ++i) {
+        for (int k = 0; k < 60; ++k) {
+            const double t = static_cast<double>(k + i * 3);
+            const double base = p.per_core_percent[static_cast<size_t>(i)];
+            const double v = k == 0 ? base
+                                    : std::max(0.0, std::min(100.0, base + std::sin(t * 0.31) * (base * 0.6 + 1.5)));
+            p.per_core_hist[i][k] = static_cast<float>(v);
+        }
+    }
 
     p.mem_total = static_cast<uint64_t>(15.9 * 1024.0 * kMB);
     p.mem_used = static_cast<uint64_t>(8.5 * 1024.0 * kMB);
@@ -999,8 +1183,8 @@ CleanerInfo make_fake_cleaner()
 struct RenderWindow {
     MainWindow w;
     int dpi = 96;
-    int logical_w = 1180;
-    int logical_h = 760;
+    int logical_w = core::kDefaultWindowW;
+    int logical_h = core::kDefaultWindowH;
 };
 
 const struct {
@@ -1015,6 +1199,14 @@ const struct {
     { L"perf-memory", MainWindow::PagePerformance }, { L"perf-disk", MainWindow::PagePerformance },
     { L"perf-net", MainWindow::PagePerformance },    { L"perf-gpu", MainWindow::PagePerformance },
     { L"quick", -1 }, // tray quick-panel flyout (drawn standalone, not a page)
+    { L"processes-tree", MainWindow::PageProcesses },
+    { L"settings-probalance", MainWindow::PageSettings },
+    { L"perf-percore", MainWindow::PagePerformance },
+    { L"perf-single-core", MainWindow::PagePerformance },
+    { L"header-busy", MainWindow::PageProcesses },
+    { L"rules", MainWindow::PageRules },
+    { L"finder", MainWindow::PageFinder },
+    { L"finder-results", MainWindow::PageFinder },
 };
 const int kScreenCount = static_cast<int>(sizeof(kScreens) / sizeof(kScreens[0]));
 
@@ -1062,6 +1254,19 @@ void init_window(RenderWindow& ctx, bool dark, int dpi)
     w.services_view_ = ServicesViewState{};
     w.cleaner_view_ = CleanerViewState{};
     w.settings_view_ = SettingsViewState{};
+    w.rules_view_ = RulesViewState{};
+    w.finder_view_ = FinderViewState{};
+    w.finder_cancel_.reset();
+    w.rule_engine_.reset();
+    w.probalance_ = core::ProBalanceEngine{};
+    w.probalance_cfg_ = core::ProBalanceConfig{};
+    w.probalance_notice_.clear();
+    w.probalance_notice_pid_ = 0;
+    w.boost_pending_ = false;
+    w.boost_seen_busy_ = false;
+    w.boost_request_tick_ = 0;
+    w.modifier_ctrl_ = false;
+    w.modifier_shift_ = false;
     w.mouse_ = POINT{ -100000, -100000 };
     w.snapshot_ = make_fake_snapshot();
     w.perf_data_ = make_fake_perf();
@@ -1073,6 +1278,23 @@ void init_window(RenderWindow& ctx, bool dark, int dpi)
     w.taskmgr_replace_ = g_fx.taskmgr_replace;
     w.alerts_.reset();
     w.relayout();
+}
+
+core::FileLockEntry fake_lock_entry(uint32_t pid, const wchar_t* name, const wchar_t* display, const wchar_t* user,
+                                    const wchar_t* path, const wchar_t* type, uint64_t handle, bool can_close,
+                                    const wchar_t* hint)
+{
+    core::FileLockEntry e;
+    e.pid = pid;
+    e.name = name;
+    e.display_name = display;
+    e.user = user;
+    e.path = path;
+    e.handle_type = type;
+    e.handle_value = handle;
+    e.can_close = can_close;
+    e.close_hint = hint;
+    return e;
 }
 
 void apply_main_case(RenderWindow& ctx, const wchar_t* screen)
@@ -1091,6 +1313,91 @@ void apply_main_case(RenderWindow& ctx, const wchar_t* screen)
             w.performance_view_.selected_kind = ps.kind;
             w.performance_view_.selected_index = ps.index;
         }
+    }
+    if (wcscmp(screen, L"processes-tree") == 0) {
+        // Tree mode, multi-selection and a ProBalance restrained notice/badge.
+        w.settings_.process_tree_mode = true;
+        w.settings_.process_tree_expand_set = true;
+        w.settings_.process_tree_expanded = L"4,500,640,900,3000,4100";
+        w.processes_view_ = ProcessesViewState{};
+        w.processes_view_.tree_mode = true;
+        w.processes_view_.tree_expand_initialized = true;
+        w.processes_view_.tree_expanded = { 4, 500, 640, 900, 3000, 4100 };
+        w.processes_view_.selected_pids = { 4100, 4120, 5200 };
+        w.processes_view_.selected_pid = 5200;
+        w.probalance_.restrained_[4120] = core::ProBalanceEngine::Entry{ 0x20, 1000, L"msedge.exe" };
+        w.probalance_notice_ = L"ProBalance lowered msedge.exe to Below normal while CPU is busy.";
+        w.probalance_notice_pid_ = 4120;
+    }
+    if (wcscmp(screen, L"settings-probalance") == 0) {
+        w.settings_.probalance_enabled = true;
+        w.settings_.probalance_threshold = 75;
+        w.settings_view_.scroll = 100000; // clamps to bottom: ProBalance + About
+    }
+    if (wcscmp(screen, L"perf-percore") == 0) {
+        w.performance_view_.selected_kind = 0;
+        w.settings_.perf_cpu_mode = 1;
+    }
+    if (wcscmp(screen, L"perf-single-core") == 0) {
+        w.performance_view_.selected_kind = 0;
+        w.settings_.perf_cpu_mode = 2;
+        w.settings_.perf_cpu_core = 5;
+    }
+    if (wcscmp(screen, L"header-busy") == 0) {
+        w.cleaner_.running = true;
+        w.cleaner_.link_fresh = true;
+        w.cleaner_.status_text = L"Boost";
+        w.cleaner_.busy = false;
+        w.boost_pending_ = true;
+        w.boost_seen_busy_ = false;
+        w.boost_request_tick_ = GetTickCount64();
+    }
+    if (wcscmp(screen, L"rules") == 0) {
+        core::Rule r1;
+        r1.id = 1;
+        r1.match = L"Spotify.exe";
+        r1.priority_class = 0x4000;
+        r1.efficiency = 1;
+        r1.watchdog_enabled = true;
+        r1.cpu_threshold = 70;
+        r1.duration_s = 10;
+        r1.watchdog_action = core::RuleWatchAction::Efficiency;
+        core::Rule r2;
+        r2.id = 2;
+        r2.match = L"C:\\Program Files\\LightSuite\\*.exe";
+        r2.match_path = true;
+        r2.enabled = false;
+        r2.affinity_mask = 0xFF;
+        r2.watchdog_enabled = true;
+        r2.cpu_threshold = 85;
+        r2.duration_s = 5;
+        r2.watchdog_action = core::RuleWatchAction::SmartTrim;
+        core::Rule r3;
+        r3.id = 3;
+        r3.match = L"msedge.exe";
+        r3.priority_class = 0x40;
+        w.settings_.rules = { r1, r2, r3 };
+    }
+    if (wcscmp(screen, L"finder-results") == 0) {
+        FinderViewState& f = w.finder_view_;
+        f.path_edit.set(L"C:\\Users\\Tester\\Documents\\report.xlsx");
+        f.searched = true;
+        f.result_path = L"C:\\Users\\Tester\\Documents\\report.xlsx";
+        f.status_line = L"Found 4 processes using this path.";
+        f.needs_admin_hint = true;
+        f.entries.push_back(fake_lock_entry(
+            5200, L"Spotify.exe", L"Spotify", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe", L"File", 0x1A4, true, L""));
+        f.entries.push_back(fake_lock_entry(
+            4100, L"msedge.exe", L"Microsoft Edge", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"File", 0, false,
+            L"Close handle is only available for handles found by the deep handle scan; end the task instead."));
+        f.entries.push_back(fake_lock_entry(
+            6100, L"Discord.exe", L"Discord", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe", L"File", 0x2B0, true, L""));
+        f.entries.push_back(fake_lock_entry(4, L"System", L"System", L"NT AUTHORITY\\SYSTEM", L"", L"File", 0, false,
+                                            L"Protected system process"));
+        f.selected = 0;
     }
     w.mouse_ = POINT{ -100000, -100000 };
 }
@@ -1118,6 +1425,8 @@ QuickPanelData make_fake_quick_data(const MainWindow& w)
     }
     if (best) {
         d.top_name = best->display_name.empty() ? best->name : best->display_name;
+        d.top_path = best->path;
+        d.top_exe = best->name;
         d.top_cpu = best->cpu_percent;
     }
     d.cleaner_installed = true;
@@ -1500,7 +1809,7 @@ void ux_flow_nav(UxCtx& ux)
         w.relayout();
         char name[64];
         static const char* kSlug[] = { "processes", "performance", "history", "startup", "users",
-                                       "details", "services", "cleaner", "settings" };
+                                       "details", "services", "cleaner", "settings", "rules", "finder" };
         std::snprintf(name, sizeof(name), "nav-%s", kSlug[p]);
         const bool on_page = w.page_ == p;
         const bool search_ok = w.lt_.search_visible ==
@@ -1520,13 +1829,83 @@ void ux_flow_nav(UxCtx& ux)
             ++ux.failures;
     }
 
-    // Cleaner pill launches LightCleaner through the fake bridge.
+    // Cleaner pill: a "Boost" label must send the LightLink boost command (not
+    // launch/show LightCleaner); an "Open" label launches/opens it.
     {
         const RECT pill = w.lt_.cleaner_pill;
-        const int before = g_fx.cleaner_open_calls;
+        const int open0 = g_fx.cleaner_open_calls;
+        const int boost0 = g_fx.cleaner_boost_calls;
+        const bool label_boost = w.cleaner_pill_label() == L"LightCleaner \u00B7 Boost" &&
+                                 w.cleaner_pill_action() == CleanerPillAction::Boost;
         ux_click(w, pill);
-        ux_check(ux, flow, "cleaner-pill-open", g_fx.cleaner_open_calls == before + 1,
-                 "cleaner_open_calls=" + std::to_string(g_fx.cleaner_open_calls));
+        const bool boost_ok = g_fx.cleaner_boost_calls == boost0 + 1 && g_fx.cleaner_open_calls == open0 &&
+                              !g_fx.action_log.empty() && g_fx.action_log.back() == L"cleaner_boost:" &&
+                              w.status_ == L"Asked LightCleaner to boost this PC\u2026";
+        ux_check(ux, flow, "cleaner-pill-boost", label_boost && boost_ok,
+                 "boost_calls=" + std::to_string(g_fx.cleaner_boost_calls - boost0) +
+                     " open_calls=" + std::to_string(g_fx.cleaner_open_calls - open0));
+        w.cleaner_.status_text = L"Open";
+        w.cleaner_.link_fresh = false;
+        w.relayout();
+        const int open1 = g_fx.cleaner_open_calls;
+        const int boost1 = g_fx.cleaner_boost_calls;
+        const bool label_open = w.cleaner_pill_label() == L"LightCleaner \u00B7 Open" &&
+                                w.cleaner_pill_action() == CleanerPillAction::Open;
+        ux_click(w, pill);
+        const CleanerLaunchSpec launch = cleaner_launch_spec();
+        const bool launch_minimized = launch.parameters == L"--minimized" &&
+                                      launch.show_command == SW_SHOWMINNOACTIVE;
+        const bool open_ok = g_fx.cleaner_open_calls == open1 + 1 && g_fx.cleaner_boost_calls == boost1 &&
+                             w.status_ == L"Opening LightCleaner\u2026" && launch_minimized;
+        ux_check(ux, flow, "cleaner-pill-open", label_open && open_ok,
+                 "open_calls=" + std::to_string(g_fx.cleaner_open_calls - open1) +
+                     " boost_calls=" + std::to_string(g_fx.cleaner_boost_calls - boost1) +
+                     " launch_minimized=" + std::to_string((int)launch_minimized));
+    }
+    // Header pill busy state: while boosting LightCleaner is working, the pill
+    // shows Boosting… with a busy glyph and is disabled; it returns to Boost
+    // when LightCleaner publishes idle again (busy=0 / status idle).
+    {
+        g_fx.cleaner.running = true;
+        g_fx.cleaner.link_fresh = true;
+        g_fx.cleaner.busy = false;
+        g_fx.cleaner.status_text = L"Boost";
+        w.cleaner_ = g_fx.cleaner;
+        w.boost_pending_ = false;
+        w.boost_seen_busy_ = false;
+        w.relayout();
+        const int boost0 = g_fx.cleaner_boost_calls;
+        ux_click(w, w.lt_.cleaner_pill);
+        const bool boosting = g_fx.cleaner_boost_calls == boost0 + 1 &&
+                              w.cleaner_pill_busy() && w.cleaner_pill_action() == CleanerPillAction::None &&
+                              w.cleaner_pill_label() == L"LightCleaner \u00B7 Boosting\u2026";
+        ux_check(ux, flow, "cleaner-pill-boosting", boosting,
+                 "busy=" + std::to_string((int)w.cleaner_pill_busy()) + " boost_calls=" +
+                     std::to_string(g_fx.cleaner_boost_calls - boost0));
+        g_fx.cleaner.busy = true;
+        g_fx.cleaner.status_text = L"Cleaning";
+        w.refresh_cleaner();
+        const bool still_busy = w.cleaner_.busy && w.cleaner_pill_busy() &&
+                                w.cleaner_pill_action() == CleanerPillAction::None &&
+                                w.cleaner_pill_label() == L"LightCleaner \u00B7 Boosting\u2026";
+        g_fx.cleaner.busy = false;
+        g_fx.cleaner.status_text = L"Boost";
+        w.refresh_cleaner();
+        const bool back_idle = !w.cleaner_pill_busy() && !w.boost_pending_ &&
+                               w.cleaner_pill_action() == CleanerPillAction::Boost &&
+                               w.cleaner_pill_label() == L"LightCleaner \u00B7 Boost";
+        // Busy reported directly by LightLink without a pending local boost.
+        g_fx.cleaner.busy = true;
+        g_fx.cleaner.status_text = L"Cleaning";
+        w.refresh_cleaner();
+        const bool linked_busy = w.cleaner_pill_busy() && w.cleaner_pill_action() == CleanerPillAction::None &&
+                                 w.cleaner_pill_label() == L"LightCleaner \u00B7 Cleaning";
+        g_fx.cleaner.busy = false;
+        g_fx.cleaner.status_text = L"Boost";
+        w.refresh_cleaner();
+        ux_check(ux, flow, "cleaner-pill-busy-cycle", still_busy && back_idle && linked_busy,
+                 "still=" + std::to_string((int)still_busy) + " idle=" + std::to_string((int)back_idle) +
+                     " linked_busy=" + std::to_string((int)linked_busy));
     }
 }
 
@@ -1616,6 +1995,116 @@ void ux_flow_processes(UxCtx& ux)
         ux_check(ux, flow, "expand-edge", edge_row >= 0 && expanded_ok && child_ok,
                  "row=" + std::to_string(edge_row) + " expanded=" + std::to_string((int)expanded_ok) +
                      " child=" + std::to_string((int)child_ok));
+    }
+
+    // Process icons: path-keyed dedupe, window handle passed, fake tile drawn,
+    // vector fallback families (svchost gear / generic tile), shared geometry.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_build(w, st);
+        const core::Snapshot& snap = w.snapshot_;
+        const core::AppGroup* edge_g = nullptr;
+        for (const core::AppGroup& g : st.display_groups) {
+            if (g.main_pid == 4100) {
+                edge_g = &g;
+                break;
+            }
+        }
+        const core::ProcessInfo* p4100 = core::find_process(snap, 4100);
+        const core::ProcessInfo* p4120 = core::find_process(snap, 4120);
+        const core::ProcessInfo* svc = core::find_process(snap, 1000);
+        const core::ProcessInfo* sys = core::find_process(snap, 4);
+        const ProcsIconInfo edge_i = edge_g ? procs_icon_for_group(snap, *edge_g) : ProcsIconInfo{};
+        const ProcsIconInfo a = p4100 ? procs_icon_for_process(snap, *p4100) : ProcsIconInfo{};
+        const ProcsIconInfo b = p4120 ? procs_icon_for_process(snap, *p4120) : ProcsIconInfo{};
+        const ProcsIconInfo svc_i = svc ? procs_icon_for_process(snap, *svc) : ProcsIconInfo{};
+        const ProcsIconInfo sys_i = sys ? procs_icon_for_process(snap, *sys) : ProcsIconInfo{};
+        const platform::ProcessIconPtr edge_icon =
+            platform::fake_icon_get(edge_i.key, edge_i.path, edge_i.window);
+        const platform::ProcessIconPtr svc_icon =
+            platform::fake_icon_get(svc_i.key, svc_i.path, svc_i.window);
+        const bool keys_ok = !edge_i.key.empty() && edge_i.key == a.key && a.key == b.key &&
+                             edge_i.window == 0x1001 && edge_i.path == a.path &&
+                             edge_i.fallback == core::ProcessIconFallback::GenericProcess;
+        const bool fallback_ok = svc_i.fallback == core::ProcessIconFallback::Service &&
+                                 sys_i.fallback == core::ProcessIconFallback::GenericProcess &&
+                                 svc_icon == nullptr && edge_icon != nullptr && edge_icon->size == 48 &&
+                                 edge_icon->bgra.size() == 48u * 48u;
+        const int col_left = static_cast<int>(st.col_rects[0].left);
+        const ProcsNameLayout g_chev =
+            procs_name_layout(w, col_left, 0, w.s(34), false, 0, true, false);
+        const ProcsNameLayout g_plain =
+            procs_name_layout(w, col_left, 0, w.s(34), false, 0, false, false);
+        const ProcsNameLayout t0 = procs_name_layout(w, col_left, 0, w.s(34), true, 0, true, false);
+        const ProcsNameLayout t2 = procs_name_layout(w, col_left, 0, w.s(34), true, 2, true, false);
+        const bool geom_ok =
+            g_chev.icon.right - g_chev.icon.left == w.s(16) &&
+            g_chev.icon.left == col_left + w.s(8) + w.s(20) &&
+            g_chev.text_left == g_chev.icon.right + w.s(8) &&
+            g_chev.chevron_hit.left == col_left + w.s(4) && g_chev.chevron_hit.right == col_left + w.s(28) &&
+            g_plain.icon.left == col_left + w.s(8) &&
+            t0.icon.left == col_left + w.s(12) + w.s(20) &&
+            t2.icon.left == t0.icon.left + 2 * w.s(18) &&
+            t2.text_left == t2.icon.right + w.s(8) &&
+            t2.chevron_hit.left == col_left + w.s(12) + 2 * w.s(18);
+        int icon_changed = 0;
+        if (edge_g) {
+            const int row_index = ux_find_process_row(w, 4100, 1);
+            DibDC d;
+            if (row_index >= 0 && d.create(w.client_w_, w.client_h_, w.theme_.bg)) {
+                w.on_paint(d.mem);
+                const ProcessesViewState::Row& row = st.rows[static_cast<size_t>(row_index)];
+                const int y = st.list_area.top + row.top - st.scroll;
+                const int h = row.bottom - row.top;
+                const ProcsNameLayout nl = procs_name_layout(w, col_left, y, h, false, 0, true, false);
+                if (col_left + w.s(2) >= 0 && col_left + w.s(2) < d.w && y + h / 2 >= 0 && y + h / 2 < d.h) {
+                    const uint32_t row_bg = d.at(col_left + w.s(2), y + h / 2);
+                    for (int yy = nl.icon.top; yy < nl.icon.bottom; ++yy) {
+                        for (int xx = nl.icon.left; xx < nl.icon.right; ++xx) {
+                            if (xx >= 0 && yy >= 0 && xx < d.w && yy < d.h && d.at(xx, yy) != row_bg)
+                                ++icon_changed;
+                        }
+                    }
+                }
+                d.destroy();
+            }
+        }
+        ux_check(ux, flow, "process-icons", keys_ok && fallback_ok && geom_ok && icon_changed > 40,
+                 "keys=" + std::to_string((int)keys_ok) + " fallback=" + std::to_string((int)fallback_ok) +
+                     " geom=" + std::to_string((int)geom_ok) + " icon_px=" + std::to_string(icon_changed));
+    }
+
+    // Tree indentation geometry shares the same icon/text layout as paint + hit-test.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        w.settings_.process_tree_mode = true;
+        st.tree_mode = true;
+        st.model_valid = false;
+        procs_build(w, st);
+        const int col_left = static_cast<int>(st.col_rects[0].left);
+        bool indent_ok = false;
+        int checked = 0;
+        for (const ProcessesViewState::Row& row : st.rows) {
+            if (row.kind != 3)
+                continue;
+            const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(row.tree_node)];
+            const ProcsNameLayout nl = procs_name_layout(w, col_left, 0, w.s(34), true, row.depth,
+                                                         node.has_children, false);
+            const int base = col_left + w.s(12) + w.s(18) * std::max(0, row.depth);
+            if (nl.icon.left != base + (node.has_children ? w.s(20) : w.s(4)) ||
+                nl.text_left != nl.icon.right + w.s(8) || nl.icon.right - nl.icon.left != w.s(16)) {
+                indent_ok = false;
+                break;
+            }
+            indent_ok = true;
+            ++checked;
+        }
+        // Restore flat grouped mode for later steps in this flow.
+        st.tree_mode = false;
+        w.settings_.process_tree_mode = false;
+        st.model_valid = false;
+        procs_build(w, st);
+        ux_check(ux, flow, "tree-icon-indent", indent_ok && checked > 3, "rows=" + std::to_string(checked));
     }
 
     // CPU header: same key toggles sort direction (desc -> asc) and persists.
@@ -2110,14 +2599,96 @@ void ux_flow_pages(UxCtx& ux)
                      std::to_string(g_fx.cleaner_open_calls));
     }
 
-    // ---- Settings: theme segments, refresh interval, confirm-end-task toggle.
+    // ---- Settings: N1 Task Manager integration first/top, then appearance,
+    // refresh, behavior, ProBalance and data; Updates second-to-last and About last.
     ux_click(w, w.nav_item_rect(MainWindow::PageSettings));
     ux_check(ux, flow, "settings-page",
              w.page_ == MainWindow::PageSettings && w.settings_.theme_mode == 1 && w.settings_.refresh_ms == 1000 &&
                  w.settings_.confirm_end_task,
              "theme_mode=" + std::to_string(w.settings_.theme_mode));
     {
-        // Updates card (pinned first): check -> available -> download & install.
+        const SettingsViewState& st = w.settings_view_;
+        const bool card_ok = st.toggle_row_taskmgr.right > st.toggle_row_taskmgr.left &&
+                             st.toggle_row_taskmgr.top >= st.area.top &&
+                             st.toggle_row_taskmgr.top < st.area.top + w.s(80) &&
+                             st.pills_theme[0].right > st.pills_theme[0].left &&
+                             st.toggle_row_taskmgr.top < st.pills_theme[0].top;
+        ux_check(ux, flow, "settings-taskmgr-top", card_ok,
+                 "tm_top=" + std::to_string(st.toggle_row_taskmgr.top) + " theme_top=" +
+                     std::to_string(st.pills_theme[0].top) + " area_top=" + std::to_string(st.area.top));
+    }
+    // ---- Windows Task Manager checkbox (N1 top card; fake IFEO calls).
+    {
+        ux_click(w, w.settings_view_.toggle_row_taskmgr);
+        const bool ok = g_fx.taskmgr_replace_enable_calls == 1 && g_fx.taskmgr_replace_disable_calls == 0 &&
+                        w.taskmgr_replace_.state == TaskMgrReplaceState::Enabled &&
+                        g_fx.taskmgr_replace.state == TaskMgrReplaceState::Enabled &&
+                        w.status_ == L"Task Manager opens LightTaskMgr.";
+        ux_check(ux, flow, "settings-taskmgr-enable", ok,
+                 "enable_calls=" + std::to_string(g_fx.taskmgr_replace_enable_calls) +
+                     " state=" + std::to_string(static_cast<int>(w.taskmgr_replace_.state)));
+    }
+    {
+        ux_click(w, w.settings_view_.toggle_row_taskmgr);
+        const bool ok = g_fx.taskmgr_replace_enable_calls == 1 && g_fx.taskmgr_replace_disable_calls == 1 &&
+                        w.taskmgr_replace_.state == TaskMgrReplaceState::Disabled &&
+                        g_fx.taskmgr_replace.state == TaskMgrReplaceState::Disabled &&
+                        w.status_ == L"Task Manager still opens Windows Task Manager.";
+        ux_check(ux, flow, "settings-taskmgr-disable", ok,
+                 "disable_calls=" + std::to_string(g_fx.taskmgr_replace_disable_calls) +
+                     " state=" + std::to_string(static_cast<int>(w.taskmgr_replace_.state)));
+    }
+    {
+        // N2: Appearance (theme segments) + Refresh interval.
+        ux_click(w, w.settings_view_.pills_theme[2]); // Dark
+        const bool dark_ok = w.settings_.theme_mode == 2 && w.theme_.dark;
+        ux_click(w, w.settings_view_.pills_theme[0]); // System
+        const Theme sys = load_theme(0);
+        const bool system_ok = w.settings_.theme_mode == 0 && w.theme_.dark == sys.dark && w.theme_.bg == sys.bg;
+        ux_click(w, w.settings_view_.pills_theme[1]); // Light (deterministic for later captures)
+        const bool light_ok = w.settings_.theme_mode == 1 && !w.theme_.dark &&
+                              g_fx.config_text.find(L"theme_mode=1") != std::wstring::npos;
+        ux_click(w, w.settings_view_.pills_refresh[2]); // 2 s
+        const bool refresh_ok = w.settings_.refresh_ms == 2000 &&
+                                g_fx.config_text.find(L"refresh_ms=2000") != std::wstring::npos;
+        ux_check(ux, flow, "settings-theme-refresh", dark_ok && system_ok && light_ok && refresh_ok,
+                 "dark=" + std::to_string((int)dark_ok) + " system=" + std::to_string((int)system_ok) +
+                     " light=" + std::to_string((int)light_ok) + " refresh=" + std::to_string((int)refresh_ok));
+    }
+    {
+        // N3: Behavior toggles.
+        const int writes0 = g_fx.writes;
+        ux_click(w, w.settings_view_.toggle_rows[0]); // Confirm before ending tasks -> off
+        const bool off_ok = !w.settings_.confirm_end_task && g_fx.writes == writes0 + 1 &&
+                            g_fx.config_text.find(L"confirm_end_task=0") != std::wstring::npos;
+        ux_click(w, w.settings_view_.toggle_rows[0]); // restore on
+        const bool on_ok = w.settings_.confirm_end_task && g_fx.writes == writes0 + 2 &&
+                           g_fx.config_text.find(L"confirm_end_task=1") != std::wstring::npos;
+        ux_check(ux, flow, "settings-toggle-confirm", off_ok && on_ok,
+                 "off=" + std::to_string((int)off_ok) + " on=" + std::to_string((int)on_ok) + " writes=" +
+                     std::to_string(g_fx.writes - writes0));
+    }
+    {
+        // Scroll to the bottom: Updates must sit above About and below ProBalance/Behavior.
+        w.on_mouse_wheel(-WHEEL_DELTA * 20, center_of(w.settings_view_.area));
+        ux_check(ux, flow, "settings-scrolled-bottom",
+                 w.page_ == MainWindow::PageSettings && w.settings_view_.scroll > 0,
+                 "scroll=" + std::to_string(w.settings_view_.scroll));
+        const SettingsViewState& st = w.settings_view_;
+        const bool order_ok = st.btn_update.right > st.btn_update.left &&
+                              rect_contains(st.area, center_of(st.btn_update)) &&
+                              st.pb_thr_val.right > st.pb_thr_val.left &&
+                              st.btn_update.top > st.pb_thr_val.top &&
+                              st.toggle_rows[2].right > st.toggle_rows[2].left &&
+                              st.pb_thr_val.top > st.toggle_rows[2].top &&
+                              st.btn_update.bottom < st.area.bottom - w.s(100);
+        ux_check(ux, flow, "settings-updates-before-about", order_ok,
+                 "update_top=" + std::to_string(st.btn_update.top) + " pb_top=" +
+                     std::to_string(st.pb_thr_val.top) + " behavior_top=" + std::to_string(st.toggle_rows[2].top) +
+                     " area_bottom=" + std::to_string(st.area.bottom));
+    }
+    {
+        // Updates card (second-to-last, immediately above About): check -> available -> download & install.
         g_fx.update_latest_version = L"v1.1.0";
         g_fx.update_available = false;
         ux_click(w, w.settings_view_.btn_update);
@@ -2145,62 +2716,632 @@ void ux_flow_pages(UxCtx& ux)
         w.update_status_.clear();
         w.update_info_ = UpdateCheckResult{};
     }
-    {
-        ux_click(w, w.settings_view_.pills_theme[2]); // Dark
-        const bool dark_ok = w.settings_.theme_mode == 2 && w.theme_.dark;
-        ux_click(w, w.settings_view_.pills_theme[0]); // System
-        const Theme sys = load_theme(0);
-        const bool system_ok = w.settings_.theme_mode == 0 && w.theme_.dark == sys.dark && w.theme_.bg == sys.bg;
-        ux_click(w, w.settings_view_.pills_theme[1]); // Light (deterministic for later captures)
-        const bool light_ok = w.settings_.theme_mode == 1 && !w.theme_.dark &&
-                              g_fx.config_text.find(L"theme_mode=1") != std::wstring::npos;
-        ux_click(w, w.settings_view_.pills_refresh[2]); // 2 s
-        const bool refresh_ok = w.settings_.refresh_ms == 2000 &&
-                                g_fx.config_text.find(L"refresh_ms=2000") != std::wstring::npos;
-        ux_check(ux, flow, "settings-theme-refresh", dark_ok && system_ok && light_ok && refresh_ok,
-                 "dark=" + std::to_string((int)dark_ok) + " system=" + std::to_string((int)system_ok) +
-                     " light=" + std::to_string((int)light_ok) + " refresh=" + std::to_string((int)refresh_ok));
-    }
-    {
-        const int writes0 = g_fx.writes;
-        ux_click(w, w.settings_view_.toggle_rows[0]); // Confirm before ending tasks -> off
-        const bool off_ok = !w.settings_.confirm_end_task && g_fx.writes == writes0 + 1 &&
-                            g_fx.config_text.find(L"confirm_end_task=0") != std::wstring::npos;
-        ux_click(w, w.settings_view_.toggle_rows[0]); // restore on
-        const bool on_ok = w.settings_.confirm_end_task && g_fx.writes == writes0 + 2 &&
-                           g_fx.config_text.find(L"confirm_end_task=1") != std::wstring::npos;
-        ux_check(ux, flow, "settings-toggle-confirm", off_ok && on_ok,
-                 "off=" + std::to_string((int)off_ok) + " on=" + std::to_string((int)on_ok) + " writes=" +
-                     std::to_string(g_fx.writes - writes0));
-    }
+}
 
-    // ---- Windows Task Manager checkbox (scrolled into view; fake IFEO calls).
+int ux_count_action(const std::vector<std::wstring>& log, size_t from, const std::wstring& prefix)
+{
+    int n = 0;
+    for (size_t i = from; i < log.size(); ++i) {
+        if (log[i].rfind(prefix, 0) == 0)
+            ++n;
+    }
+    return n;
+}
+
+void ux_flow_features(UxCtx& ux)
+{
+    const std::string flow = "features";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+    ProcessesViewState& pst = w.processes_view_;
+
+    // ---- Tree view: toggle, aggregates, indentation.
+    procs_build(w, pst); // fills toolbar geometry before the first click
+    ux_click(w, pst.toggle_tree);
+    procs_build(w, pst);
     {
-        w.on_mouse_wheel(-WHEEL_DELTA * 4, center_of(w.settings_view_.area));
-        ux_check(ux, flow, "settings-taskmgr-card",
-                 w.settings_view_.scroll > 0 && w.taskmgr_replace_.state == TaskMgrReplaceState::Disabled &&
-                     g_fx.taskmgr_replace_enable_calls == 0 && g_fx.taskmgr_replace_disable_calls == 0,
+        const int r4100 = ux_find_process_row(w, 4100, 3);
+        const int r4120 = ux_find_process_row(w, 4120, 3);
+        bool agg_ok = false, depth_ok = false;
+        if (r4100 >= 0) {
+            const auto& row = pst.rows[static_cast<size_t>(r4100)];
+            const auto& node = pst.tree.nodes[static_cast<size_t>(row.tree_node)];
+            agg_ok = node.aggregate.process_count == 2 &&
+                     node.aggregate.mem_bytes == (420ULL + 180ULL) * kMB &&
+                     node.aggregate.cpu_percent > 8.29 && node.aggregate.cpu_percent < 8.31;
+        }
+        if (r4120 >= 0) {
+            const auto& row = pst.rows[static_cast<size_t>(r4120)];
+            depth_ok = row.depth > 0 && row.depth == pst.tree.nodes[static_cast<size_t>(row.tree_node)].depth;
+        }
+        ux_check(ux, flow, "tree-toggle-aggregate",
+                 pst.tree_mode && w.settings_.process_tree_mode && w.settings_.process_tree_expand_set &&
+                     r4100 >= 0 && r4120 >= 0 && agg_ok && depth_ok &&
+                     pst.rows[static_cast<size_t>(r4120)].top > pst.rows[static_cast<size_t>(r4100)].top,
+                 "tree=" + std::to_string((int)pst.tree_mode) + " r4100=" + std::to_string(r4100) +
+                     " r4120=" + std::to_string(r4120) + " agg=" + std::to_string((int)agg_ok) +
+                     " depth=" + std::to_string((int)depth_ok));
+    }
+    // ---- Tree search keeps matches plus ancestors; collapse/expand chevron.
+    {
+        ux_type_search(w, L"msedge");
+        procs_build(w, pst);
+        const bool ancestors = ux_find_process_row(w, 4, 3) >= 0 && ux_find_process_row(w, 500, 3) >= 0 &&
+                               ux_find_process_row(w, 640, 3) >= 0 && ux_find_process_row(w, 900, 3) >= 0 &&
+                               ux_find_process_row(w, 3000, 3) >= 0 && ux_find_process_row(w, 4100, 3) >= 0 &&
+                               ux_find_process_row(w, 4120, 3) >= 0;
+        const bool absent = ux_find_process_row(w, 5200, 3) < 0;
+        const int rows_n = static_cast<int>(pst.rows.size());
+        ux_check(ux, flow, "tree-search-ancestors", ancestors && absent && rows_n == 7,
+                 "ancestors=" + std::to_string((int)ancestors) + " absent=" + std::to_string((int)absent) +
+                     " rows=" + std::to_string(rows_n));
+        ux_clear_search(w);
+        procs_build(w, pst);
+    }
+    {
+        const int r4100 = ux_find_process_row(w, 4100, 3);
+        bool collapsed = false, reexpanded = false;
+        if (r4100 >= 0) {
+            auto chevron_pt = [&]() {
+                const auto& row = pst.rows[static_cast<size_t>(ux_find_process_row(w, 4100, 3))];
+                return POINT{ pst.col_rects[0].left + w.s(12 + 18 * row.depth + 5),
+                              pst.list_area.top + (row.top + row.bottom) / 2 - pst.scroll };
+            };
+            ux_click_point(w, chevron_pt());
+            procs_build(w, pst);
+            collapsed = ux_find_process_row(w, 4120, 3) < 0 && pst.tree_expanded.count(4100) == 0 &&
+                        w.settings_.process_tree_expanded.find(L"4100") == std::wstring::npos;
+            if (ux_find_process_row(w, 4100, 3) >= 0)
+                ux_click_point(w, chevron_pt());
+            procs_build(w, pst);
+            reexpanded = ux_find_process_row(w, 4120, 3) >= 0 && pst.tree_expanded.count(4100) != 0;
+        }
+        ux_check(ux, flow, "tree-collapse-expand", r4100 >= 0 && collapsed && reexpanded,
+                 "collapsed=" + std::to_string((int)collapsed) + " reexpanded=" + std::to_string((int)reexpanded));
+    }
+    // ---- Back to flat List, multi-selection.
+    ux_click(w, pst.toggle_list);
+    procs_build(w, pst);
+    {
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        const int r6100 = ux_find_process_row(w, 6100, 1);
+        const int r7000 = ux_find_process_row(w, 7000, 1);
+        bool single = false, ctrl_two = false, shift_range = false;
+        if (r5200 >= 0) {
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+            single = pst.selected_pids.size() == 1 && pst.selected_pids.count(5200) == 1 &&
+                     pst.selected_pid == 5200;
+        }
+        if (r6100 >= 0) {
+            const POINT pt = ux_process_row_point(w, r6100, 80);
+            w.modifier_ctrl_ = true;
+            w.mouse_processes_down(pt, false);
+            w.mouse_processes_up(pt);
+            w.modifier_ctrl_ = false;
+            ctrl_two = pst.selected_pids.size() == 2 && pst.selected_pids.count(5200) == 1 &&
+                       pst.selected_pids.count(6100) == 1;
+        }
+        if (r7000 >= 0 && r6100 >= 0) {
+            const POINT pt = ux_process_row_point(w, r7000, 80);
+            w.modifier_shift_ = true;
+            w.mouse_processes_down(pt, false);
+            w.mouse_processes_up(pt);
+            w.modifier_shift_ = false;
+            shift_range = pst.selected_pids.size() == 4 && pst.selected_pids.count(6100) == 1 &&
+                          pst.selected_pids.count(5200) == 1 && pst.selected_pids.count(9100) == 1 &&
+                          pst.selected_pids.count(7000) == 1 && pst.selected_pids.count(4100) == 0;
+        }
+        ux_check(ux, flow, "multi-select",
+                 !pst.tree_mode && single && ctrl_two && shift_range && w.settings_.process_tree_mode == false,
+                 "single=" + std::to_string((int)single) + " ctrl=" + std::to_string((int)ctrl_two) +
+                     " shift=" + std::to_string((int)shift_range) + " sel=" + std::to_string(pst.selected_pids.size()));
+    }
+    {
+        // Empty-space click clears the selection (with a one-row search result).
+        ux_type_search(w, L"spotify");
+        procs_build(w, pst);
+        const POINT blank{ pst.list_area.left + w.s(80), pst.list_area.top + w.s(220) };
+        w.on_mouse_move(blank);
+        w.on_lbutton_down(blank);
+        w.on_lbutton_up(blank);
+        const bool cleared = pst.selected_pids.empty() && pst.selected_pid == 0 && pst.selected_group.empty();
+        ux_check(ux, flow, "click-empty-clears", cleared, "selected=" + std::to_string(pst.selected_pids.size()));
+        ux_clear_search(w);
+        procs_build(w, pst);
+    }
+    // ---- Batch toolbar actions (Efficiency mode + End tasks).
+    {
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        const int r6100 = ux_find_process_row(w, 6100, 1);
+        if (r5200 >= 0) {
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+            if (r6100 >= 0) {
+                const POINT pt = ux_process_row_point(w, r6100, 80);
+                w.modifier_ctrl_ = true;
+                w.mouse_processes_down(pt, false);
+                w.mouse_processes_up(pt);
+                w.modifier_ctrl_ = false;
+            }
+        }
+        const size_t log0 = g_fx.action_log.size();
+        const size_t dlg0 = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0);
+        ux_click(w, pst.btn_eff);
+        const bool eff_ok = pst.selected_pids.size() == 2 &&
+                            ux_count_action(g_fx.action_log, log0, L"efficiency_on:5200") == 1 &&
+                            ux_count_action(g_fx.action_log, log0, L"efficiency_on:6100") == 1 &&
+                            g_fx.dialogs.size() == dlg0 + 1 && g_fx.dialogs.back().title == L"Enable efficiency mode" &&
+                            w.status_ == L"Efficiency mode enabled for 2 processes.";
+        ux_check(ux, flow, "multi-efficiency", eff_ok,
+                 "actions=" + std::to_string(g_fx.action_log.size() - log0) + " status_ok=" +
+                     std::to_string((int)(w.status_ == L"Efficiency mode enabled for 2 processes.")));
+        const size_t log1 = g_fx.action_log.size();
+        const size_t dlg1 = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0);
+        ux_click(w, pst.btn_end);
+        const bool end_ok = ux_count_action(g_fx.action_log, log1, L"terminate:5200") == 1 &&
+                            ux_count_action(g_fx.action_log, log1, L"terminate:6100") == 1 &&
+                            g_fx.dialogs.size() == dlg1 + 1 && g_fx.dialogs.back().title == L"End tasks" &&
+                            w.status_ == L"Ended 2 processes.";
+        ux_check(ux, flow, "multi-end-tasks", end_ok,
+                 "actions=" + std::to_string(g_fx.action_log.size() - log1) + " status=" +
+                     std::to_string(w.status_ == L"Ended 2 processes."));
+    }
+    // ---- Tree end (count), restart, bring to front, always-for-this-app.
+    {
+        const int r4100 = ux_find_process_row(w, 4100, 1);
+        if (r4100 >= 0)
+            ux_click_point(w, ux_process_row_point(w, r4100, 80));
+        ProcsSel sel = procs_resolve_selection(w, pst);
+        const size_t dlg0 = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0);
+        const size_t log0 = g_fx.action_log.size();
+        procs_handle_action(w, pst, 3, sel);
+        const bool tree_ok = g_fx.dialogs.size() == dlg0 + 1 && g_fx.dialogs.back().title == L"End process tree" &&
+                             g_fx.dialogs.back().message.find(L"2 processes") != std::wstring::npos &&
+                             ux_count_action(g_fx.action_log, log0, L"terminate_tree:4100") == 1 &&
+                             w.status_.find(L"Ended process tree") != std::wstring::npos;
+        ux_check(ux, flow, "end-process-tree-count", tree_ok,
+                 "dialog=" + std::to_string(g_fx.dialogs.size() - dlg0) + " actions=" +
+                     std::to_string(g_fx.action_log.size() - log0));
+    }
+    {
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        if (r5200 >= 0)
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+        ProcsSel sel = procs_resolve_selection(w, pst);
+        g_fx.dialog_answers.push_back(0);
+        const size_t log0 = g_fx.action_log.size();
+        procs_handle_action(w, pst, 11, sel);
+        const bool restart_ok = ux_count_action(g_fx.action_log, log0,
+                                               L"restart:5200:C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe") == 1 &&
+                                w.status_ == L"Restarted Spotify.";
+        const size_t log1 = g_fx.action_log.size();
+        procs_handle_action(w, pst, 12, sel);
+        const bool front_ok = ux_count_action(g_fx.action_log, log1, L"bring_to_front:5200") == 1 &&
+                              w.status_ == L"Brought window to the front.";
+        ux_check(ux, flow, "restart-bring-front", restart_ok && front_ok,
+                 "restart=" + std::to_string((int)restart_ok) + " front=" + std::to_string((int)front_ok));
+    }
+    // ---- Add from process context menu ("Always for this app...").
+    {
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        if (r5200 >= 0)
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+        ProcsSel sel = procs_resolve_selection(w, pst);
+        procs_handle_action(w, pst, 13, sel);
+        const bool prefill = w.page_ == MainWindow::PageRules && w.rules_view_.form_active &&
+                             !w.rules_view_.form_editing && w.rules_view_.draft.match == L"Spotify.exe" &&
+                             w.rules_view_.match_edit.text == L"Spotify.exe";
+        ux_check(ux, flow, "rule-from-process", prefill,
+                 "page=" + std::to_string(w.page_) + " active=" + std::to_string((int)w.rules_view_.form_active) +
+                     " match_ok=" + std::to_string((int)(w.rules_view_.draft.match == L"Spotify.exe")));
+    }
+    // ---- Rules page: edit form controls, save, toggle, edit, delete, manual add.
+    {
+        RulesViewState& rs = w.rules_view_;
+        ux_click(w, rs.pill_priority[2]); // Below normal
+        ux_click(w, rs.pill_eff[2]);      // On
+        ux_click(w, rs.chk_watchdog_row); // watchdog on
+        ux_click(w, rs.pill_watch[1]);    // Efficiency
+        ux_click(w, rs.st_thr_plus);      // 85
+        ux_click(w, rs.st_dur_plus);      // 6 s
+        ux_click(w, rs.btn_save);
+        const bool saved = w.settings_.rules.size() == 1 && !rs.form_active &&
+                           w.settings_.rules[0].match == L"Spotify.exe" && w.settings_.rules[0].priority_class == 0x4000 &&
+                           w.settings_.rules[0].efficiency == 1 && w.settings_.rules[0].watchdog_enabled &&
+                           w.settings_.rules[0].cpu_threshold == 85 && w.settings_.rules[0].duration_s == 6 &&
+                           w.settings_.rules[0].watchdog_action == core::RuleWatchAction::Efficiency &&
+                           w.status_ == L"Rule saved." &&
+                           g_fx.config_text.find(L"rules=1;1;0;16384") != std::wstring::npos;
+        ux_check(ux, flow, "rules-save", saved,
+                 "rules=" + std::to_string(w.settings_.rules.size()) + " active=" +
+                     std::to_string((int)rs.form_active));
+    }
+    {
+        RulesViewState& rs = w.rules_view_;
+        ux_click(w, rs.rows[0].toggle_hit);
+        const bool off = !w.settings_.rules[0].enabled && w.status_ == L"Rule disabled." &&
+                         g_fx.config_text.find(L"rules=1;0;") != std::wstring::npos;
+        ux_click(w, rs.rows[0].toggle_hit);
+        const bool on = w.settings_.rules[0].enabled && w.status_ == L"Rule enabled.";
+        ux_check(ux, flow, "rules-toggle", off && on,
+                 "off=" + std::to_string((int)off) + " on=" + std::to_string((int)on));
+        ux_click(w, rs.rows[0].btn_edit);
+        const bool editing = rs.form_active && rs.form_editing && rs.match_edit.text == L"Spotify.exe";
+        ux_check(ux, flow, "rules-edit-open", editing, "editing=" + std::to_string((int)editing));
+    }
+    {
+        RulesViewState& rs = w.rules_view_;
+        ux_click(w, rs.pill_priority[5]); // High
+        ux_click(w, rs.btn_save);
+        const bool ok = !rs.form_active && w.settings_.rules.size() == 1 &&
+                        w.settings_.rules[0].priority_class == 0x80 && w.settings_.rules[0].id == 1;
+        ux_check(ux, flow, "rules-edit-save", ok,
+                 "prio=" + std::to_string(w.settings_.rules.empty() ? 0 : w.settings_.rules[0].priority_class));
+    }
+    {
+        RulesViewState& rs = w.rules_view_;
+        ux_click(w, rs.rows[0].btn_delete);
+        const bool deleted = w.settings_.rules.empty() && w.status_ == L"Rule deleted.";
+        ux_check(ux, flow, "rules-delete", deleted,
+                 "deleted=" + std::to_string((int)deleted) + " rules=" + std::to_string(w.settings_.rules.size()));
+    }
+    {
+        RulesViewState& rs = w.rules_view_;
+        ux_click(w, rs.btn_add);
+        for (wchar_t ch : std::wstring(L"notepad.exe"))
+            w.on_char(ch);
+        ux_check(ux, flow, "rules-add-form", rs.form_active && rs.match_edit.text == L"notepad.exe",
+                 "form=" + std::to_string((int)rs.form_active) + " text=" + std::to_string(rs.match_edit.text.size()));
+        ux_click(w, rs.btn_save);
+        const bool added = w.settings_.rules.size() == 1 && w.settings_.rules[0].match == L"notepad.exe" &&
+                           w.settings_.rules[0].enabled && w.settings_.rules[0].watchdog_enabled == false;
+        ux_check(ux, flow, "rules-add-manual", added,
+                 "rules=" + std::to_string(w.settings_.rules.size()));
+    }
+    // ---- Settings ProBalance card: toggle + threshold stepper, persisted.
+    {
+        ux_click(w, w.nav_item_rect(MainWindow::PageSettings));
+        ux_check(ux, flow, "settings-probalance-page", w.page_ == MainWindow::PageSettings, "page=settings");
+        w.on_mouse_wheel(-WHEEL_DELTA * 6, center_of(w.settings_view_.area));
+        ux_check(ux, flow, "settings-probalance-card",
+                 w.page_ == MainWindow::PageSettings && !w.settings_.probalance_enabled &&
+                     w.settings_view_.scroll > 0,
                  "scroll=" + std::to_string(w.settings_view_.scroll));
+        const int writes0 = g_fx.writes;
+        ux_click(w, w.settings_view_.toggle_row_probalance);
+        const bool on = w.settings_.probalance_enabled && g_fx.writes == writes0 + 1 &&
+                        g_fx.config_text.find(L"probalance_enabled=1") != std::wstring::npos;
+        ux_click(w, w.settings_view_.pb_thr_plus);
+        const bool plus = w.settings_.probalance_threshold == 75 &&
+                          g_fx.config_text.find(L"probalance_threshold=75") != std::wstring::npos;
+        ux_click(w, w.settings_view_.pb_thr_minus);
+        const bool minus = w.settings_.probalance_threshold == 70;
+        ux_click(w, w.settings_view_.toggle_row_probalance);
+        const bool off = !w.settings_.probalance_enabled &&
+                         g_fx.config_text.find(L"probalance_enabled=0") != std::wstring::npos &&
+                         w.status_.find(L"ProBalance disabled") != std::wstring::npos;
+        ux_check(ux, flow, "settings-probalance-controls", on && plus && minus && off,
+                 "on=" + std::to_string((int)on) + " plus=" + std::to_string((int)plus) +
+                     " minus=" + std::to_string((int)minus) + " off=" + std::to_string((int)off));
+    }
+    // ---- ProBalance: restrain, exclude, restore, disable, critical skip.
+    ux_click(w, w.nav_item_rect(MainWindow::PageProcesses));
+    w.settings_.rules.clear();
+    w.rule_engine_.reset();
+    w.probalance_ = core::ProBalanceEngine{};
+    w.probalance_notice_.clear();
+    w.probalance_notice_pid_ = 0;
+    {
+        auto set_proc = [&](uint32_t pid, double cpu, uint32_t prio) {
+            for (core::ProcessInfo& p : w.snapshot_.processes) {
+                if (p.pid == pid) {
+                    p.cpu_percent = cpu;
+                    p.priority_class = prio;
+                }
+            }
+        };
+        for (core::ProcessInfo& p : w.snapshot_.processes) {
+            if (p.pid != 5200 && p.pid != 6100 && p.pid != 4 && p.pid != 900 && p.pid != 7000 &&
+                p.pid != 3000 && p.pid != 2100 && p.pid != 8000)
+                p.cpu_percent = 0.5;
+        }
+        set_proc(4, 95.0, 0x20);    // System (pid 4 / protected)
+        set_proc(900, 95.0, 0x20);  // dwm (protected)
+        set_proc(7000, 90.0, 0x20); // LightMusic (Light family)
+        set_proc(8000, 90.0, 0x20); // LightTaskMgr (Light family)
+        set_proc(3000, 95.0, 0x20); // explorer = foreground
+        set_proc(2100, 90.0, 0x4000); // SearchIndexer already Below normal
+        set_proc(5200, 60.0, 0x20);
+        set_proc(6100, 50.0, 0x20);
+        w.perf_data_.cpu_percent = 90.0;
+        w.settings_.probalance_enabled = true;
+        w.settings_.probalance_threshold = 70;
+        const size_t log0 = g_fx.action_log.size();
+        w.automation_tick(1000, 3000);
+        auto list = w.probalance_.restrained_list();
+        const bool only_two = list.size() == 2 && w.probalance_.is_restrained(5200) &&
+                              w.probalance_.is_restrained(6100);
+        const bool skipped = !w.probalance_.is_restrained(4) && !w.probalance_.is_restrained(900) &&
+                             !w.probalance_.is_restrained(7000) && !w.probalance_.is_restrained(8000) &&
+                             !w.probalance_.is_restrained(3000) && !w.probalance_.is_restrained(2100);
+        const bool acted = ux_count_action(g_fx.action_log, log0, L"priority:5200:16384") == 1 &&
+                           ux_count_action(g_fx.action_log, log0, L"priority:6100:16384") == 1 &&
+                           g_fx.action_log.size() == log0 + 2;
+        const bool notice = w.probalance_notice_pid_ == 5200 &&
+                            w.probalance_notice_.find(L"Spotify.exe") != std::wstring::npos;
+        ux_check(ux, flow, "probalance-restrain", only_two && skipped && acted && notice,
+                 "restrained=" + std::to_string(list.size()) + " acted=" + std::to_string(g_fx.action_log.size() - log0) +
+                     " skipped=" + std::to_string((int)skipped) + " notice=" + std::to_string((int)notice));
     }
     {
-        ux_click(w, w.settings_view_.toggle_row_taskmgr);
-        const bool ok = g_fx.taskmgr_replace_enable_calls == 1 && g_fx.taskmgr_replace_disable_calls == 0 &&
-                        w.taskmgr_replace_.state == TaskMgrReplaceState::Enabled &&
-                        g_fx.taskmgr_replace.state == TaskMgrReplaceState::Enabled &&
-                        w.status_ == L"Task Manager opens LightTaskMgr.";
-        ux_check(ux, flow, "settings-taskmgr-enable", ok,
-                 "enable_calls=" + std::to_string(g_fx.taskmgr_replace_enable_calls) +
-                     " state=" + std::to_string(static_cast<int>(w.taskmgr_replace_.state)));
+        const size_t log0 = g_fx.action_log.size();
+        ux_click(w, pst.notice_exclude);
+        const bool ok = !w.probalance_.is_restrained(5200) && w.probalance_.is_restrained(6100) &&
+                        w.probalance_notice_.empty() && w.probalance_notice_pid_ == 0 &&
+                        ux_count_action(g_fx.action_log, log0, L"priority:5200:32") == 1 &&
+                        w.status_.find(L"Excluded Spotify.exe from ProBalance") != std::wstring::npos;
+        ux_check(ux, flow, "probalance-exclude", ok,
+                 "restrained6100=" + std::to_string((int)w.probalance_.is_restrained(6100)) +
+                     " status=" + std::to_string(w.status_.find(L"Excluded") != std::wstring::npos));
     }
     {
-        ux_click(w, w.settings_view_.toggle_row_taskmgr);
-        const bool ok = g_fx.taskmgr_replace_enable_calls == 1 && g_fx.taskmgr_replace_disable_calls == 1 &&
-                        w.taskmgr_replace_.state == TaskMgrReplaceState::Disabled &&
-                        g_fx.taskmgr_replace.state == TaskMgrReplaceState::Disabled &&
-                        w.status_ == L"Task Manager still opens Windows Task Manager.";
-        ux_check(ux, flow, "settings-taskmgr-disable", ok,
-                 "disable_calls=" + std::to_string(g_fx.taskmgr_replace_disable_calls) +
-                     " state=" + std::to_string(static_cast<int>(w.taskmgr_replace_.state)));
+        w.perf_data_.cpu_percent = 40.0;
+        const size_t log0 = g_fx.action_log.size();
+        w.automation_tick(2000, 3000);
+        const bool ok = w.probalance_.restrained_list().empty() &&
+                        ux_count_action(g_fx.action_log, log0, L"priority:6100:32") == 1 &&
+                        w.probalance_notice_.empty();
+        ux_check(ux, flow, "probalance-restore", ok,
+                 "actions=" + std::to_string(g_fx.action_log.size() - log0));
+    }
+    {
+        w.perf_data_.cpu_percent = 90.0;
+        w.automation_tick(3000, 3000);
+        const bool restrained = w.probalance_.is_restrained(6100);
+        w.settings_.probalance_enabled = false;
+        const size_t log0 = g_fx.action_log.size();
+        w.automation_tick(4000, 3000);
+        const bool restored = restrained && w.probalance_.restrained_list().empty() &&
+                              ux_count_action(g_fx.action_log, log0, L"priority:6100:32") == 1;
+        ux_check(ux, flow, "probalance-disable-restores", restored,
+                 "restrained=" + std::to_string((int)restrained) + " actions=" +
+                     std::to_string(g_fx.action_log.size() - log0));
+    }
+    {
+        // Only protected / light / non-Normal / foreground processes are busy:
+        // ProBalance must not touch any of them.
+        w.probalance_ = core::ProBalanceEngine{};
+        w.settings_.probalance_enabled = true;
+        for (core::ProcessInfo& p : w.snapshot_.processes) {
+            if (p.pid != 4 && p.pid != 900 && p.pid != 7000 && p.pid != 3000 && p.pid != 2100 && p.pid != 8000)
+                p.cpu_percent = 0.5;
+        }
+        const size_t log0 = g_fx.action_log.size();
+        w.automation_tick(5000, 3000);
+        const bool ok = w.probalance_.restrained_list().empty() && g_fx.action_log.size() == log0;
+        ux_check(ux, flow, "probalance-critical-skip", ok,
+                 "restrained=" + std::to_string(w.probalance_.restrained_list().size()) + " actions=" +
+                     std::to_string(g_fx.action_log.size() - log0));
+    }
+    // ---- Rule engine actions (persistent priority + watchdog) via automation tick.
+    {
+        w.settings_.probalance_enabled = false;
+        w.rule_engine_.reset();
+        core::Rule rp;
+        rp.id = 10;
+        rp.match = L"Spotify.exe";
+        rp.priority_class = 0x4000;
+        core::Rule rw;
+        rw.id = 11;
+        rw.match = L"Discord.exe";
+        rw.watchdog_enabled = true;
+        rw.cpu_threshold = 40;
+        rw.duration_s = 2;
+        rw.watchdog_action = core::RuleWatchAction::Efficiency;
+        w.settings_.rules = { rp, rw };
+        for (core::ProcessInfo& p : w.snapshot_.processes) {
+            if (p.pid == 5200)
+                p.priority_class = 0x20;
+            if (p.pid == 6100) {
+                p.cpu_percent = 60.0;
+                p.priority_class = 0x20;
+            }
+        }
+        const size_t log0 = g_fx.action_log.size();
+        w.automation_tick(7000, 3000);
+        const bool first = ux_count_action(g_fx.action_log, log0, L"priority:5200:16384") == 1 &&
+                           ux_count_action(g_fx.action_log, log0, L"efficiency_on:6100") == 0;
+        w.automation_tick(9500, 3000);
+        const bool second = ux_count_action(g_fx.action_log, log0, L"priority:5200:16384") == 1 &&
+                            ux_count_action(g_fx.action_log, log0, L"efficiency_on:6100") == 1;
+        ux_check(ux, flow, "rules-engine-actions", first && second,
+                 "first=" + std::to_string((int)first) + " second=" + std::to_string((int)second));
+        w.settings_.rules.clear();
+        w.rule_engine_.reset();
+    }
+    // ---- Locked files finder (fake scan; never touches the real system).
+    {
+        w.settings_.probalance_enabled = false;
+        w.relayout();
+        // Locked files is reachable from the sidebar nav item and Ctrl+F (no header button).
+        ux_click(w, w.nav_item_rect(MainWindow::PageFinder));
+        const bool nav_ok = w.page_ == MainWindow::PageFinder;
+        w.do_open_finder();
+        const bool opened = nav_ok && w.page_ == MainWindow::PageFinder && w.finder_view_.path_focused;
+        ux_check(ux, flow, "finder-open", opened,
+                 "page=" + std::to_string(w.page_) + " focused=" + std::to_string((int)w.finder_view_.path_focused));
+    }
+    {
+        FinderViewState& fv = w.finder_view_;
+        g_fx.file_scan_result = FileLockScanResult{};
+        g_fx.file_scan_result.ok = true;
+        g_fx.file_scan_result.display_path = L"C:\\Users\\Tester\\Documents\\report.xlsx";
+        g_fx.file_scan_result.entries.push_back(fake_lock_entry(
+            5200, L"Spotify.exe", L"Spotify", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe", L"File", 0x1A4, true, L""));
+        g_fx.file_scan_result.entries.push_back(fake_lock_entry(
+            4100, L"msedge.exe", L"Microsoft Edge", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"File", 0, false,
+            L"Close handle is only available for handles found by the deep handle scan; end the task instead."));
+        w.finder_set_path(L"C:/Users/Tester/Documents/report.xlsx");
+        const int calls0 = g_fx.file_scan_calls;
+        ux_click(w, fv.btn_search);
+        const bool ok = g_fx.file_scan_calls == calls0 + 1 && !fv.busy && fv.searched && !fv.cancelled &&
+                        fv.error.empty() && fv.entries.size() == 2 && fv.selected == 0 &&
+                        fv.result_path == L"C:\\Users\\Tester\\Documents\\report.xlsx" &&
+                        fv.status_line.find(L"Found 2 processes") != std::wstring::npos;
+        ux_check(ux, flow, "finder-results", ok,
+                 "calls=" + std::to_string(g_fx.file_scan_calls - calls0) + " entries=" +
+                     std::to_string(fv.entries.size()) + " selected=" + std::to_string(fv.selected));
+    }
+    {
+        FinderViewState& fv = w.finder_view_;
+        ux_click(w, fv.btn_copy);
+        const bool copied = g_fx.clipboard == L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe" &&
+                            w.status_.find(L"Copied path") != std::wstring::npos;
+        ux_click(w, fv.btn_show);
+        procs_build(w, pst);
+        const bool shown = w.page_ == MainWindow::PageProcesses && w.processes_view_.selected_pid == 5200 &&
+                           w.processes_view_.selected_pids.count(5200) == 1 &&
+                           w.status_.find(L"Showing PID 5200") != std::wstring::npos;
+        ux_check(ux, flow, "finder-copy-show", copied && shown,
+                 "copied=" + std::to_string((int)copied) + " shown=" + std::to_string((int)shown) +
+                     " page=" + std::to_string(w.page_));
+    }
+    {
+        w.do_open_finder();
+        FinderViewState& fv = w.finder_view_;
+        // Next capture paints the finder page (and fills button geometry).
+        const int calls0 = g_fx.file_close_calls;
+        const size_t log0 = g_fx.action_log.size();
+        const size_t dlg0 = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0);
+        ux_check(ux, flow, "finder-return", w.page_ == MainWindow::PageFinder && fv.selected == 0 &&
+                 fv.entries.size() == 2, "entries=" + std::to_string(fv.entries.size()));
+        ux_click(w, fv.btn_close);
+        const bool closed = g_fx.file_close_calls == calls0 + 1 && g_fx.dialogs.size() == dlg0 + 1 &&
+                            g_fx.dialogs.back().title == L"Close handle" &&
+                            ux_count_action(g_fx.action_log, log0, L"close_handle:5200:420:File") == 1 &&
+                            w.status_ == L"Closed handle in Spotify.exe." && !fv.entries[0].can_close;
+        ux_check(ux, flow, "finder-close-handle", closed,
+                 "close_calls=" + std::to_string(g_fx.file_close_calls - calls0) + " status_ok=" +
+                     std::to_string((int)(w.status_ == L"Closed handle in Spotify.exe.")));
+    }
+    {
+        FinderViewState& fv = w.finder_view_;
+        const int calls0 = g_fx.file_close_calls;
+        const POINT row1{ fv.list_area.left + w.s(120), fv.list_area.top + w.s(34 + 12) };
+        ux_click_point(w, row1);
+        const bool selected1 = fv.selected == 1;
+        const size_t dlg0 = g_fx.dialogs.size();
+        ux_click(w, fv.btn_close);
+        const bool unsupported = selected1 && g_fx.file_close_calls == calls0 && g_fx.dialogs.size() == dlg0 &&
+                                 w.status_.find(L"Close handle is only available") != std::wstring::npos;
+        ux_check(ux, flow, "finder-close-unsupported", unsupported,
+                 "selected=" + std::to_string(fv.selected) + " calls=" +
+                     std::to_string(g_fx.file_close_calls - calls0));
+    }
+    {
+        FinderViewState& fv = w.finder_view_;
+        g_fx.file_scan_cancelled = true;
+        const int calls0 = g_fx.file_scan_calls;
+        ux_click(w, fv.btn_search);
+        const bool cancelled = g_fx.file_scan_calls == calls0 + 1 && fv.cancelled && fv.entries.empty() &&
+                               fv.status_line == L"Search cancelled.";
+        g_fx.file_scan_cancelled = false;
+        g_fx.file_scan_result = FileLockScanResult{};
+        g_fx.file_scan_result.ok = false;
+        g_fx.file_scan_result.error = L"Path not found: Z:\\missing.txt";
+        g_fx.file_scan_result.display_path = L"Z:\\missing.txt";
+        w.finder_set_path(L"Z:\\missing.txt");
+        ux_click(w, fv.btn_search);
+        const bool errored = !fv.cancelled && fv.error == L"Path not found: Z:\\missing.txt" &&
+                             fv.entries.empty() && fv.selected == -1;
+        ux_check(ux, flow, "finder-cancel-error", cancelled && errored,
+                 "cancelled=" + std::to_string((int)cancelled) + " errored=" + std::to_string((int)errored));
+    }
+    // ---- Users page hover: heat cells must not leave white pills on a hovered row.
+    {
+        ux_click(w, w.nav_item_rect(MainWindow::PageUsers));
+        ux_check(ux, flow, "users-page", w.page_ == MainWindow::PageUsers, "page=users");
+        const UsersViewState& us = w.users_view_;
+        bool hover_ok = false;
+        if (!us.rows.empty()) {
+            const UsersViewState::Row& row = us.rows[0];
+            const POINT hp{ (us.col_rects[2].left + us.col_rects[2].right) / 2,
+                            us.list_area.top + (row.top + row.bottom) / 2 - us.scroll };
+            w.on_mouse_move(hp);
+            hover_ok = rect_contains(us.list_area, hp);
+        }
+        ux_check(ux, flow, "users-hover", hover_ok, "hover=" + std::to_string((int)hover_ok));
+        w.on_mouse_leave();
+    }
+    // ---- CPU graph right-click menu: overall (default) <-> per-core grid <-> single core.
+    ux_click(w, w.nav_item_rect(MainWindow::PagePerformance));
+    {
+        const std::vector<ThemedMenuSpec> specs =
+            perfs_cpu_menu_specs(w.perf_data_, w.settings_.perf_cpu_mode, w.settings_.perf_cpu_core);
+        platform::PerformanceData empty = w.perf_data_;
+        empty.per_core_percent.clear();
+        const std::vector<ThemedMenuSpec> degraded = perfs_cpu_menu_specs(empty, 0, 0);
+        bool overall_checked = false, grid_unchecked = false, grid_enabled = false, sep_ok = false;
+        bool sub_ok = false;
+        if (specs.size() >= 4) {
+            overall_checked = specs[0].text == L"Overall utilization" && specs[0].id == kPerfCpuMenuOverall &&
+                              specs[0].checked && specs[0].enabled;
+            grid_unchecked = specs[1].text == L"Logical processors (grid)" && specs[1].id == kPerfCpuMenuGrid &&
+                             !specs[1].checked;
+            grid_enabled = specs[1].enabled;
+            sep_ok = specs[2].separator;
+            sub_ok = specs[3].submenu.size() == 12 && specs[3].submenu[0].text == L"CPU 0" &&
+                     specs[3].submenu[11].text == L"CPU 11" && specs[3].submenu[0].id == kPerfCpuMenuCoreBase &&
+                     specs[3].submenu[11].id == kPerfCpuMenuCoreBase + 11 && !specs[3].submenu[0].checked &&
+                     specs[3].submenu[0].enabled;
+        }
+        const bool degraded_ok = degraded.size() >= 4 && degraded[0].checked && !degraded[1].enabled &&
+                                  !degraded[1].checked && degraded[3].submenu.size() == 1 &&
+                                  !degraded[3].submenu[0].enabled &&
+                                  degraded[3].submenu[0].text.find(L"unavailable") != std::wstring::npos;
+        ux_check(ux, flow, "cpu-menu-options",
+                 w.page_ == MainWindow::PagePerformance && w.settings_.perf_cpu_mode == 0 && overall_checked &&
+                     grid_unchecked && grid_enabled && sep_ok && sub_ok && degraded_ok,
+                 "overall=" + std::to_string((int)overall_checked) + " grid=" + std::to_string((int)grid_enabled) +
+                     " sub=" + std::to_string((int)sub_ok) + " degraded=" + std::to_string((int)degraded_ok));
+    }
+    {
+        perfs_cpu_menu_apply(w, kPerfCpuMenuGrid);
+        const std::vector<ThemedMenuSpec> specs =
+            perfs_cpu_menu_specs(w.perf_data_, w.settings_.perf_cpu_mode, w.settings_.perf_cpu_core);
+        const bool ok = w.settings_.perf_cpu_mode == 1 && specs.size() >= 2 && specs[1].checked &&
+                        !specs[0].checked && g_fx.config_text.find(L"perf_cpu_mode=1") != std::wstring::npos &&
+                        w.performance_view_.cpu_graph_rect.right > w.performance_view_.cpu_graph_rect.left;
+        ux_check(ux, flow, "cpu-percore-grid", ok,
+                 "mode=" + std::to_string(w.settings_.perf_cpu_mode) + " rect_ok=" +
+                     std::to_string((int)(w.performance_view_.cpu_graph_rect.right >
+                                          w.performance_view_.cpu_graph_rect.left)));
+    }
+    {
+        perfs_cpu_menu_apply(w, kPerfCpuMenuCoreBase + 3);
+        const std::vector<ThemedMenuSpec> specs =
+            perfs_cpu_menu_specs(w.perf_data_, w.settings_.perf_cpu_mode, w.settings_.perf_cpu_core);
+        const bool ok = w.settings_.perf_cpu_mode == 2 && w.settings_.perf_cpu_core == 3 && specs.size() >= 4 &&
+                        specs[3].submenu.size() == 12 && specs[3].submenu[3].checked &&
+                        g_fx.config_text.find(L"perf_cpu_mode=2") != std::wstring::npos &&
+                        g_fx.config_text.find(L"perf_cpu_core=3") != std::wstring::npos;
+        ux_check(ux, flow, "cpu-single-core", ok,
+                 "mode=" + std::to_string(w.settings_.perf_cpu_mode) + " core=" +
+                     std::to_string(w.settings_.perf_cpu_core));
+    }
+    {
+        perfs_cpu_menu_apply(w, kPerfCpuMenuOverall);
+        const std::vector<ThemedMenuSpec> specs =
+            perfs_cpu_menu_specs(w.perf_data_, w.settings_.perf_cpu_mode, w.settings_.perf_cpu_core);
+        const bool ok = w.settings_.perf_cpu_mode == 0 && specs.size() >= 4 && specs[0].checked &&
+                        !specs[1].checked && g_fx.config_text.find(L"perf_cpu_mode=0") != std::wstring::npos;
+        ux_check(ux, flow, "cpu-back-overall", ok,
+                 "mode=" + std::to_string(w.settings_.perf_cpu_mode));
     }
 }
 
@@ -2254,6 +3395,10 @@ int run_ux(const std::wstring& out_dir, const std::wstring& only)
     if (want("pages")) {
         matched = true;
         ux_flow_pages(ux);
+    }
+    if (want("features")) {
+        matched = true;
+        ux_flow_features(ux);
     }
 
     std::printf("FLOWS_NOT_COVERED real process/service/startup/user enumeration and real mutations, UAC, live HWND inputs\n");

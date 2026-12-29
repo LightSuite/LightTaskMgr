@@ -52,6 +52,10 @@ public:
     // Rounded outline: outer rounded rect in edge, inner in fill.
     void ring(int l, int t, int r, int b, int radius, int thickness, COLORREF edge,
               COLORREF fill);
+    // Alpha-blends a premultiplied BGRA bitmap (0xAARRGGBB, top-down) into the
+    // rect (dx, dy, dw, dh). Downscales with a premultiplied area filter so
+    // 16 px icons stay crisp from 48 px sources; upscales bilinearly.
+    void draw_bitmap(const uint32_t* pixels, int src_w, int src_h, int dx, int dy, int dw, int dh);
 
     void text(const UiFont& font, const std::wstring& value, RECT rect, UINT format,
               COLORREF color);

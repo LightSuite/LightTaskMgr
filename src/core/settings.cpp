@@ -1,9 +1,23 @@
 #include "settings.h"
 
+#include <algorithm>
 #include <cwctype>
 
 namespace core {
 namespace {
+
+bool clamp_int(int& v, int lo, int hi)
+{
+    if (v < lo) {
+        v = lo;
+        return true;
+    }
+    if (v > hi) {
+        v = hi;
+        return true;
+    }
+    return false;
+}
 
 std::wstring trim_copy(const std::wstring& s)
 {
@@ -103,18 +117,30 @@ std::wstring settings_serialize(const Settings& settings)
     out += std::wstring(L"alerts_enabled=") + (settings.alerts_enabled ? L"1" : L"0") + L"\r\n";
     out += L"window_w=" + std::to_wstring(settings.window_w) + L"\r\n";
     out += L"window_h=" + std::to_wstring(settings.window_h) + L"\r\n";
+    out += L"window_x=" + std::to_wstring(settings.window_x) + L"\r\n";
+    out += L"window_y=" + std::to_wstring(settings.window_y) + L"\r\n";
+    out += std::wstring(L"window_position_set=") + (settings.window_position_set ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"window_maximized=") + (settings.window_maximized ? L"1" : L"0") + L"\r\n";
     out += L"nav_page=" + std::to_wstring(settings.nav_page) + L"\r\n";
     out += L"process_sort_key=" + std::to_wstring(settings.process_sort_key) + L"\r\n";
     out += std::wstring(L"process_sort_desc=") + (settings.process_sort_desc ? L"1" : L"0") + L"\r\n";
     out += L"detail_sort_key=" + std::to_wstring(settings.detail_sort_key) + L"\r\n";
     out += std::wstring(L"detail_sort_desc=") + (settings.detail_sort_desc ? L"1" : L"0") + L"\r\n";
     out += std::wstring(L"perf_show_kernel=") + (settings.perf_show_kernel ? L"1" : L"0") + L"\r\n";
+    out += L"perf_cpu_mode=" + std::to_wstring(settings.perf_cpu_mode) + L"\r\n";
+    out += L"perf_cpu_core=" + std::to_wstring(settings.perf_cpu_core) + L"\r\n";
     out += L"process_col_mask=" + std::to_wstring(settings.process_col_mask) + L"\r\n";
     out += L"process_col_widths=" + serialize_int_list(settings.process_col_widths, 7) + L"\r\n";
     out += L"process_col_order=" + serialize_int_list(settings.process_col_order, 7) + L"\r\n";
     out += L"detail_col_mask=" + std::to_wstring(settings.detail_col_mask) + L"\r\n";
     out += L"detail_col_widths=" + serialize_int_list(settings.detail_col_widths, 13) + L"\r\n";
     out += L"detail_col_order=" + serialize_int_list(settings.detail_col_order, 13) + L"\r\n";
+    out += std::wstring(L"process_tree_mode=") + (settings.process_tree_mode ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"process_tree_expand_set=") + (settings.process_tree_expand_set ? L"1" : L"0") + L"\r\n";
+    out += L"process_tree_expanded=" + settings.process_tree_expanded + L"\r\n";
+    out += std::wstring(L"probalance_enabled=") + (settings.probalance_enabled ? L"1" : L"0") + L"\r\n";
+    out += L"probalance_threshold=" + std::to_wstring(settings.probalance_threshold) + L"\r\n";
+    out += L"rules=" + rules_serialize(settings.rules) + L"\r\n";
     return out;
 }
 
@@ -171,6 +197,18 @@ bool settings_parse(const std::wstring& text, Settings& out)
         } else if (key == L"window_h" && parse_int(value, iv) && iv >= 300 && iv <= 10000) {
             out.window_h = iv;
             applied_any = true;
+        } else if (key == L"window_x" && parse_int(value, iv) && iv >= -100000 && iv <= 100000) {
+            out.window_x = iv;
+            applied_any = true;
+        } else if (key == L"window_y" && parse_int(value, iv) && iv >= -100000 && iv <= 100000) {
+            out.window_y = iv;
+            applied_any = true;
+        } else if (key == L"window_position_set" && parse_bool(value, bv)) {
+            out.window_position_set = bv;
+            applied_any = true;
+        } else if (key == L"window_maximized" && parse_bool(value, bv)) {
+            out.window_maximized = bv;
+            applied_any = true;
         } else if (key == L"nav_page" && parse_int(value, iv) && iv >= 0 && iv <= 64) {
             out.nav_page = iv;
             applied_any = true;
@@ -188,6 +226,12 @@ bool settings_parse(const std::wstring& text, Settings& out)
             applied_any = true;
         } else if (key == L"perf_show_kernel" && parse_bool(value, bv)) {
             out.perf_show_kernel = bv;
+            applied_any = true;
+        } else if (key == L"perf_cpu_mode" && parse_int(value, iv) && iv >= 0 && iv <= 2) {
+            out.perf_cpu_mode = iv;
+            applied_any = true;
+        } else if (key == L"perf_cpu_core" && parse_int(value, iv) && iv >= 0 && iv < 64) {
+            out.perf_cpu_core = iv;
             applied_any = true;
         } else if (key == L"process_col_mask" && parse_int(value, iv) && iv >= 1 && iv <= 0x7F) {
             out.process_col_mask = static_cast<uint32_t>(iv) | 1u; // Name is always visible
@@ -245,9 +289,52 @@ bool settings_parse(const std::wstring& text, Settings& out)
                     applied_any = true;
                 }
             }
+        } else if (key == L"process_tree_mode" && parse_bool(value, bv)) {
+            out.process_tree_mode = bv;
+            applied_any = true;
+        } else if (key == L"process_tree_expand_set" && parse_bool(value, bv)) {
+            out.process_tree_expand_set = bv;
+            applied_any = true;
+        } else if (key == L"process_tree_expanded") {
+            out.process_tree_expanded = value;
+            applied_any = true;
+        } else if (key == L"probalance_enabled" && parse_bool(value, bv)) {
+            out.probalance_enabled = bv;
+            applied_any = true;
+        } else if (key == L"probalance_threshold" && parse_int(value, iv) && iv >= 30 && iv <= 99) {
+            out.probalance_threshold = iv;
+            applied_any = true;
+        } else if (key == L"rules") {
+            std::vector<Rule> rules;
+            if (rules_parse(value, rules)) {
+                out.rules = std::move(rules);
+                applied_any = true;
+            }
         }
     }
     return applied_any;
+}
+
+WindowPlacement clamp_window_placement(WindowPlacement p, int work_left, int work_top, int work_right,
+                                       int work_bottom)
+{
+    const int work_w = std::max(1, work_right - work_left);
+    const int work_h = std::max(1, work_bottom - work_top);
+    clamp_int(p.w, 900, 6000);
+    clamp_int(p.h, 600, 4000);
+    if (p.w > work_w)
+        p.w = work_w;
+    if (p.h > work_h)
+        p.h = work_h;
+    if (!p.position_set) {
+        p.x = work_left + (work_w - p.w) / 2;
+        p.y = work_top + (work_h - p.h) / 2;
+        p.position_set = true;
+    } else {
+        clamp_int(p.x, work_left, std::max(work_left, work_right - p.w));
+        clamp_int(p.y, work_top, std::max(work_top, work_bottom - p.h));
+    }
+    return p;
 }
 
 } // namespace core

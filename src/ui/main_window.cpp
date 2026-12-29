@@ -21,11 +21,14 @@ namespace {
 
 const int kNavCount = MainWindow::PageCount;
 const wchar_t* kNavLabels[] = { L"Processes", L"Performance", L"App history", L"Startup apps",
-                                L"Users", L"Details", L"Services", L"Cleaner", L"Settings" };
+                                L"Users", L"Details", L"Services", L"Cleaner", L"Settings",
+                                L"Rules", L"Locked files" };
 const wchar_t* kNavGlyphs[] = { L"\uE8FD", L"\uE9D9", L"\uE81C", L"\uE7E8",
-                                L"\uE77B", L"\uE71D", L"\uE90F", L"\uE74D", L"\uE713" };
+                                L"\uE77B", L"\uE71D", L"\uE90F", L"\uE74D", L"\uE713",
+                                L"\uE8A5", L"\uE72E" };
 const wchar_t* kPageTitles[] = { L"Processes", L"Performance", L"App history", L"Startup apps",
-                                 L"Users", L"Details", L"Services", L"Cleaner", L"Settings" };
+                                 L"Users", L"Details", L"Services", L"Cleaner", L"Settings",
+                                 L"Rules", L"Locked files" };
 const wchar_t* kPageSubtitles[] = {
     L"Running apps, background processes and Windows processes",
     L"CPU, memory, disk, network and GPU over the last 60 seconds",
@@ -35,8 +38,31 @@ const wchar_t* kPageSubtitles[] = {
     L"All processes with PID, status, user, priority and path",
     L"Windows services managed through the Service Control Manager",
     L"LightCleaner integration for cleanup, boost and analysis",
-    L"Appearance, refresh, tray and safety options"
+    L"Appearance, refresh, tray and safety options",
+    L"Persistent per-app rules and watchdogs (never terminate processes)",
+    L"Find which processes are using a file or folder"
 };
+
+// Sidebar display order (page enum values stay stable for persisted nav_page).
+const int kNavOrder[] = { 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 8 };
+
+int nav_display_pos(int page)
+{
+    for (int pos = 0; pos < kNavCount; ++pos) {
+        if (kNavOrder[pos] == page)
+            return pos;
+    }
+    return 0;
+}
+
+uint32_t foreground_pid_now()
+{
+    HWND fg = GetForegroundWindow();
+    DWORD pid = 0;
+    if (fg)
+        GetWindowThreadProcessId(fg, &pid);
+    return static_cast<uint32_t>(pid);
+}
 
 constexpr int kSidebarWidth = 204;
 constexpr int kNavTop = 84;
@@ -96,8 +122,9 @@ std::wstring MainWindow::window_title()
 
 RECT MainWindow::nav_item_rect(int index) const
 {
-    return RECT{ s(12), s(kNavTop) + index * s(kNavPitch), s(kSidebarWidth) - s(12),
-                 s(kNavTop) + index * s(kNavPitch) + s(kNavHeight) };
+    const int pos = nav_display_pos(index);
+    return RECT{ s(12), s(kNavTop) + pos * s(kNavPitch), s(kSidebarWidth) - s(12),
+                 s(kNavTop) + pos * s(kNavPitch) + s(kNavHeight) };
 }
 
 bool MainWindow::page_uses_search(int page) const
@@ -105,12 +132,34 @@ bool MainWindow::page_uses_search(int page) const
     return page == PageProcesses || page == PageDetails || page == PageServices || page == PageStartup;
 }
 
+bool MainWindow::cleaner_pill_busy() const
+{
+    return boost_pending_ || (cleaner_.installed && cleaner_.link_fresh && cleaner_.busy);
+}
+
+std::wstring MainWindow::cleaner_pill_state() const
+{
+    if (!cleaner_.installed)
+        return L"Not installed";
+    if (boost_pending_)
+        return L"Boosting\u2026";
+    if (cleaner_.link_fresh && cleaner_.busy)
+        return !cleaner_.status_text.empty() ? cleaner_.status_text : std::wstring(L"Working\u2026");
+    if (!cleaner_.status_text.empty())
+        return cleaner_.status_text;
+    return cleaner_.link_fresh ? L"Boost" : L"Open";
+}
+
 std::wstring MainWindow::cleaner_pill_label() const
 {
-    std::wstring state = cleaner_.status_text;
-    if (state.empty())
-        state = cleaner_.installed ? L"Open" : L"Not installed";
-    return L"LightCleaner \u00B7 " + state;
+    return L"LightCleaner \u00B7 " + cleaner_pill_state();
+}
+
+CleanerPillAction MainWindow::cleaner_pill_action() const
+{
+    if (!cleaner_.installed || cleaner_pill_busy())
+        return CleanerPillAction::None;
+    return cleaner_pill_state() == L"Boost" ? CleanerPillAction::Boost : CleanerPillAction::Open;
 }
 
 bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_silent, std::wstring* error)
@@ -143,17 +192,41 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
     wc.lpszClassName = class_name();
     RegisterClassExW(&wc);
 
+    // Restore the persisted normal placement, validated against the work area
+    // of the monitor it belongs to (or the primary monitor when centered).
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    const int want_w = settings_.window_w > 0 ? settings_.window_w : 1180;
-    const int want_h = settings_.window_h > 0 ? settings_.window_h : 760;
-    int w = s(want_w), h = s(want_h);
+    if (settings_.window_position_set) {
+        RECT saved{ s(settings_.window_x), s(settings_.window_y),
+                    s(settings_.window_x) + s(settings_.window_w),
+                    s(settings_.window_y) + s(settings_.window_h) };
+        HMONITOR mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi))
+            work = mi.rcWork;
+    }
+    core::WindowPlacement wp;
+    wp.x = settings_.window_x;
+    wp.y = settings_.window_y;
+    wp.w = settings_.window_w > 0 ? settings_.window_w : core::kDefaultWindowW;
+    wp.h = settings_.window_h > 0 ? settings_.window_h : core::kDefaultWindowH;
+    wp.position_set = settings_.window_position_set;
+    wp.maximized = settings_.window_maximized;
+    // Pure clamp works in logical px; convert the monitor work area (physical).
+    const int work_l = MulDiv(work.left, 96, dpi_);
+    const int work_t = MulDiv(work.top, 96, dpi_);
+    const int work_r = MulDiv(work.right, 96, dpi_);
+    const int work_b = MulDiv(work.bottom, 96, dpi_);
+    wp = core::clamp_window_placement(wp, work_l, work_t, work_r, work_b);
+    int w = s(wp.w), h = s(wp.h);
     if (w > work.right - work.left)
         w = work.right - work.left;
     if (h > work.bottom - work.top)
         h = work.bottom - work.top;
-    int x = work.left + ((work.right - work.left) - w) / 2;
-    int y = work.top + ((work.bottom - work.top) - h) / 2;
+    int x = s(wp.x), y = s(wp.y);
+    x = std::max(static_cast<int>(work.left), std::min(x, static_cast<int>(work.right) - w));
+    y = std::max(static_cast<int>(work.top), std::min(y, static_cast<int>(work.bottom) - h));
 
     std::wstring title = window_title();
     hwnd_ = CreateWindowExW(0, class_name(), title.c_str(), WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr,
@@ -163,8 +236,10 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
             *error = create_error_.empty() ? L"Could not create the main window." : create_error_;
         return false;
     }
+    normal_rect_ = RECT{ x, y, x + w, y + h };
+    normal_rect_valid_ = true;
     if (!start_minimized_ && !silent_) {
-        ShowWindow(hwnd_, SW_SHOW);
+        ShowWindow(hwnd_, settings_.window_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
         UpdateWindow(hwnd_);
     }
     // Allow an unelevated launcher/second instance to wake or quit this
@@ -193,6 +268,8 @@ void MainWindow::open_show()
     }
     if (IsIconic(hwnd_))
         ShowWindow(hwnd_, SW_RESTORE);
+    else if (settings_.window_maximized)
+        ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
     else
         ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
@@ -230,10 +307,44 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         EndPaint(hwnd_, &ps);
         return 0;
     }
-    case WM_SIZE:
+    case WM_SIZE: {
         client_w_ = LOWORD(lparam);
         client_h_ = HIWORD(lparam);
         on_size();
+        const UINT sz = static_cast<UINT>(wparam);
+        if (created_ && normal_rect_valid_ && hwnd_) {
+            if (sz == SIZE_RESTORED) {
+                update_normal_rect();
+                const bool max_now = IsZoomed(hwnd_) != FALSE;
+                if (!in_size_move_ && max_now != settings_.window_maximized) {
+                    settings_.window_maximized = max_now;
+                    save_window_placement(true);
+                }
+            } else if (sz == SIZE_MAXIMIZED) {
+                if (!in_size_move_ && !settings_.window_maximized) {
+                    settings_.window_maximized = true;
+                    save_window_placement(true);
+                }
+            }
+        }
+        return 0;
+    }
+    case WM_MOVE:
+        if (created_ && normal_rect_valid_ && hwnd_ && !IsZoomed(hwnd_) && !IsIconic(hwnd_))
+            update_normal_rect();
+        return 0;
+    case WM_ENTERSIZEMOVE:
+        in_size_move_ = true;
+        return 0;
+    case WM_EXITSIZEMOVE:
+        in_size_move_ = false;
+        if (created_ && normal_rect_valid_ && hwnd_) {
+            if (!IsIconic(hwnd_) && !IsZoomed(hwnd_))
+                update_normal_rect();
+            if (!IsIconic(hwnd_))
+                settings_.window_maximized = IsZoomed(hwnd_) != FALSE;
+            save_window_placement(true);
+        }
         return 0;
     case WM_DPICHANGED: {
         int nd = HIWORD(wparam);
@@ -340,7 +451,31 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         settings_on_update_message(std::move(msg));
         return 0;
     }
+    case WM_APP_FINDER: {
+        std::unique_ptr<FinderMessage> msg(reinterpret_cast<FinderMessage*>(lparam));
+        finder_on_message(std::move(msg));
+        return 0;
+    }
+    case WM_APP_ICONS: {
+        // Worker extracted new process icons: repaint Processes/Details (and
+        // the quick panel re-reads them when next opened).
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
+    case WM_DROPFILES: {
+        HDROP drop = reinterpret_cast<HDROP>(wparam);
+        wchar_t buf[1024] = {};
+        if (DragQueryFileW(drop, 0, buf, 1024) > 0) {
+            finder_set_path(buf);
+            switch_page(PageFinder);
+            finder_start_scan();
+        }
+        DragFinish(drop);
+        return 0;
+    }
     case WM_CLOSE:
+        save_window_placement(true);
         if (settings_.minimize_to_tray && tray_added_ && !closing_) {
             ShowWindow(hwnd_, SW_HIDE);
             return 0;
@@ -361,6 +496,7 @@ bool MainWindow::on_create(HINSTANCE instance)
         page_ = PageProcesses;
 
     rebuild_fonts();
+    platform::icon_store_start(hwnd_);
     sample_now();
     refresh_services();
     refresh_startup();
@@ -375,6 +511,7 @@ bool MainWindow::on_create(HINSTANCE instance)
 
     if (!silent_ && settings_.show_tray)
         tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+    DragAcceptFiles(hwnd_, TRUE);
     apply_window_theme(hwnd_, theme_);
     RECT rc{};
     GetClientRect(hwnd_, &rc);
@@ -399,12 +536,55 @@ bool MainWindow::on_create(HINSTANCE instance)
     return true;
 }
 
+void MainWindow::update_normal_rect()
+{
+    if (!hwnd_ || !normal_rect_valid_)
+        return;
+    if (IsIconic(hwnd_) || IsZoomed(hwnd_))
+        return;
+    RECT r{};
+    if (GetWindowRect(hwnd_, &r) && r.right > r.left && r.bottom > r.top)
+        normal_rect_ = r;
+}
+
+void MainWindow::save_window_placement(bool persist)
+{
+    if (!normal_rect_valid_)
+        return;
+    if (hwnd_ && created_) {
+        if (!IsIconic(hwnd_) && !IsZoomed(hwnd_))
+            update_normal_rect();
+        if (!IsIconic(hwnd_))
+            settings_.window_maximized = IsZoomed(hwnd_) != FALSE;
+    }
+    const int logical_w = MulDiv(normal_rect_.right - normal_rect_.left, 96, dpi_);
+    const int logical_h = MulDiv(normal_rect_.bottom - normal_rect_.top, 96, dpi_);
+    const int logical_x = MulDiv(normal_rect_.left, 96, dpi_);
+    const int logical_y = MulDiv(normal_rect_.top, 96, dpi_);
+    if (logical_w >= 900 && logical_w <= 6000)
+        settings_.window_w = logical_w;
+    if (logical_h >= 600 && logical_h <= 4000)
+        settings_.window_h = logical_h;
+    if (logical_x >= -100000 && logical_x <= 100000)
+        settings_.window_x = logical_x;
+    if (logical_y >= -100000 && logical_y <= 100000)
+        settings_.window_y = logical_y;
+    settings_.window_position_set = true;
+    if (persist && created_)
+        persist_settings();
+}
+
 void MainWindow::on_destroy()
 {
     closing_ = true;
+    save_window_placement(true);
+    platform::icon_store_stop();
     KillTimer(hwnd_, TimerTick);
     KillTimer(hwnd_, TimerStatus);
     KillTimer(hwnd_, TimerTrayClick);
+    if (finder_cancel_)
+        finder_cancel_->store(true);
+    apply_probalance_restore_on_exit();
     if (history_dirty_)
         flush_history();
     if (tray_added_) {
@@ -474,9 +654,14 @@ void MainWindow::on_dpi_changed(int new_dpi, const RECT* suggested)
         dpi_ = new_dpi;
     rebuild_fonts();
     update_icons();
-    if (suggested)
+    if (suggested) {
         SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
                      suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (!IsZoomed(hwnd_) && !IsIconic(hwnd_)) {
+            normal_rect_ = *suggested;
+            normal_rect_valid_ = true;
+        }
+    }
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     client_w_ = rc.right - rc.left;
@@ -509,13 +694,15 @@ void MainWindow::relayout()
     // placed to its left when the current page supports searching.
     const std::wstring pill_label = cleaner_pill_label();
     const int pill_text_w = static_cast<int>(text_measure(fonts_.small_strong, pill_label).cx);
-    const int pill_w = std::min(s(260), std::max(s(110), pill_text_w + s(34)));
+    // Busy pills carry a leading sync glyph, so they need a little more width.
+    const int pill_extra = cleaner_.installed ? (cleaner_pill_busy() ? 46 : 34) : 34;
+    const int pill_w = std::min(s(260), std::max(s(110), pill_text_w + s(pill_extra)));
     const int pill_h = s(28), pill_y = s(12);
     lt_.cleaner_pill = RECT{ cx1 - pill_w, pill_y, cx1, pill_y + pill_h };
 
     lt_.search_visible = page_uses_search(page_);
     if (lt_.search_visible) {
-        const int avail = cx1 - cx0 - pill_w - s(16);
+        const int avail = lt_.cleaner_pill.left - s(10) - cx0;
         const int sw = std::min(s(260), std::max(s(120), avail));
         lt_.search = RECT{ lt_.cleaner_pill.left - s(10) - sw, s(11), lt_.cleaner_pill.left - s(10),
                            s(11) + s(30) };
@@ -593,9 +780,23 @@ void MainWindow::load_settings()
     if (settings_.theme_mode < 0 || settings_.theme_mode > 2)
         settings_.theme_mode = 0;
     if (settings_.window_w < 900 || settings_.window_w > 6000)
-        settings_.window_w = 1180;
+        settings_.window_w = core::kDefaultWindowW;
     if (settings_.window_h < 600 || settings_.window_h > 4000)
-        settings_.window_h = 760;
+        settings_.window_h = core::kDefaultWindowH;
+    // Backward-compatible migration: older configs only ever stored the old
+    // factory default height (760) and had no saved placement.
+    if (!settings_.window_position_set && settings_.window_h == 760)
+        settings_.window_h = core::kDefaultWindowH;
+    if (settings_.window_x < -100000 || settings_.window_x > 100000 || settings_.window_y < -100000 ||
+        settings_.window_y > 100000) {
+        settings_.window_x = 0;
+        settings_.window_y = 0;
+        settings_.window_position_set = false;
+    }
+    if (settings_.perf_cpu_mode < 0 || settings_.perf_cpu_mode > 2)
+        settings_.perf_cpu_mode = 0;
+    if (settings_.perf_cpu_core < 0 || settings_.perf_cpu_core >= 64)
+        settings_.perf_cpu_core = 0;
     if (settings_.nav_page < 0 || settings_.nav_page >= PageCount)
         settings_.nav_page = PageProcesses;
 }
@@ -623,6 +824,7 @@ void MainWindow::sample_now()
         alerts_.tick(snapshot_, now_ms);
     else
         alerts_.reset();
+    automation_tick(now_ms, foreground_pid_now());
     sampled_once_ = true;
 }
 
@@ -673,6 +875,8 @@ void MainWindow::on_mouse_move(POINT pt)
     case PageServices: mouse_services_move(pt); break;
     case PageCleaner: mouse_cleaner_move(pt); break;
     case PageSettings: mouse_settings_move(pt); break;
+    case PageRules: mouse_rules_move(pt); break;
+    case PageFinder: mouse_finder_move(pt); break;
     default: break;
     }
     if (hwnd_) {
@@ -686,6 +890,8 @@ void MainWindow::on_lbutton_down(POINT pt)
     mouse_ = pt;
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    modifier_ctrl_ = ctrl;
+    modifier_shift_ = shift;
 
     // Sidebar navigation.
     if (rect_contains(lt_.sidebar, pt)) {
@@ -708,13 +914,15 @@ void MainWindow::on_lbutton_down(POINT pt)
         return;
     }
     if (rect_contains(lt_.cleaner_pill, pt)) {
-        if (cleaner_.installed)
-            do_cleaner_open();
-        else
-            set_status(L"LightCleaner is not installed.");
+        switch (cleaner_pill_action()) {
+        case CleanerPillAction::Boost: do_cleaner_boost(); break;
+        case CleanerPillAction::Open: do_cleaner_open(); break;
+        default:
+            set_status(cleaner_.installed ? L"LightCleaner is busy\u2026" : L"LightCleaner is not installed.");
+            break;
+        }
         return;
     }
-
     switch (page_) {
     case PageProcesses: mouse_processes_down(pt, false); break;
     case PagePerformance: mouse_performance_down(pt, false); break;
@@ -725,10 +933,10 @@ void MainWindow::on_lbutton_down(POINT pt)
     case PageServices: mouse_services_down(pt, false); break;
     case PageCleaner: mouse_cleaner_down(pt, false); break;
     case PageSettings: mouse_settings_down(pt, false); break;
+    case PageRules: mouse_rules_down(pt, false); break;
+    case PageFinder: mouse_finder_down(pt, false); break;
     default: break;
     }
-    (void)ctrl;
-    (void)shift;
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -746,6 +954,8 @@ void MainWindow::on_lbutton_up(POINT pt)
     case PageServices: mouse_services_up(pt); break;
     case PageCleaner: mouse_cleaner_up(pt); break;
     case PageSettings: mouse_settings_up(pt); break;
+    case PageRules: mouse_rules_up(pt); break;
+    case PageFinder: mouse_finder_up(pt); break;
     default: break;
     }
     if (hwnd_)
@@ -765,6 +975,8 @@ void MainWindow::on_rbutton_up(POINT pt)
     case PageServices: mouse_services_down(pt, true); break;
     case PageCleaner: mouse_cleaner_down(pt, true); break;
     case PageSettings: mouse_settings_down(pt, true); break;
+    case PageRules: mouse_rules_down(pt, true); break;
+    case PageFinder: mouse_finder_down(pt, true); break;
     default: break;
     }
     if (hwnd_)
@@ -786,6 +998,8 @@ void MainWindow::on_mouse_wheel(int delta, POINT pt)
     case PageServices: handled = wheel_services(delta, pt); break;
     case PageCleaner: handled = wheel_cleaner(delta, pt); break;
     case PageSettings: handled = wheel_settings(delta, pt); break;
+    case PageRules: handled = wheel_rules(delta, pt); break;
+    case PageFinder: handled = wheel_finder(delta, pt); break;
     default: break;
     }
     if (handled && hwnd_)
@@ -808,17 +1022,24 @@ void MainWindow::on_key_down(UINT vk)
     const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
-    if (vk == VK_ESCAPE && focus_ == FocusSearch) {
-        focus_ = FocusNone;
-        search_edit_.active = false;
-        if (hwnd_)
+    // Ctrl+F is the global entry point for the "Locked files" finder.
+    if ((vk == 'F' || vk == 'f') && ctrl) {
+        do_open_finder();
+        return;
+    }
+    if (page_ == PageFinder) {
+        if (key_finder_down(vk, ctrl, shift) && hwnd_)
             InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    if ((vk == 'F' || vk == 'f') && ctrl && page_uses_search(page_)) {
-        focus_ = FocusSearch;
-        search_edit_.active = true;
-        search_edit_.select_all_text();
+    if (page_ == PageRules) {
+        if (key_rules_down(vk, ctrl, shift) && hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (vk == VK_ESCAPE && focus_ == FocusSearch) {
+        focus_ = FocusNone;
+        search_edit_.active = false;
         if (hwnd_)
             InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -877,6 +1098,8 @@ void MainWindow::on_key_down(UINT vk)
     case PageServices: handled = key_services_down(vk, ctrl, shift); break;
     case PageCleaner: handled = key_cleaner_down(vk, ctrl, shift); break;
     case PageSettings: handled = key_settings_down(vk, ctrl, shift); break;
+    case PageRules: handled = key_rules_down(vk, ctrl, shift); break;
+    case PageFinder: handled = key_finder_down(vk, ctrl, shift); break;
     default: break;
     }
     if (handled && hwnd_)
@@ -887,6 +1110,14 @@ void MainWindow::on_char(wchar_t ch)
 {
     if (ch < 0x20 && ch != L'\t')
         return;
+    if (page_ == PageFinder) {
+        char_finder(ch);
+        return;
+    }
+    if (page_ == PageRules) {
+        char_rules(ch);
+        return;
+    }
     if (focus_ == FocusSearch && search_edit_.active) {
         search_edit_.handle_char(ch, 256);
         if (hwnd_)
@@ -992,6 +1223,8 @@ void MainWindow::show_tray_quick_panel()
         }
         if (best) {
             d.top_name = best->display_name.empty() ? best->name : best->display_name;
+            d.top_path = best->path;
+            d.top_exe = best->name;
             d.top_cpu = best->cpu_percent;
         }
         d.cleaner_installed = cleaner_.installed;
@@ -1036,6 +1269,8 @@ void MainWindow::on_paint(HDC dc, const RECT* dirty)
     case PageServices: paint_services(c); break;
     case PageCleaner: paint_cleaner(c); break;
     case PageSettings: paint_settings(c); break;
+    case PageRules: paint_rules(c); break;
+    case PageFinder: paint_finder(c); break;
     default: break;
     }
     c.end(0, 0);
@@ -1062,7 +1297,8 @@ void MainWindow::draw_sidebar(Canvas& c)
     c.text(fonts_.section, L"MONITOR", RECT{ s(20), s(58), right, s(72) },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.text2);
 
-    for (int i = 0; i < kNavCount; ++i) {
+    for (int pos = 0; pos < kNavCount; ++pos) {
+        const int i = kNavOrder[pos];
         const RECT r = nav_item_rect(i);
         const bool selected = (page_ == i);
         const bool hover = rect_contains(r, mouse_);
@@ -1098,18 +1334,27 @@ void MainWindow::draw_header(Canvas& c)
                        theme_.control, focus_ == FocusSearch ? theme_.accent : theme_.border, theme_.accent);
     }
 
-    // LightCleaner pill (accent chip; disabled look when not installed).
+    // LightCleaner pill (accent chip; busy state shows a sync glyph and is
+    // disabled until LightCleaner reports idle again; disabled when missing).
     const RECT r = lt_.cleaner_pill;
     const bool installed = cleaner_.installed;
-    const bool hover = installed && rect_contains(r, mouse_);
-    const COLORREF bg = installed ? (hover ? style_chip_hover(theme_) : style_chip_bg(theme_))
-                                 : style_hover_fill(theme_);
-    const COLORREF edge = installed ? blend_color(theme_.accent, theme_.bg, 0.55) : theme_.border;
-    const COLORREF fg = installed ? theme_.text : style_disabled(theme_);
+    const bool busy = cleaner_pill_busy();
+    const bool hover = installed && !busy && rect_contains(r, mouse_);
+    const COLORREF bg = busy ? style_hover_fill(theme_)
+                             : (installed ? (hover ? style_chip_hover(theme_) : style_chip_bg(theme_))
+                                          : style_hover_fill(theme_));
+    const COLORREF edge = busy ? theme_.border
+                               : (installed ? blend_color(theme_.accent, theme_.bg, 0.55) : theme_.border);
+    const COLORREF fg = busy ? theme_.text2 : (installed ? theme_.text : style_disabled(theme_));
     c.boxed(r.left, r.top, r.right, r.bottom, (r.bottom - r.top) / 2, bg, edge);
-    const int text_left = r.left + (installed ? s(24) : s(12));
-    if (installed)
-        c.fill_circle(r.left + s(13), (r.top + r.bottom) / 2, s(3), theme_.accent);
+    const int text_left = r.left + (installed ? (busy ? s(28) : s(24)) : s(12));
+    if (installed) {
+        if (busy)
+            c.text(fonts_.icons_small, L"\uE895", RECT{ r.left + s(8), r.top, r.left + s(26), r.bottom },
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.accent);
+        else
+            c.fill_circle(r.left + s(13), (r.top + r.bottom) / 2, s(3), theme_.accent);
+    }
     c.text(fonts_.small_strong, cleaner_pill_label(),
            RECT{ text_left, r.top, r.right - s(10), r.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg);
@@ -1205,7 +1450,13 @@ void MainWindow::paint_check_row(Canvas& c, RECT row, RECT box, const std::wstri
                                  bool disabled)
 {
     bool hovered = rect_contains(row, mouse_);
-    paint_check(c, box, checked, false, disabled, hovered);
+    // DirectWrite centers the line box, whose descent leaves the visible glyph
+    // center a pixel lower; nudge the box to sit optically centered with the text.
+    RECT aligned = box;
+    const int dy = std::max(1, s(1));
+    aligned.top += dy;
+    aligned.bottom += dy;
+    paint_check(c, aligned, checked, false, disabled, hovered);
     c.text(fonts_.body, label, RECT{ box.right + s(10), row.top, row.right, row.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
            disabled ? style_disabled(theme_) : theme_.text);
@@ -1306,8 +1557,11 @@ void MainWindow::do_end_task(uint32_t pid, const std::wstring& name, bool tree)
     }
     const std::wstring shown = name.empty() ? (L"PID " + std::to_wstring(pid)) : name;
     const std::wstring title = tree ? L"End process tree" : L"End task";
+    const int tree_total = tree ? std::max(1, core::process_tree_count(snapshot_, pid)) : 1;
     const std::wstring message =
-        tree ? (L"End \u201C" + shown + L"\u201D and all of its child processes?\n\nUnsaved data in these processes will be lost.")
+        tree ? (L"End \u201C" + shown + L"\u201D and its process tree?\n\nThis will end " +
+                std::to_wstring(tree_total) + (tree_total == 1 ? L" process" : L" processes") +
+                L" (the process and its children). Unsaved data will be lost.")
              : (L"End \u201C" + shown + L"\u201D?\n\nUnsaved data in this app will be lost.");
     const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
                                  { tree ? L"End tree" : L"End task", L"Cancel" }, 0, 1);
@@ -1498,6 +1752,14 @@ void MainWindow::do_cleaner_open()
 void MainWindow::do_cleaner_boost()
 {
     const ActionResult res = cleaner_boost();
+    if (res.ok) {
+        boost_pending_ = true;
+        boost_seen_busy_ = false;
+        boost_request_tick_ = GetTickCount64();
+    } else {
+        boost_pending_ = false;
+        boost_seen_busy_ = false;
+    }
     set_status(res.ok ? L"Asked LightCleaner to boost this PC\u2026"
                       : (res.message.empty() ? L"Could not reach LightCleaner." : res.message));
     refresh_cleaner();
@@ -1577,6 +1839,21 @@ void MainWindow::refresh_cleaner()
 {
     const std::wstring before = cleaner_pill_label();
     cleaner_ = cleaner_detect();
+    if (boost_pending_) {
+        const ULONGLONG now = GetTickCount64();
+        if (!cleaner_.installed || !cleaner_.running || !cleaner_.link_fresh) {
+            // Boost fell back to launching LightCleaner (or it exited): the
+            // pending boost state no longer applies; the normal Open/Starting
+            // state takes over until LightCleaner publishes again.
+            boost_pending_ = false;
+            boost_seen_busy_ = false;
+        } else if (cleaner_.busy) {
+            boost_seen_busy_ = true;
+        } else if (boost_seen_busy_ || now - boost_request_tick_ > 6000) {
+            boost_pending_ = false;
+            boost_seen_busy_ = false;
+        }
+    }
     if (cleaner_pill_label() != before && hwnd_)
         relayout();
 }
@@ -1594,4 +1871,371 @@ void MainWindow::delete_history()
     history_dirty_ = true;
     flush_history();
     set_status(L"Usage history deleted.");
+}
+
+// ------------------------------------------------------- batch + new actions
+
+namespace {
+
+std::wstring action_process_name(const core::Snapshot& snap, uint32_t pid)
+{
+    const core::ProcessInfo* p = core::find_process(snap, pid);
+    if (!p)
+        return L"PID " + std::to_wstring(pid);
+    return p->name.empty() ? (p->display_name.empty() ? (L"PID " + std::to_wstring(pid)) : p->display_name)
+                           : p->name;
+}
+
+std::vector<uint32_t> filter_actionable(const core::Snapshot& snap, const std::vector<uint32_t>& pids)
+{
+    std::vector<uint32_t> out;
+    for (uint32_t pid : pids) {
+        if (pid == 0 || std::find(out.begin(), out.end(), pid) != out.end())
+            continue;
+        const core::ProcessInfo* p = core::find_process(snap, pid);
+        if (!p || core::is_protected_process(*p) || action_is_protected(pid, p->name))
+            continue;
+        out.push_back(pid);
+    }
+    return out;
+}
+
+} // namespace
+
+void MainWindow::do_end_many(const std::vector<uint32_t>& pids, bool tree)
+{
+    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    if (allowed.empty()) {
+        set_status(L"Protected system processes cannot be ended.");
+        return;
+    }
+    if (allowed.size() == 1) {
+        const core::ProcessInfo* p = core::find_process(snapshot_, allowed[0]);
+        const std::wstring label = p && !p->display_name.empty() ? p->display_name
+                                                                  : action_process_name(snapshot_, allowed[0]);
+        do_end_task(allowed[0], label, tree);
+        return;
+    }
+    std::wstring title;
+    std::wstring message;
+    std::wstring confirm_label;
+    if (tree) {
+        size_t total = 0;
+        for (uint32_t pid : allowed)
+            total += static_cast<size_t>(std::max(1, core::process_tree_count(snapshot_, pid)));
+        title = L"End process tree";
+        confirm_label = L"End trees";
+        message = L"End the process trees of " + std::to_wstring(allowed.size()) + L" selected processes?\n\n" +
+                  L"This will end up to " + std::to_wstring(total) +
+                  L" processes (selected processes and their children). Unsaved data will be lost.";
+    } else {
+        title = L"End tasks";
+        confirm_label = L"End tasks";
+        message = L"End " + std::to_wstring(allowed.size()) + L" selected processes?\n\nUnsaved data in these apps will be lost.";
+    }
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message, { confirm_label, L"Cancel" }, 0, 1);
+    if (r != 0)
+        return;
+    size_t ok = 0, failed = 0;
+    std::wstring first_error;
+    for (uint32_t pid : allowed) {
+        const ActionResult res = action_terminate(pid, tree);
+        if (res.ok) {
+            ++ok;
+        } else {
+            ++failed;
+            if (first_error.empty())
+                first_error = res.message.empty() ? L"Access denied" : res.message;
+        }
+    }
+    if (ok == 0) {
+        set_status(first_error.empty() ? L"Could not end the selected processes." : first_error);
+        return;
+    }
+    std::wstring msg = L"Ended " + std::to_wstring(ok) + (ok == 1 ? L" process." : L" processes.");
+    if (failed > 0)
+        msg += L" " + std::to_wstring(failed) + L" could not be ended (" + first_error + L").";
+    set_status(msg);
+    if (hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_efficiency_many(const std::vector<uint32_t>& pids, bool enable)
+{
+    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    if (allowed.empty()) {
+        set_status(L"Protected system processes cannot be changed.");
+        return;
+    }
+    if (allowed.size() == 1) {
+        do_efficiency(allowed[0], enable);
+        return;
+    }
+    const std::wstring title = enable ? L"Enable efficiency mode" : L"Disable efficiency mode";
+    const std::wstring message =
+        enable ? (L"Put " + std::to_wstring(allowed.size()) +
+                  L" selected processes into efficiency mode?\n\nWindows lowers their priority and throttles background CPU usage.")
+               : (L"Take " + std::to_wstring(allowed.size()) +
+                  L" selected processes out of efficiency mode?\n\nThey will run at normal priority again.");
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                 { enable ? L"Enable" : L"Disable", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    size_t ok = 0, failed = 0;
+    for (uint32_t pid : allowed) {
+        const ActionResult res = action_set_efficiency(pid, enable);
+        if (res.ok)
+            ++ok;
+        else
+            ++failed;
+    }
+    if (ok == 0)
+        set_status(L"Could not change efficiency mode for the selected processes.");
+    else {
+        std::wstring msg = std::wstring(enable ? L"Efficiency mode enabled for " : L"Efficiency mode disabled for ") +
+                           std::to_wstring(ok) + (ok == 1 ? L" process." : L" processes.");
+        if (failed > 0)
+            msg += L" " + std::to_wstring(failed) + L" could not be changed.";
+        set_status(msg);
+    }
+    if (ok > 0 && hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_suspend_many(const std::vector<uint32_t>& pids, bool suspend)
+{
+    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    if (allowed.empty()) {
+        set_status(L"Protected system processes cannot be changed.");
+        return;
+    }
+    if (allowed.size() == 1) {
+        do_suspend(allowed[0], suspend);
+        return;
+    }
+    const std::wstring title = suspend ? L"Suspend processes" : L"Resume processes";
+    const std::wstring message =
+        suspend ? (L"Suspend " + std::to_wstring(allowed.size()) + L" selected processes?\n\nTheir threads stop running until you resume them.")
+                : (L"Resume " + std::to_wstring(allowed.size()) + L" selected processes?\n\nTheir threads continue running.");
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                 { suspend ? L"Suspend" : L"Resume", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    size_t ok = 0, failed = 0;
+    for (uint32_t pid : allowed) {
+        const ActionResult res = action_suspend(pid, suspend);
+        if (res.ok)
+            ++ok;
+        else
+            ++failed;
+    }
+    if (ok == 0)
+        set_status(L"Could not change the state of the selected processes.");
+    else {
+        std::wstring msg = std::wstring(suspend ? L"Suspended " : L"Resumed ") + std::to_wstring(ok) +
+                           (ok == 1 ? L" process." : L" processes.");
+        if (failed > 0)
+            msg += L" " + std::to_wstring(failed) + L" could not be changed.";
+        set_status(msg);
+    }
+    if (ok > 0 && hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_priority_many(const std::vector<uint32_t>& pids, uint32_t cls)
+{
+    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    if (allowed.empty()) {
+        set_status(L"Protected system processes cannot be changed.");
+        return;
+    }
+    if (allowed.size() == 1) {
+        do_priority(allowed[0], cls);
+        return;
+    }
+    const std::wstring label = priority_label(cls);
+    const std::wstring message = L"Set the priority of " + std::to_wstring(allowed.size()) + L" selected processes to " +
+                                 label + L"?";
+    const int r = dialog_message(hwnd_, theme_, dpi_, L"Set priority", message,
+                                 { L"Change priority", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    size_t ok = 0, failed = 0;
+    for (uint32_t pid : allowed) {
+        const ActionResult res = action_set_priority(pid, cls);
+        if (res.ok)
+            ++ok;
+        else
+            ++failed;
+    }
+    if (ok == 0)
+        set_status(L"Could not change the priority of the selected processes.");
+    else {
+        std::wstring msg = L"Priority of " + std::to_wstring(ok) + (ok == 1 ? L" process" : L" processes") + L" set to " +
+                           label + L".";
+        if (failed > 0)
+            msg += L" " + std::to_wstring(failed) + L" could not be changed.";
+        set_status(msg);
+    }
+    if (ok > 0 && hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_restart_process(uint32_t pid, const std::wstring& name, const std::wstring& path)
+{
+    if (pid == 0 || action_is_protected(pid, name)) {
+        set_status(L"This is a protected system process and cannot be restarted.");
+        return;
+    }
+    const std::wstring shown = name.empty() ? (L"PID " + std::to_wstring(pid)) : name;
+    const std::wstring message = L"Restart \u201C" + shown +
+                                 L"\u201D?\n\nThe process will be ended and started again; unsaved data will be lost.";
+    const int r = dialog_message(hwnd_, theme_, dpi_, L"Restart process", message,
+                                 { L"Restart", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = action_restart_process(pid, path);
+    set_status(res.ok ? (L"Restarted " + shown + L".") : (res.message.empty() ? L"Could not restart the process." : res.message));
+    if (res.ok && hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_bring_to_front(uint32_t pid)
+{
+    if (pid == 0)
+        return;
+    const ActionResult res = action_bring_to_front(pid);
+    set_status(res.message.empty() ? (res.ok ? L"Brought window to the front." : L"Could not bring the window to the front.")
+                                    : res.message);
+}
+
+void MainWindow::do_add_rule_for_process(uint32_t pid)
+{
+    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
+    if (!p) {
+        set_status(L"Select a process first.");
+        return;
+    }
+    const std::wstring pattern = p->name.empty() ? p->display_name : p->name;
+    if (pattern.empty()) {
+        set_status(L"This process has no executable name to match.");
+        return;
+    }
+    rules_open_new(pattern, false);
+    if (page_ != PageRules)
+        switch_page(PageRules);
+    set_status(L"Editing a new rule for " + pattern + L".");
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::do_show_in_processes(uint32_t pid)
+{
+    if (!search_edit_.text.empty()) {
+        search_edit_.clear();
+        focus_ = FocusNone;
+        search_edit_.active = false;
+    }
+    if (page_ != PageProcesses)
+        switch_page(PageProcesses);
+    reveal_process_pid(pid);
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::do_open_finder()
+{
+    if (page_ != PageFinder)
+        switch_page(PageFinder);
+    finder_view_.path_focused = true;
+    finder_view_.path_edit.active = true;
+    finder_view_.path_edit.select_all_text();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::do_probalance_exclude(uint32_t pid)
+{
+    const std::wstring name = probalance_notice_pid_ == pid && !probalance_notice_.empty() ? action_process_name(snapshot_, pid)
+                                                                                       : action_process_name(snapshot_, pid);
+    const std::vector<core::ProBalanceAction> restore = probalance_.exclude(pid);
+    bool restored = false;
+    for (const core::ProBalanceAction& a : restore) {
+        if (action_set_priority(a.pid, a.priority_class).ok)
+            restored = true;
+    }
+    if (probalance_notice_pid_ == pid) {
+        probalance_notice_.clear();
+        probalance_notice_pid_ = 0;
+    }
+    set_status(L"Excluded " + name + L" from ProBalance" + (restored ? L"; priority restored." : L"."));
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::automation_tick(uint64_t now_ms, uint32_t foreground_pid)
+{
+    if (ltm_dev_mode())
+        return;
+    // 1) Persistent rules + watchdogs.
+    const std::vector<core::RuleAction> rule_actions = rule_engine_.tick(now_ms, snapshot_, settings_.rules);
+    for (const core::RuleAction& a : rule_actions) {
+        ActionResult res;
+        switch (a.kind) {
+        case core::RuleActionKind::SetPriority:
+        case core::RuleActionKind::WatchdogLowerPriority:
+            res = action_set_priority(a.pid, a.priority_class);
+            break;
+        case core::RuleActionKind::SetAffinity:
+            res = action_set_affinity(a.pid, a.affinity_mask);
+            break;
+        case core::RuleActionKind::Efficiency:
+        case core::RuleActionKind::WatchdogEfficiency:
+            res = action_set_efficiency(a.pid, a.efficiency_enable);
+            break;
+        case core::RuleActionKind::WatchdogSmartTrim:
+            res = action_smart_trim(a.pid);
+            break;
+        }
+        rule_engine_.on_result(a, res.ok);
+    }
+    const std::wstring rule_notice = rule_engine_.take_notice();
+    if (!rule_notice.empty())
+        set_status(rule_notice);
+
+    // 2) ProBalance (temporary priority only; restores when load drops).
+    probalance_cfg_.system_threshold = static_cast<double>(std::max(30, std::min(99, settings_.probalance_threshold)));
+    const std::vector<core::ProBalanceAction> pb =
+        probalance_.tick(now_ms, snapshot_, perf_data_.cpu_percent, foreground_pid, GetCurrentProcessId(),
+                         probalance_cfg_, settings_.probalance_enabled);
+    for (const core::ProBalanceAction& a : pb) {
+        const ActionResult res = action_set_priority(a.pid, a.priority_class);
+        if (a.kind == core::ProBalanceActionKind::LowerPriority) {
+            if (!res.ok) {
+                probalance_.drop(a.pid);
+                continue;
+            }
+            if (probalance_notice_.empty() ||
+                (probalance_notice_pid_ != 0 && !probalance_.is_restrained(probalance_notice_pid_))) {
+                probalance_notice_pid_ = a.pid;
+                probalance_notice_ = L"ProBalance lowered " + a.name + L" to Below normal while CPU is busy.";
+            }
+        } else {
+            if (probalance_notice_pid_ == a.pid) {
+                probalance_notice_.clear();
+                probalance_notice_pid_ = 0;
+            }
+        }
+    }
+    if (probalance_notice_pid_ != 0 && !probalance_.is_restrained(probalance_notice_pid_)) {
+        probalance_notice_.clear();
+        probalance_notice_pid_ = 0;
+    }
+}
+
+void MainWindow::apply_probalance_restore_on_exit()
+{
+    const std::vector<core::ProBalanceAction> restore = probalance_.restore_all();
+    for (const core::ProBalanceAction& a : restore)
+        action_set_priority(a.pid, a.priority_class);
 }

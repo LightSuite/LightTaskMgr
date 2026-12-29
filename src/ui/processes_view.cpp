@@ -3,16 +3,21 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cwchar>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 #include "../core/filter.h"
 #include "../core/format.h"
+#include "../core/icon_cache.h"
 #include "../platform/process_actions.h"
+#include "../platform/process_icons.h"
 #include "../platform/storage.h"
 #include "column_layout.h"
 #include "file_dialog.h"
+#include "process_icon_paint.h"
 
 namespace {
 
@@ -39,6 +44,102 @@ int procs_col_min_px(const MainWindow& w, int col)
     return w.s(kProcsMinWidths[col]);
 }
 
+// Shared row name geometry (chevron, 16 px icon, name text): single source of
+// truth for paint, chevron hit-testing and column auto-fit.
+struct ProcsNameLayout {
+    RECT chevron_glyph{};
+    RECT chevron_hit{};
+    RECT icon{};
+    int text_left = 0;
+    bool has_chevron = false;
+};
+
+ProcsNameLayout procs_name_layout(const MainWindow& w, int col_left, int y, int row_h, bool tree_row,
+                                  int depth, bool has_chevron, bool child_row)
+{
+    ProcsNameLayout l;
+    l.has_chevron = has_chevron;
+    const int icon_sz = w.s(16);
+    int x = 0;
+    if (tree_row) {
+        const int indent = col_left + w.s(12) + w.s(18) * std::max(0, depth);
+        if (has_chevron) {
+            l.chevron_glyph = RECT{ indent, y, indent + w.s(18), y + row_h };
+            l.chevron_hit = RECT{ indent, y, indent + w.s(22), y + row_h };
+        }
+        x = indent + (has_chevron ? w.s(20) : w.s(4));
+    } else if (child_row) {
+        x = col_left + w.s(8) + w.s(20);
+    } else {
+        const int base = col_left + w.s(8);
+        if (has_chevron) {
+            l.chevron_glyph = RECT{ base, y, base + w.s(16), y + row_h };
+            l.chevron_hit = RECT{ col_left + w.s(4), y, col_left + w.s(28), y + row_h };
+        }
+        x = base + (has_chevron ? w.s(20) : 0);
+    }
+    l.icon = RECT{ x, y + (row_h - icon_sz) / 2, x + icon_sz, y + (row_h - icon_sz) / 2 + icon_sz };
+    l.text_left = l.icon.right + w.s(8);
+    return l;
+}
+
+struct ProcsIconInfo {
+    std::wstring key;
+    std::wstring path;
+    uintptr_t window = 0;
+    core::ProcessIconFallback fallback = core::ProcessIconFallback::GenericProcess;
+};
+
+uintptr_t procs_window_for_pid(const core::Snapshot& snap, uint32_t pid)
+{
+    for (const core::WindowInfo& wi : snap.windows) {
+        if (wi.pid == pid && wi.hwnd != 0)
+            return wi.hwnd;
+    }
+    return 0;
+}
+
+ProcsIconInfo procs_icon_for_process(const core::Snapshot& snap, const core::ProcessInfo& p)
+{
+    ProcsIconInfo info;
+    info.key = core::icon_cache_key(p.path, p.name);
+    info.path = p.path;
+    info.fallback = core::icon_fallback_for(p.name, p.display_name);
+    info.window = procs_window_for_pid(snap, p.pid);
+    return info;
+}
+
+ProcsIconInfo procs_icon_for_group(const core::Snapshot& snap, const core::AppGroup& g)
+{
+    ProcsIconInfo info;
+    const core::ProcessInfo* main_p = core::find_process(snap, g.main_pid);
+    if (!main_p) {
+        for (uint32_t pid : g.pids) {
+            if (const core::ProcessInfo* q = core::find_process(snap, pid)) {
+                main_p = q;
+                break;
+            }
+        }
+    }
+    if (main_p) {
+        info.key = core::icon_cache_key(main_p->path, main_p->name);
+        info.path = main_p->path;
+        info.fallback = core::icon_fallback_for(main_p->name, main_p->display_name);
+    } else {
+        info.key = core::icon_cache_key(L"", g.name);
+        info.fallback = core::icon_fallback_for(g.name, g.display_name);
+    }
+    // Main/first child window icon wins so packaged/Chromium/UWP windows resolve.
+    for (uint32_t pid : g.pids) {
+        const uintptr_t h = procs_window_for_pid(snap, pid);
+        if (h != 0) {
+            info.window = h;
+            break;
+        }
+    }
+    return info;
+}
+
 void procs_sync_settings(MainWindow& w, const ProcessesViewState& st)
 {
     w.settings().process_col_mask = st.col_mask | 1u;
@@ -49,6 +150,7 @@ void procs_sync_settings(MainWindow& w, const ProcessesViewState& st)
 }
 
 void procs_build(MainWindow& w, ProcessesViewState& st);
+void procs_sync_tree_settings(MainWindow& w, const ProcessesViewState& st);
 
 void procs_reset_columns(MainWindow& w, ProcessesViewState& st)
 {
@@ -302,7 +404,10 @@ ProcsCell procs_proc_cell(const MainWindow& w, const core::ProcessInfo& p, int c
     return out;
 }
 
-void procs_draw_badges(Canvas& c, MainWindow& w, uint32_t flags, int right_x, int mid_y)
+COLORREF procs_pb_fg(const Theme& t) { return t.dark ? t.accent : blend_color(t.accent, t.text, 0.35); }
+COLORREF procs_pb_bg(const Theme& t) { return blend_color(t.card, t.accent, t.dark ? 0.22 : 0.16); }
+
+void procs_draw_badges(Canvas& c, MainWindow& w, uint32_t flags, bool restrained, int right_x, int mid_y)
 {
     const Theme& th = w.theme();
     if ((flags & core::ProcessFlags::Suspended) != 0) {
@@ -310,8 +415,143 @@ void procs_draw_badges(Canvas& c, MainWindow& w, uint32_t flags, int right_x, in
         w.paint_badge(c, right_x, mid_y, L"Suspended", procs_warn_fg(th), procs_warn_bg(th), &left);
         right_x = left - c.s(4);
     }
-    if ((flags & core::ProcessFlags::Efficient) != 0)
-        w.paint_badge(c, right_x, mid_y, L"Eco", procs_eco_fg(th), procs_eco_bg(th), nullptr);
+    if ((flags & core::ProcessFlags::Efficient) != 0) {
+        int left = right_x;
+        w.paint_badge(c, right_x, mid_y, L"Eco", procs_eco_fg(th), procs_eco_bg(th), &left);
+        right_x = left - c.s(4);
+    }
+    if (restrained)
+        w.paint_badge(c, right_x, mid_y, L"Restrained", procs_pb_fg(th), procs_pb_bg(th), nullptr);
+}
+
+bool procs_filter_active(const MainWindow& w)
+{
+    return !parse_filter(w.search_text()).empty();
+}
+
+ProcsCell procs_tree_cell(const MainWindow& w, const core::TreeNode& node, int col)
+{
+    ProcsCell out;
+    const core::Agg& a = node.aggregate;
+    switch (col) {
+    case 2:
+        out.text = core::format_cpu_percent(a.cpu_percent);
+        out.pct = a.cpu_percent;
+        break;
+    case 3:
+        out.text = core::format_bytes(a.mem_bytes);
+        out.pct = procs_mem_pct(w, a.mem_bytes);
+        break;
+    case 4: {
+        const uint64_t rate = a.disk_read_bps + a.disk_write_bps;
+        out.text = core::format_disk_rate(rate);
+        out.pct = procs_rate_pct(rate);
+        break;
+    }
+    case 5:
+        if (!node.net_known) {
+            out.text = L"\u2014";
+            out.known = false;
+        } else {
+            const uint64_t rate = a.net_sent_bps + a.net_recv_bps;
+            out.text = core::format_net_rate(rate);
+            out.pct = procs_net_pct(rate);
+        }
+        break;
+    case 6:
+        out.text = core::format_percent(a.gpu_percent, 0);
+        out.pct = a.gpu_percent;
+        break;
+    default:
+        break;
+    }
+    return out;
+}
+
+uint32_t procs_row_pid(const ProcessesViewState& st, const ProcessesViewState::Row& row)
+{
+    if (row.kind == 1 && row.group_index >= 0 &&
+        row.group_index < static_cast<int>(st.display_groups.size()))
+        return st.display_groups[static_cast<size_t>(row.group_index)].main_pid;
+    if (row.kind == 2 || row.kind == 3)
+        return row.pid;
+    return 0;
+}
+
+bool procs_pid_selected(const ProcessesViewState& st, uint32_t pid)
+{
+    if (pid == 0)
+        return false;
+    if (!st.selected_pids.empty())
+        return st.selected_pids.count(pid) != 0;
+    if (!st.selected_group.empty()) {
+        for (const core::AppGroup& g : st.display_groups) {
+            if (g.name == st.selected_group)
+                return g.main_pid == pid;
+        }
+    }
+    return st.selected_pid != 0 && st.selected_pid == pid;
+}
+
+void procs_sync_primary(MainWindow& w, ProcessesViewState& st, int prefer_row)
+{
+    if (st.selected_pids.empty()) {
+        st.selected_pid = 0;
+        st.selected_group.clear();
+        return;
+    }
+    auto apply_row = [&](const ProcessesViewState::Row& row) {
+        const uint32_t pid = procs_row_pid(st, row);
+        if (row.kind == 1) {
+            const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
+            st.selected_group = g.name;
+            st.selected_pid = pid;
+        } else {
+            st.selected_group.clear();
+            st.selected_pid = pid;
+        }
+    };
+    if (prefer_row >= 0 && prefer_row < static_cast<int>(st.rows.size()) &&
+        st.rows[static_cast<size_t>(prefer_row)].kind != 0 &&
+        st.selected_pids.count(procs_row_pid(st, st.rows[static_cast<size_t>(prefer_row)])) != 0) {
+        apply_row(st.rows[static_cast<size_t>(prefer_row)]);
+        return;
+    }
+    for (const ProcessesViewState::Row& row : st.rows) {
+        if (row.kind == 0)
+            continue;
+        if (st.selected_pids.count(procs_row_pid(st, row)) != 0) {
+            apply_row(row);
+            return;
+        }
+    }
+    // Selection is not visible in the current rows (e.g. filtered out): keep PID.
+    if (st.selected_pid == 0 || st.selected_pids.count(st.selected_pid) == 0) {
+        st.selected_pid = *st.selected_pids.begin();
+        st.selected_group.clear();
+    }
+    (void)w;
+}
+
+void procs_clear_selection(ProcessesViewState& st)
+{
+    st.selected_pids.clear();
+    st.selected_pid = 0;
+    st.selected_group.clear();
+    st.sel_anchor_row = -1;
+}
+
+void procs_toggle_tree_expand(MainWindow& w, ProcessesViewState& st, uint32_t pid)
+{
+    if (st.tree_expanded.count(pid) != 0)
+        st.tree_expanded.erase(pid);
+    else
+        st.tree_expanded.insert(pid);
+    st.tree_expand_initialized = true;
+    w.settings().process_tree_expand_set = true;
+    ++st.expand_version;
+    procs_sync_tree_settings(w, st);
+    w.persist_settings();
 }
 
 void procs_draw_cell(Canvas& c, const Theme& th, const UiFont& font, RECT cell, int y, int h, int col,
@@ -328,6 +568,224 @@ void procs_draw_cell(Canvas& c, const Theme& th, const UiFont& font, RECT cell, 
     c.text(font, v.text, RECT{ cell.left + c.s(4), y, cell.right - c.s(8), y + h },
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
            v.known ? th.text : th.text2);
+}
+
+void procs_sync_tree_settings(MainWindow& w, const ProcessesViewState& st)
+{
+    w.settings().process_tree_mode = st.tree_mode;
+    std::vector<uint32_t> pids(st.tree_expanded.begin(), st.tree_expanded.end());
+    std::sort(pids.begin(), pids.end());
+    std::wstring out;
+    for (size_t i = 0; i < pids.size(); ++i) {
+        if (i > 0)
+            out.push_back(L',');
+        out += std::to_wstring(pids[i]);
+    }
+    w.settings().process_tree_expanded = out;
+}
+
+void procs_parse_expanded(const std::wstring& text, std::unordered_set<uint32_t>& out)
+{
+    out.clear();
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t comma = text.find(L',', pos);
+        if (comma == std::wstring::npos)
+            comma = text.size();
+        const std::wstring token = text.substr(pos, comma - pos);
+        if (!token.empty()) {
+            wchar_t* end = nullptr;
+            const unsigned long v = std::wcstoul(token.c_str(), &end, 10);
+            if (end && *end == L'\0' && v != 0)
+                out.insert(static_cast<uint32_t>(v));
+        }
+        if (comma == text.size())
+            break;
+        pos = comma + 1;
+    }
+}
+
+void procs_build_model(MainWindow& w, ProcessesViewState& st)
+{
+    const RECT area = w.layout().page_area;
+    const core::Snapshot& snap = w.snapshot();
+    const ProcessFilter filter = parse_filter(w.search_text());
+    const bool filtering = !filter.empty();
+    const int row_h = w.s(34);
+    st.display_groups.clear();
+    st.category_counts[0] = st.category_counts[1] = st.category_counts[2] = 0;
+    st.rows.clear();
+    int ry = 0;
+
+    if (st.tree_mode) {
+        std::vector<bool> matches;
+        if (filtering) {
+            matches.reserve(snap.processes.size());
+            for (const core::ProcessInfo& p : snap.processes)
+                matches.push_back(matches_process(filter, p));
+        }
+        core::build_process_tree(snap, matches, st.tree);
+        core::sort_process_tree(st.tree, snap, st.sort_key, st.sort_desc);
+        if (!w.settings().process_tree_expand_set) {
+            st.tree_expanded.clear();
+            for (const core::TreeNode& node : st.tree.nodes) {
+                if (node.has_children)
+                    st.tree_expanded.insert(node.pid);
+            }
+            w.settings().process_tree_expand_set = true;
+            procs_sync_tree_settings(w, st);
+            w.persist_settings();
+            st.tree_expand_initialized = true;
+            ++st.expand_version;
+        }
+        int skip_depth = -1;
+        for (const core::TreeRow& tr : st.tree.rows) {
+            if (skip_depth >= 0) {
+                if (tr.depth > skip_depth)
+                    continue;
+                skip_depth = -1;
+            }
+            const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(tr.node)];
+            const core::ProcessInfo& p = snap.processes[static_cast<size_t>(node.process_index)];
+            const bool expanded = filtering ? true : (st.tree_expanded.count(node.pid) != 0);
+            ProcessesViewState::Row r;
+            r.kind = 3;
+            r.pid = node.pid;
+            r.group_main = node.pid;
+            r.tree_node = tr.node;
+            r.depth = tr.depth;
+            r.category = p.category == core::ProcessCategory::App ? 0
+                         : (p.category == core::ProcessCategory::Background ? 1 : 2);
+            r.top = ry;
+            r.bottom = ry + row_h;
+            st.rows.push_back(r);
+            ry += row_h;
+            if (node.has_children && !expanded)
+                skip_depth = tr.depth;
+        }
+    } else {
+        // ---- grouped model: filtered groups per category (+ synthesized orphans)
+        std::vector<core::AppGroup> cats[3];
+        std::unordered_set<uint32_t> covered;
+        for (const core::AppGroup& g : snap.groups) {
+            if (g.pids.empty())
+                continue;
+            bool any = false;
+            for (uint32_t pid : g.pids) {
+                const core::ProcessInfo* p = core::find_process(snap, pid);
+                if (!p)
+                    continue;
+                covered.insert(pid);
+                if (!filtering || matches_process(filter, *p))
+                    any = true;
+            }
+            if (!any)
+                continue;
+            const int ci = g.category == core::ProcessCategory::App ? 0
+                           : (g.category == core::ProcessCategory::Background ? 1 : 2);
+            cats[ci].push_back(g);
+        }
+        for (const core::ProcessInfo& p : snap.processes) {
+            if (covered.count(p.pid) != 0)
+                continue;
+            if (filtering && !matches_process(filter, p))
+                continue;
+            core::AppGroup g;
+            g.name = L"pid:" + std::to_wstring(p.pid);
+            g.display_name = p.display_name.empty()
+                                 ? (p.name.empty() ? (L"PID " + std::to_wstring(p.pid)) : p.name)
+                                 : p.display_name;
+            g.category = p.category;
+            g.pids = { p.pid };
+            g.main_pid = p.pid;
+            g.status_flags = p.flags;
+            g.aggregate.cpu_percent = p.cpu_percent;
+            g.aggregate.mem_bytes = p.working_set;
+            g.aggregate.disk_read_bps = p.disk_read_bps;
+            g.aggregate.disk_write_bps = p.disk_write_bps;
+            g.aggregate.net_sent_bps = p.net_sent_bps;
+            g.aggregate.net_recv_bps = p.net_recv_bps;
+            g.aggregate.gpu_percent = p.gpu_percent;
+            g.aggregate.process_count = 1;
+            g.aggregate.thread_count = p.threads;
+            g.aggregate.handle_count = p.handles;
+            const int ci = p.category == core::ProcessCategory::App ? 0
+                           : (p.category == core::ProcessCategory::Background ? 1 : 2);
+            cats[ci].push_back(g);
+        }
+        for (int ci = 0; ci < 3; ++ci)
+            core::sort_groups(cats[ci], st.sort_key, st.sort_desc);
+
+        const int cat_h = w.s(28);
+        for (int ci = 0; ci < 3; ++ci) {
+            if (cats[ci].empty())
+                continue;
+            st.category_counts[ci] = static_cast<int>(cats[ci].size());
+            ProcessesViewState::Row cr;
+            cr.kind = 0;
+            cr.category = ci;
+            cr.top = ry;
+            cr.bottom = ry + cat_h;
+            st.rows.push_back(cr);
+            ry += cat_h;
+            for (const core::AppGroup& g : cats[ci]) {
+                const int gi = static_cast<int>(st.display_groups.size());
+                st.display_groups.push_back(g);
+                ProcessesViewState::Row gr;
+                gr.kind = 1;
+                gr.group_index = gi;
+                gr.category = ci;
+                gr.pid = g.main_pid;
+                gr.group_main = g.main_pid;
+                gr.top = ry;
+                gr.bottom = ry + row_h;
+                st.rows.push_back(gr);
+                ry += row_h;
+                if (g.pids.size() > 1 && st.expanded.count(g.main_pid) != 0) {
+                    for (uint32_t pid : g.pids) {
+                        if (pid == g.main_pid)
+                            continue;
+                        const core::ProcessInfo* p = core::find_process(snap, pid);
+                        if (!p)
+                            continue;
+                        if (filtering && !matches_process(filter, *p))
+                            continue;
+                        ProcessesViewState::Row ch;
+                        ch.kind = 2;
+                        ch.group_index = gi;
+                        ch.category = ci;
+                        ch.pid = pid;
+                        ch.group_main = g.main_pid;
+                        ch.top = ry;
+                        ch.bottom = ry + row_h;
+                        st.rows.push_back(ch);
+                        ry += row_h;
+                    }
+                }
+            }
+        }
+        (void)area;
+    }
+    st.content_h = ry;
+    st.model_valid = true;
+    st.model_snapshot_ts = snap.timestamp_ms;
+    st.model_process_count = snap.processes.size();
+    st.model_search = w.search_text();
+    st.model_sort_key = st.sort_key;
+    st.model_sort_desc = st.sort_desc;
+    st.model_tree_mode = st.tree_mode;
+    st.model_expand_version = st.expand_version;
+}
+
+bool procs_model_needs_build(const MainWindow& w, const ProcessesViewState& st)
+{
+    if (!st.model_valid)
+        return true;
+    const core::Snapshot& snap = w.snapshot();
+    return st.model_snapshot_ts != snap.timestamp_ms || st.model_process_count != snap.processes.size() ||
+           st.model_search != w.search_text() || st.model_sort_key != st.sort_key ||
+           st.model_sort_desc != st.sort_desc || st.model_tree_mode != st.tree_mode ||
+           st.model_expand_version != st.expand_version;
 }
 
 void procs_build(MainWindow& w, ProcessesViewState& st)
@@ -369,6 +827,9 @@ void procs_build(MainWindow& w, ProcessesViewState& st)
         if (order_ok)
             for (int i = 0; i < kProcsColCount; ++i)
                 st.col_order[i] = w.settings().process_col_order[i];
+        st.tree_mode = w.settings().process_tree_mode;
+        st.tree_expand_initialized = w.settings().process_tree_expand_set;
+        procs_parse_expanded(w.settings().process_tree_expanded, st.tree_expanded);
     }
 
     const RECT area = w.layout().page_area;
@@ -384,8 +845,17 @@ void procs_build(MainWindow& w, ProcessesViewState& st)
         st.alert_rect = RECT{};
         st.alert_view = RECT{};
     }
+    if (!w.automation_notice().empty() && w.automation_notice_pid() != 0 && area.right - area.left > w.s(420)) {
+        st.notice_rect = RECT{ area.left, y, area.right, y + w.s(34) };
+        st.notice_exclude = RECT{ st.notice_rect.right - w.s(10) - w.s(64), st.notice_rect.top + w.s(5),
+                                  st.notice_rect.right - w.s(10), st.notice_rect.bottom - w.s(5) };
+        y = st.notice_rect.bottom + w.s(8);
+    } else {
+        st.notice_rect = RECT{};
+        st.notice_exclude = RECT{};
+    }
 
-    // Toolbar (right aligned).
+    // Toolbar (right aligned) + List/Tree view toggle on the left.
     auto measured = [&](const std::wstring& label) {
         return std::max(w.s(64), static_cast<int>(text_measure(w.fonts().button, label).cx) + w.s(28));
     };
@@ -403,6 +873,15 @@ void procs_build(MainWindow& w, ProcessesViewState& st)
     st.btn_end = RECT{ bx - w_end, btn_top, bx, btn_top + btn_h };
     bx -= w_end + w.s(8);
     st.btn_run = RECT{ bx - w_run, btn_top, bx, btn_top + btn_h };
+    {
+        const int pill_gap = w.s(4);
+        int pill_w = w.s(64);
+        pill_w = std::max(pill_w, static_cast<int>(text_measure(w.fonts().small_strong, L"List").cx) + w.s(28));
+        pill_w = std::max(pill_w, static_cast<int>(text_measure(w.fonts().small_strong, L"Tree").cx) + w.s(28));
+        const int tx = area.left;
+        st.toggle_list = RECT{ tx, btn_top, tx + pill_w, btn_top + btn_h };
+        st.toggle_tree = RECT{ tx + pill_w + pill_gap, btn_top, tx + 2 * pill_w + pill_gap, btn_top + btn_h };
+    }
 
     st.card = RECT{ area.left, y + w.s(40), area.right, std::max(static_cast<int>(area.bottom), y + w.s(120)) };
     st.header_row = RECT{ st.card.left + 1, st.card.top + 1, st.card.right - 1, st.card.top + 1 + w.s(28) };
@@ -415,114 +894,9 @@ void procs_build(MainWindow& w, ProcessesViewState& st)
 
     procs_layout(w, st);
 
-    // ---- model: filtered groups per category (+ synthesized orphans)
-    const ProcessFilter filter = parse_filter(w.search_text());
-    const bool filtering = !filter.empty();
-    std::vector<core::AppGroup> cats[3];
-    std::unordered_set<uint32_t> covered;
-    for (const core::AppGroup& g : w.snapshot().groups) {
-        if (g.pids.empty())
-            continue;
-        bool any = false;
-        for (uint32_t pid : g.pids) {
-            const core::ProcessInfo* p = core::find_process(w.snapshot(), pid);
-            if (!p)
-                continue;
-            covered.insert(pid);
-            if (!filtering || matches_process(filter, *p))
-                any = true;
-        }
-        if (!any)
-            continue;
-        const int ci = g.category == core::ProcessCategory::App ? 0
-                       : (g.category == core::ProcessCategory::Background ? 1 : 2);
-        cats[ci].push_back(g);
-    }
-    for (const core::ProcessInfo& p : w.snapshot().processes) {
-        if (covered.count(p.pid) != 0)
-            continue;
-        if (filtering && !matches_process(filter, p))
-            continue;
-        core::AppGroup g;
-        g.name = L"pid:" + std::to_wstring(p.pid);
-        g.display_name = p.display_name.empty()
-                             ? (p.name.empty() ? (L"PID " + std::to_wstring(p.pid)) : p.name)
-                             : p.display_name;
-        g.category = p.category;
-        g.pids = { p.pid };
-        g.main_pid = p.pid;
-        g.status_flags = p.flags;
-        g.aggregate.cpu_percent = p.cpu_percent;
-        g.aggregate.mem_bytes = p.working_set;
-        g.aggregate.disk_read_bps = p.disk_read_bps;
-        g.aggregate.disk_write_bps = p.disk_write_bps;
-        g.aggregate.net_sent_bps = p.net_sent_bps;
-        g.aggregate.net_recv_bps = p.net_recv_bps;
-        g.aggregate.gpu_percent = p.gpu_percent;
-        g.aggregate.process_count = 1;
-        g.aggregate.thread_count = p.threads;
-        g.aggregate.handle_count = p.handles;
-        const int ci = p.category == core::ProcessCategory::App ? 0
-                       : (p.category == core::ProcessCategory::Background ? 1 : 2);
-        cats[ci].push_back(g);
-    }
-    for (int ci = 0; ci < 3; ++ci)
-        core::sort_groups(cats[ci], st.sort_key, st.sort_desc);
+    if (procs_model_needs_build(w, st))
+        procs_build_model(w, st);
 
-    st.display_groups.clear();
-    st.category_counts[0] = st.category_counts[1] = st.category_counts[2] = 0;
-    st.rows.clear();
-    int ry = 0;
-    const int cat_h = w.s(28);
-    const int row_h = w.s(34);
-    for (int ci = 0; ci < 3; ++ci) {
-        if (cats[ci].empty())
-            continue;
-        st.category_counts[ci] = static_cast<int>(cats[ci].size());
-        ProcessesViewState::Row cr;
-        cr.kind = 0;
-        cr.category = ci;
-        cr.top = ry;
-        cr.bottom = ry + cat_h;
-        st.rows.push_back(cr);
-        ry += cat_h;
-        for (const core::AppGroup& g : cats[ci]) {
-            const int gi = static_cast<int>(st.display_groups.size());
-            st.display_groups.push_back(g);
-            ProcessesViewState::Row gr;
-            gr.kind = 1;
-            gr.group_index = gi;
-            gr.category = ci;
-            gr.pid = g.main_pid;
-            gr.group_main = g.main_pid;
-            gr.top = ry;
-            gr.bottom = ry + row_h;
-            st.rows.push_back(gr);
-            ry += row_h;
-            if (g.pids.size() > 1 && st.expanded.count(g.main_pid) != 0) {
-                for (uint32_t pid : g.pids) {
-                    if (pid == g.main_pid)
-                        continue;
-                    const core::ProcessInfo* p = core::find_process(w.snapshot(), pid);
-                    if (!p)
-                        continue;
-                    if (filtering && !matches_process(filter, *p))
-                        continue;
-                    ProcessesViewState::Row ch;
-                    ch.kind = 2;
-                    ch.group_index = gi;
-                    ch.category = ci;
-                    ch.pid = pid;
-                    ch.group_main = g.main_pid;
-                    ch.top = ry;
-                    ch.bottom = ry + row_h;
-                    st.rows.push_back(ch);
-                    ry += row_h;
-                }
-            }
-        }
-    }
-    st.content_h = ry;
     st.visible_h = std::max(0, static_cast<int>(st.list_area.bottom - st.list_area.top));
     const int max_off = scroll_max(st.content_h, st.visible_h);
     if (st.scroll < 0)
@@ -543,28 +917,47 @@ int procs_measure_col_px(MainWindow& w, const ProcessesViewState& st, int col)
             continue;
         if (col == 0) {
             int extra = w.s(8) + w.s(6);
+            const int col_left = static_cast<int>(st.col_rects[0].left);
             if (row.kind == 1) {
                 const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
-                if (g.pids.size() > 1)
-                    extra += w.s(20);
+                const ProcsNameLayout nl =
+                    procs_name_layout(w, col_left, 0, 0, false, 0, g.pids.size() > 1, false);
                 const std::wstring label = g.display_name.empty() ? g.name : g.display_name;
-                need = std::max(need, static_cast<int>(text_measure(f.body, label).cx) + extra);
+                need = std::max(need, static_cast<int>(text_measure(f.body, label).cx) + (nl.text_left - col_left) +
+                                          w.s(6));
+            } else if (row.kind == 3) {
+                const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(row.tree_node)];
+                const core::ProcessInfo& p = snap.processes[static_cast<size_t>(node.process_index)];
+                const std::wstring label = p.name.empty() ? p.display_name : p.name;
+                const ProcsNameLayout nl =
+                    procs_name_layout(w, col_left, 0, 0, true, row.depth, node.has_children, false);
+                need = std::max(need, static_cast<int>(text_measure(f.small, label).cx) + (nl.text_left - col_left) +
+                                          w.s(6));
             } else {
                 const core::ProcessInfo* p = core::find_process(snap, row.pid);
                 if (!p)
                     continue;
                 const std::wstring label = p->name.empty() ? p->display_name : p->name;
-                need = std::max(need, static_cast<int>(text_measure(f.small, label).cx) + extra + w.s(20));
+                const ProcsNameLayout nl = procs_name_layout(w, col_left, 0, 0, false, 0, false, true);
+                need = std::max(need, static_cast<int>(text_measure(f.small, label).cx) + (nl.text_left - col_left) +
+                                          w.s(6));
             }
+            (void)extra;
         } else if (col == 1) {
             uint32_t flags = 0;
+            bool restrained = false;
             if (row.kind == 1) {
                 flags = st.display_groups[static_cast<size_t>(row.group_index)].status_flags;
+                restrained = w.probalance_restrained(row.pid);
+            } else if (row.kind == 3) {
+                flags = st.tree.nodes[static_cast<size_t>(row.tree_node)].status_flags;
+                restrained = w.probalance_restrained(row.pid);
             } else {
                 const core::ProcessInfo* p = core::find_process(snap, row.pid);
                 if (!p)
                     continue;
                 flags = p->flags;
+                restrained = w.probalance_restrained(row.pid);
             }
             int bw = 0;
             if ((flags & core::ProcessFlags::Suspended) != 0)
@@ -574,12 +967,21 @@ int procs_measure_col_px(MainWindow& w, const ProcessesViewState& st, int col)
                     bw += w.s(4);
                 bw += static_cast<int>(text_measure(f.small_strong, L"Eco").cx) + w.s(16);
             }
+            if (restrained) {
+                if (bw > 0)
+                    bw += w.s(4);
+                bw += static_cast<int>(text_measure(f.small_strong, L"Restrained").cx) + w.s(16);
+            }
             if (bw > 0)
                 need = std::max(need, bw + w.s(12));
         } else if (row.kind == 1) {
             const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
             const std::wstring text = procs_group_cell(w, g, procs_net_known(snap, g), col).text;
             need = std::max(need, static_cast<int>(text_measure(f.body, text).cx) + w.s(12));
+        } else if (row.kind == 3) {
+            const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(row.tree_node)];
+            const std::wstring text = procs_tree_cell(w, node, col).text;
+            need = std::max(need, static_cast<int>(text_measure(f.small, text).cx) + w.s(12));
         } else {
             const core::ProcessInfo* p = core::find_process(snap, row.pid);
             if (!p)
@@ -655,15 +1057,9 @@ void procs_show_columns_menu(MainWindow& w, ProcessesViewState& st, POINT screen
 
 bool procs_row_selected(const ProcessesViewState& st, const ProcessesViewState::Row& row)
 {
-    if (row.kind == 1) {
-        const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
-        if (!st.selected_group.empty())
-            return g.name == st.selected_group;
-        return st.selected_pid != 0 && g.main_pid == st.selected_pid;
-    }
-    if (row.kind == 2)
-        return st.selected_group.empty() && st.selected_pid != 0 && row.pid == st.selected_pid;
-    return false;
+    if (row.kind == 0)
+        return false;
+    return procs_pid_selected(st, procs_row_pid(st, row));
 }
 
 int procs_selected_row_index(const ProcessesViewState& st)
@@ -710,11 +1106,16 @@ void procs_ensure_visible(ProcessesViewState& st, int row_index)
 
 void procs_select_row(ProcessesViewState& st, const ProcessesViewState::Row& row)
 {
+    const uint32_t pid = procs_row_pid(st, row);
+    if (pid == 0)
+        return;
+    st.selected_pids.clear();
+    st.selected_pids.insert(pid);
     if (row.kind == 1) {
         const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
         st.selected_group = g.name;
         st.selected_pid = g.main_pid;
-    } else if (row.kind == 2) {
+    } else {
         st.selected_group.clear();
         st.selected_pid = row.pid;
     }
@@ -726,6 +1127,25 @@ void procs_toggle_expand(ProcessesViewState& st, uint32_t main_pid)
         st.expanded.erase(main_pid);
     else
         st.expanded.insert(main_pid);
+    ++st.expand_version;
+}
+
+ProcsSel procs_make_sel(MainWindow& w, uint32_t pid, const std::wstring& fallback_name)
+{
+    ProcsSel out;
+    const core::ProcessInfo* p = core::find_process(w.snapshot(), pid);
+    if (!p)
+        return out;
+    out.valid = true;
+    out.pid = pid;
+    out.name = p->display_name.empty() ? p->name : p->display_name;
+    if (out.name.empty())
+        out.name = fallback_name;
+    out.path = p->path;
+    out.is_protected = core::is_protected_process(*p) || action_is_protected(pid, p->name);
+    out.suspended = (p->flags & core::ProcessFlags::Suspended) != 0;
+    out.efficient = (p->flags & core::ProcessFlags::Efficient) != 0;
+    return out;
 }
 
 ProcsSel procs_resolve_selection(MainWindow& w, const ProcessesViewState& st)
@@ -747,24 +1167,49 @@ ProcsSel procs_resolve_selection(MainWindow& w, const ProcessesViewState& st)
             }
         }
     }
-    const core::ProcessInfo* p = nullptr;
+    uint32_t pid = 0;
+    std::wstring fallback;
     if (grp) {
-        p = core::find_process(w.snapshot(), grp->main_pid);
-        out.pid = grp->main_pid;
-        out.name = grp->display_name.empty() ? grp->name : grp->display_name;
+        pid = grp->main_pid;
+        fallback = grp->display_name.empty() ? grp->name : grp->display_name;
     } else if (st.selected_pid != 0) {
-        p = core::find_process(w.snapshot(), st.selected_pid);
-        out.pid = st.selected_pid;
-        if (p)
-            out.name = p->display_name.empty() ? p->name : p->display_name;
+        pid = st.selected_pid;
     }
-    if (!p)
+    if (pid == 0 && !st.selected_pids.empty())
+        pid = *st.selected_pids.begin();
+    if (pid == 0)
         return out;
-    out.valid = true;
-    out.path = p->path;
-    out.is_protected = core::is_protected_process(*p);
-    out.suspended = (p->flags & core::ProcessFlags::Suspended) != 0;
-    out.efficient = (p->flags & core::ProcessFlags::Efficient) != 0;
+    out = procs_make_sel(w, pid, fallback);
+    if (out.valid && out.name.empty())
+        out.name = fallback;
+    return out;
+}
+
+std::vector<ProcsSel> procs_resolve_selection_list(MainWindow& w, const ProcessesViewState& st)
+{
+    std::vector<ProcsSel> out;
+    std::vector<uint32_t> pids;
+    if (!st.selected_pids.empty()) {
+        for (const ProcessesViewState::Row& row : st.rows) {
+            if (row.kind == 0)
+                continue;
+            const uint32_t pid = procs_row_pid(st, row);
+            if (pid != 0 && st.selected_pids.count(pid) != 0 &&
+                std::find(pids.begin(), pids.end(), pid) == pids.end())
+                pids.push_back(pid);
+        }
+        for (uint32_t pid : st.selected_pids) {
+            if (std::find(pids.begin(), pids.end(), pid) == pids.end())
+                pids.push_back(pid);
+        }
+    } else if (st.selected_pid != 0) {
+        pids.push_back(st.selected_pid);
+    }
+    for (uint32_t pid : pids) {
+        ProcsSel sel = procs_make_sel(w, pid, std::wstring());
+        if (sel.valid)
+            out.push_back(std::move(sel));
+    }
     return out;
 }
 
@@ -835,6 +1280,20 @@ void procs_export_csv(MainWindow& w, ProcessesViewState& st)
             net = g.aggregate.net_sent_bps + g.aggregate.net_recv_bps;
             net_known = procs_net_known(snap, g);
             gpu = g.aggregate.gpu_percent;
+        } else if (row.kind == 3) {
+            const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(row.tree_node)];
+            const core::ProcessInfo& p = snap.processes[static_cast<size_t>(node.process_index)];
+            cat = kProcsCatNames[p.category == core::ProcessCategory::App ? 0
+                                  : (p.category == core::ProcessCategory::Background ? 1 : 2)];
+            name = p.display_name.empty() ? p.name : p.display_name;
+            pid = row.pid;
+            status = procs_join_flags(node.status_flags);
+            cpu = node.aggregate.cpu_percent;
+            mem = node.aggregate.mem_bytes;
+            disk = node.aggregate.disk_read_bps + node.aggregate.disk_write_bps;
+            net = node.aggregate.net_sent_bps + node.aggregate.net_recv_bps;
+            net_known = node.net_known;
+            gpu = node.aggregate.gpu_percent;
         } else {
             const core::ProcessInfo* p = core::find_process(snap, row.pid);
             if (!p)
@@ -871,31 +1330,65 @@ void procs_export_csv(MainWindow& w, ProcessesViewState& st)
     }
 }
 
+bool procs_has_window(const MainWindow& w, const std::vector<ProcsSel>& list)
+{
+    for (const ProcsSel& sel : list) {
+        for (const core::WindowInfo& wi : w.snapshot().windows) {
+            if (wi.pid == sel.pid)
+                return true;
+        }
+    }
+    return false;
+}
+
 void procs_handle_action(MainWindow& w, ProcessesViewState& st, int cmd, const ProcsSel& sel)
 {
+    const std::vector<ProcsSel> list = procs_resolve_selection_list(w, st);
+    std::vector<uint32_t> pids;
+    for (const ProcsSel& s : list)
+        pids.push_back(s.pid);
+    if (pids.empty() && sel.valid)
+        pids.push_back(sel.pid);
+    auto all_suspended = [&]() {
+        if (list.empty())
+            return false;
+        for (const ProcsSel& s : list) {
+            if (!s.suspended)
+                return false;
+        }
+        return true;
+    };
     switch (cmd) {
     case 1:
-        if (sel.valid)
-            w.do_suspend(sel.pid, !sel.suspended);
+        if (!pids.empty())
+            w.do_suspend_many(pids, !all_suspended());
         break;
     case 21:
-        if (sel.valid)
-            w.do_priority(sel.pid, 0x20);
+        w.do_priority_many(pids, 0x20);
         break;
     case 22:
-        if (sel.valid)
-            w.do_priority(sel.pid, 0x4000);
+        w.do_priority_many(pids, 0x4000);
         break;
     case 23:
-        if (sel.valid)
-            w.do_priority(sel.pid, 0x80);
+        w.do_priority_many(pids, 0x80);
+        break;
+    case 24:
+        w.do_priority_many(pids, 0x40);
+        break;
+    case 25:
+        w.do_priority_many(pids, 0x8000);
+        break;
+    case 9:
+        w.do_end_many(pids, false);
         break;
     case 3:
-        if (sel.valid)
-            w.do_end_task(sel.pid, sel.name, true);
+        w.do_end_many(pids, true);
+        break;
+    case 10:
+        w.do_end_many(pids, false);
         break;
     case 4:
-        if (sel.valid)
+        if (sel.valid && !sel.is_protected)
             w.do_dump(sel.pid);
         break;
     case 5:
@@ -920,6 +1413,18 @@ void procs_handle_action(MainWindow& w, ProcessesViewState& st, int cmd, const P
     case 8:
         procs_export_csv(w, st);
         break;
+    case 11:
+        if (sel.valid)
+            w.do_restart_process(sel.pid, sel.name, sel.path);
+        break;
+    case 12:
+        if (sel.valid)
+            w.do_bring_to_front(sel.pid);
+        break;
+    case 13:
+        if (sel.valid)
+            w.do_add_rule_for_process(sel.pid);
+        break;
     default:
         break;
     }
@@ -931,6 +1436,13 @@ void procs_show_popup(MainWindow& w, ProcessesViewState& st, POINT screen_pt)
     if (!hwnd)
         return;
     const ProcsSel sel = procs_resolve_selection(w, st);
+    const std::vector<ProcsSel> list = procs_resolve_selection_list(w, st);
+    bool any_actionable = false;
+    for (const ProcsSel& s : list) {
+        if (!s.is_protected)
+            any_actionable = true;
+    }
+    const bool all_protected = list.empty() ? true : !any_actionable;
     HMENU menu = CreatePopupMenu();
     if (!menu)
         return;
@@ -941,9 +1453,15 @@ void procs_show_popup(MainWindow& w, ProcessesViewState& st, POINT screen_pt)
             AppendMenuW(prio, MF_STRING, 21, L"Normal");
             AppendMenuW(prio, MF_STRING, 22, L"Below normal");
             AppendMenuW(prio, MF_STRING, 23, L"High");
+            AppendMenuW(prio, MF_STRING, 24, L"Idle");
+            AppendMenuW(prio, MF_STRING, 25, L"Above normal");
             AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(prio), L"Priority");
         }
+        AppendMenuW(menu, MF_STRING, 10, L"End task");
         AppendMenuW(menu, MF_STRING, 3, L"End process tree");
+        AppendMenuW(menu, MF_STRING, 11, L"Restart process");
+        AppendMenuW(menu, MF_STRING, 12, procs_has_window(w, list) ? L"Bring to front" : L"Bring to front (no window)");
+        AppendMenuW(menu, MF_STRING, 13, L"Always for this app\u2026");
         AppendMenuW(menu, MF_STRING, 4, L"Create dump");
         AppendMenuW(menu, MF_STRING, 5, L"Analyze wait chain");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -952,11 +1470,15 @@ void procs_show_popup(MainWindow& w, ProcessesViewState& st, POINT screen_pt)
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(menu, MF_STRING, 8, L"Export CSV");
-    if (sel.valid && sel.is_protected) {
+    if (sel.valid && all_protected) {
         EnableMenuItem(menu, 1, MF_BYCOMMAND | MF_GRAYED);
         EnableMenuItem(menu, 3, MF_BYCOMMAND | MF_GRAYED);
+        EnableMenuItem(menu, 10, MF_BYCOMMAND | MF_GRAYED);
+        EnableMenuItem(menu, 11, MF_BYCOMMAND | MF_GRAYED);
         EnableMenuItem(menu, 4, MF_BYCOMMAND | MF_GRAYED);
     }
+    if (sel.valid && !procs_has_window(w, list))
+        EnableMenuItem(menu, 12, MF_BYCOMMAND | MF_GRAYED);
     const int cmd = static_cast<int>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
                                                     screen_pt.x, screen_pt.y, 0, hwnd, nullptr));
     DestroyMenu(menu);
@@ -992,6 +1514,10 @@ void procs_reveal_pid(MainWindow& w, ProcessesViewState& st, uint32_t pid)
 {
     st.selected_pid = pid;
     st.selected_group.clear();
+    st.selected_pids.clear();
+    st.selected_pids.insert(pid);
+    st.sel_anchor_row = -1;
+    bool changed_expand = false;
     for (const core::AppGroup& g : w.snapshot().groups) {
         if (g.main_pid == pid)
             break;
@@ -1003,8 +1529,31 @@ void procs_reveal_pid(MainWindow& w, ProcessesViewState& st, uint32_t pid)
             }
         }
         if (member && g.pids.size() > 1) {
-            st.expanded.insert(g.main_pid);
+            if (st.expanded.insert(g.main_pid).second)
+                changed_expand = true;
             break;
+        }
+    }
+    if (st.tree_mode) {
+        // Expand every ancestor so the process row is visible in the tree.
+        std::unordered_map<uint32_t, uint32_t> parent_of;
+        for (const core::ProcessInfo& p : w.snapshot().processes)
+            parent_of.emplace(p.pid, p.ppid);
+        uint32_t cur = pid;
+        for (int guard = 0; guard < 4096; ++guard) {
+            const auto it = parent_of.find(cur);
+            if (it == parent_of.end() || it->second == 0 || it->second == cur)
+                break;
+            cur = it->second;
+            if (st.tree_expanded.insert(cur).second)
+                changed_expand = true;
+        }
+    }
+    if (changed_expand) {
+        ++st.expand_version;
+        if (st.tree_mode) {
+            procs_sync_tree_settings(w, st);
+            w.persist_settings();
         }
     }
     procs_build(w, st);
@@ -1032,6 +1581,11 @@ void procs_jump_alert(MainWindow& w, ProcessesViewState& st)
 
 } // namespace
 
+void MainWindow::reveal_process_pid(uint32_t pid)
+{
+    procs_reveal_pid(*this, processes_view_, pid);
+}
+
 void MainWindow::paint_processes(Canvas& c)
 {
     auto& st = processes_view_;
@@ -1051,13 +1605,34 @@ void MainWindow::paint_processes(Canvas& c)
         paint_btn(c, st.alert_view, L"View", ButtonKind::Link, rect_contains(st.alert_view, mouse_), false);
     }
 
+    // ProBalance notice strip with an Exclude affordance.
+    if (st.notice_rect.right > st.notice_rect.left && !automation_notice().empty()) {
+        const COLORREF bg = blend_color(th.card, th.accent, th.dark ? 0.20 : 0.12);
+        const COLORREF edge = blend_color(bg, th.accent, th.dark ? 0.34 : 0.30);
+        c.boxed(st.notice_rect.left, st.notice_rect.top, st.notice_rect.right, st.notice_rect.bottom, s(6), bg, edge);
+        c.text(fonts_.small_strong, automation_notice(),
+               RECT{ st.notice_rect.left + s(12), st.notice_rect.top, st.notice_exclude.left - s(8),
+                     st.notice_rect.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+        paint_btn(c, st.notice_exclude, L"Exclude", ButtonKind::Link, rect_contains(st.notice_exclude, mouse_), false);
+    }
+
     // Toolbar.
     const ProcsSel sel = procs_resolve_selection(*this, st);
+    const std::vector<ProcsSel> sel_list = procs_resolve_selection_list(*this, st);
+    bool any_actionable = false;
+    for (const ProcsSel& s : sel_list) {
+        if (!s.is_protected)
+            any_actionable = true;
+    }
+    const std::vector<RECT> view_pills = { st.toggle_list, st.toggle_tree };
+    const std::vector<std::wstring> view_labels = { L"List", L"Tree" };
+    paint_segmented(c, view_pills, view_labels, st.tree_mode ? 1 : 0, mouse_);
     paint_btn(c, st.btn_run, L"Run new task", ButtonKind::Accent, rect_contains(st.btn_run, mouse_), false);
-    paint_btn(c, st.btn_end, L"End task", ButtonKind::Neutral, rect_contains(st.btn_end, mouse_),
-              !(sel.valid && !sel.is_protected));
+    paint_btn(c, st.btn_end, sel_list.size() > 1 ? L"End tasks" : L"End task", ButtonKind::Neutral,
+              rect_contains(st.btn_end, mouse_), !any_actionable);
     paint_btn(c, st.btn_eff, L"Efficiency mode", ButtonKind::Neutral, rect_contains(st.btn_eff, mouse_),
-              !(sel.valid && !sel.is_protected));
+              !(any_actionable));
     paint_btn(c, st.btn_more, L"More \u25BE", ButtonKind::Neutral, rect_contains(st.btn_more, mouse_), false);
 
     // Card + header.
@@ -1160,17 +1735,22 @@ void MainWindow::paint_processes(Canvas& c)
                 const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
                 const bool has_chev = g.pids.size() > 1;
                 const bool exp = has_chev && st.expanded.count(g.main_pid) != 0;
+                const ProcsNameLayout nl =
+                    procs_name_layout(*this, st.col_rects[0].left, y, h, false, 0, has_chev, false);
                 if (has_chev) {
                     c.text(fonts_.icons_small, exp ? glyph::kChevronDown : glyph::kChevronRight,
-                           RECT{ name_left, y, name_left + s(16), y + h },
-                           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
+                           nl.chevron_glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
                 }
-                const int text_left = name_left + (has_chev ? s(20) : 0);
+                const ProcsIconInfo ii = procs_icon_for_group(snapshot_, g);
+                const platform::ProcessIconPtr icon =
+                    ii.key.empty() ? nullptr : platform::icon_get(ii.key, ii.path, ii.window);
+                paint_process_icon(c, th, fonts_, nl.icon, icon, ii.fallback);
                 const std::wstring label = g.display_name.empty() ? g.name : g.display_name;
-                c.text(fonts_.body, label, RECT{ text_left, y, st.col_rects[0].right - s(6), y + h },
+                c.text(fonts_.body, label, RECT{ nl.text_left, y, st.col_rects[0].right - s(6), y + h },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
                 if ((st.col_mask & (1u << 1)) != 0)
-                    procs_draw_badges(c, *this, g.status_flags, st.col_rects[1].right - s(8), y + h / 2);
+                    procs_draw_badges(c, *this, g.status_flags, probalance_restrained(row.pid),
+                                      st.col_rects[1].right - s(8), y + h / 2);
                 const bool net_known = procs_net_known(snapshot_, g);
                 for (int col = 2; col <= 6; ++col) {
                     if ((st.col_mask & (1u << col)) == 0)
@@ -1178,16 +1758,50 @@ void MainWindow::paint_processes(Canvas& c)
                     const ProcsCell v = procs_group_cell(*this, g, net_known, col);
                     procs_draw_cell(c, th, fonts_.body, st.col_rects[col], y, h, col, v, row_base);
                 }
+            } else if (row.kind == 3) {
+                if (row.tree_node < 0 || row.tree_node >= static_cast<int>(st.tree.nodes.size()))
+                    continue;
+                const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(row.tree_node)];
+                const core::ProcessInfo& p = snapshot_.processes[static_cast<size_t>(node.process_index)];
+                const ProcsNameLayout nl = procs_name_layout(*this, st.col_rects[0].left, y, h, true, row.depth,
+                                                             node.has_children, false);
+                if (node.has_children) {
+                    const bool exp = procs_filter_active(*this) || st.tree_expanded.count(node.pid) != 0;
+                    c.text(fonts_.icons_small, exp ? glyph::kChevronDown : glyph::kChevronRight,
+                           nl.chevron_glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
+                }
+                const ProcsIconInfo ii = procs_icon_for_process(snapshot_, p);
+                const platform::ProcessIconPtr icon =
+                    ii.key.empty() ? nullptr : platform::icon_get(ii.key, ii.path, ii.window);
+                paint_process_icon(c, th, fonts_, nl.icon, icon, ii.fallback);
+                const std::wstring label = p.name.empty() ? p.display_name : p.name;
+                c.text(fonts_.small, label, RECT{ nl.text_left, y, st.col_rects[0].right - s(6), y + h },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+                if ((st.col_mask & (1u << 1)) != 0)
+                    procs_draw_badges(c, *this, node.status_flags, probalance_restrained(row.pid),
+                                      st.col_rects[1].right - s(8), y + h / 2);
+                for (int col = 2; col <= 6; ++col) {
+                    if ((st.col_mask & (1u << col)) == 0)
+                        continue;
+                    const ProcsCell v = procs_tree_cell(*this, node, col);
+                    procs_draw_cell(c, th, fonts_.small, st.col_rects[col], y, h, col, v, row_base);
+                }
             } else {
                 const core::ProcessInfo* p = core::find_process(snapshot_, row.pid);
                 if (!p)
                     continue;
-                const int text_left = name_left + s(20);
+                const ProcsNameLayout nl =
+                    procs_name_layout(*this, st.col_rects[0].left, y, h, false, 0, false, true);
+                const ProcsIconInfo ii = procs_icon_for_process(snapshot_, *p);
+                const platform::ProcessIconPtr icon =
+                    ii.key.empty() ? nullptr : platform::icon_get(ii.key, ii.path, ii.window);
+                paint_process_icon(c, th, fonts_, nl.icon, icon, ii.fallback);
                 const std::wstring label = p->name.empty() ? p->display_name : p->name;
-                c.text(fonts_.small, label, RECT{ text_left, y, st.col_rects[0].right - s(6), y + h },
+                c.text(fonts_.small, label, RECT{ nl.text_left, y, st.col_rects[0].right - s(6), y + h },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
                 if ((st.col_mask & (1u << 1)) != 0)
-                    procs_draw_badges(c, *this, p->flags, st.col_rects[1].right - s(8), y + h / 2);
+                    procs_draw_badges(c, *this, p->flags, probalance_restrained(row.pid),
+                                      st.col_rects[1].right - s(8), y + h / 2);
                 for (int col = 2; col <= 6; ++col) {
                     if ((st.col_mask & (1u << col)) == 0)
                         continue;
@@ -1227,7 +1841,11 @@ bool MainWindow::mouse_processes_down(POINT pt, bool right_button)
         const ProcessesViewState::Row row = st.rows[static_cast<size_t>(ri)];
         if (row.kind == 0)
             return false;
-        procs_select_row(st, row);
+        const uint32_t rpid = procs_row_pid(st, row);
+        if (st.selected_pids.empty() || st.selected_pids.count(rpid) == 0) {
+            procs_select_row(st, row);
+            st.sel_anchor_row = ri;
+        }
         if (hwnd_) {
             POINT sp = pt;
             ClientToScreen(hwnd_, &sp);
@@ -1239,19 +1857,50 @@ bool MainWindow::mouse_processes_down(POINT pt, bool right_button)
         procs_jump_alert(*this, st);
         return true;
     }
+    if (st.notice_rect.right > st.notice_rect.left && rect_contains(st.notice_exclude, pt)) {
+        do_probalance_exclude(automation_notice_pid());
+        return true;
+    }
+    if (rect_contains(st.toggle_list, pt) || rect_contains(st.toggle_tree, pt)) {
+        const bool want_tree = rect_contains(st.toggle_tree, pt);
+        if (st.tree_mode != want_tree) {
+            st.tree_mode = want_tree;
+            ++st.expand_version;
+            procs_sync_tree_settings(*this, st);
+            persist_settings();
+            procs_build(*this, st);
+            // Keep the primary selection in sync with the rebuilt rows.
+            procs_sync_primary(*this, st, -1);
+        }
+        return true;
+    }
     if (rect_contains(st.btn_run, pt)) {
         do_run_task();
         return true;
     }
-    const ProcsSel sel = procs_resolve_selection(*this, st);
+    const std::vector<ProcsSel> sel_list = procs_resolve_selection_list(*this, st);
+    std::vector<uint32_t> pids;
+    bool any_actionable = false;
+    bool any_not_efficient = false;
+    for (const ProcsSel& s : sel_list) {
+        pids.push_back(s.pid);
+        if (!s.is_protected)
+            any_actionable = true;
+        if (!s.efficient)
+            any_not_efficient = true;
+    }
     if (rect_contains(st.btn_end, pt)) {
-        if (sel.valid && !sel.is_protected)
-            do_end_task(sel.pid, sel.name, false);
+        if (any_actionable)
+            do_end_many(pids, false);
         return true;
     }
     if (rect_contains(st.btn_eff, pt)) {
-        if (sel.valid && !sel.is_protected)
-            do_efficiency(sel.pid, !sel.efficient);
+        if (any_actionable) {
+            if (pids.size() == 1 && !sel_list.empty())
+                do_efficiency(pids[0], any_not_efficient);
+            else
+                do_efficiency_many(pids, any_not_efficient);
+        }
         return true;
     }
     if (rect_contains(st.btn_more, pt)) {
@@ -1323,6 +1972,9 @@ bool MainWindow::mouse_processes_down(POINT pt, bool right_button)
     }
     const int ri = procs_row_at(st, pt);
     if (ri < 0) {
+        // Click on empty list space clears the selection.
+        if (rect_contains(st.list_area, pt))
+            procs_clear_selection(st);
         const int max_off = scroll_max(st.content_h, st.visible_h);
         if (st.scroll > max_off)
             st.scroll = max_off;
@@ -1331,15 +1983,54 @@ bool MainWindow::mouse_processes_down(POINT pt, bool right_button)
     const ProcessesViewState::Row row = st.rows[static_cast<size_t>(ri)];
     if (row.kind == 0)
         return true;
+    const bool ctrl = modifier_ctrl_;
+    const bool shift = modifier_shift_;
+    const uint32_t rpid = procs_row_pid(st, row);
+    if (shift && st.sel_anchor_row >= 0 && st.sel_anchor_row < static_cast<int>(st.rows.size()) &&
+        procs_selectable_row(st, st.sel_anchor_row)) {
+        const int anchor = st.sel_anchor_row;
+        const int lo = std::min(anchor, ri), hi = std::max(anchor, ri);
+        if (!ctrl)
+            st.selected_pids.clear();
+        for (int i = lo; i <= hi; ++i) {
+            if (!procs_selectable_row(st, i))
+                continue;
+            const uint32_t pid = procs_row_pid(st, st.rows[static_cast<size_t>(i)]);
+            if (pid != 0)
+                st.selected_pids.insert(pid);
+        }
+        procs_sync_primary(*this, st, ri);
+    } else if (ctrl) {
+        if (st.selected_pids.empty() && st.selected_pid != 0)
+            st.selected_pids.insert(st.selected_pid);
+        if (st.selected_pids.count(rpid) != 0) {
+            st.selected_pids.erase(rpid);
+            if (st.selected_pids.empty()) {
+                st.selected_pid = 0;
+                st.selected_group.clear();
+                st.sel_anchor_row = -1;
+            } else {
+                procs_sync_primary(*this, st, -1);
+            }
+        } else {
+            st.selected_pids.insert(rpid);
+            st.sel_anchor_row = ri;
+            procs_sync_primary(*this, st, ri);
+        }
+    } else {
+        procs_select_row(st, row);
+        st.sel_anchor_row = ri;
+    }
     if (row.kind == 1) {
         const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
         const bool has_chev = g.pids.size() > 1;
-        const bool chev_click = has_chev && pt.x >= st.col_rects[0].left + s(4) && pt.x < st.col_rects[0].left + s(28);
+        const ProcsNameLayout nl =
+            procs_name_layout(*this, st.col_rects[0].left, 0, 0, false, 0, has_chev, false);
+        const bool chev_click = has_chev && pt.x >= nl.chevron_hit.left && pt.x < nl.chevron_hit.right;
         const uint64_t now = GetTickCount64();
         const bool dbl = has_chev && st.last_click_group == g.main_pid && st.last_click_ms != 0 &&
                          now - st.last_click_ms <= static_cast<uint64_t>(GetDoubleClickTime());
-        procs_select_row(st, row);
-        if (chev_click || dbl) {
+        if (!ctrl && !shift && (chev_click || dbl)) {
             procs_toggle_expand(st, g.main_pid);
             st.last_click_ms = 0;
             st.last_click_group = 0;
@@ -1347,8 +2038,25 @@ bool MainWindow::mouse_processes_down(POINT pt, bool right_button)
             st.last_click_ms = now;
             st.last_click_group = has_chev ? g.main_pid : 0;
         }
+    } else if (row.kind == 3) {
+        const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(row.tree_node)];
+        const bool has_chev = node.has_children;
+        const ProcsNameLayout nl =
+            procs_name_layout(*this, st.col_rects[0].left, 0, 0, true, row.depth, has_chev, false);
+        const bool chev_click = has_chev && pt.x >= nl.chevron_hit.left && pt.x < nl.chevron_hit.right;
+        const uint64_t now = GetTickCount64();
+        const bool dbl = has_chev && st.last_click_group == node.pid && st.last_click_ms != 0 &&
+                         now - st.last_click_ms <= static_cast<uint64_t>(GetDoubleClickTime());
+        if (!ctrl && !shift && (chev_click || dbl)) {
+            if (!procs_filter_active(*this))
+                procs_toggle_tree_expand(*this, st, node.pid);
+            st.last_click_ms = 0;
+            st.last_click_group = 0;
+        } else {
+            st.last_click_ms = now;
+            st.last_click_group = has_chev ? node.pid : 0;
+        }
     } else {
-        procs_select_row(st, row);
         st.last_click_ms = 0;
         st.last_click_group = 0;
     }
@@ -1589,7 +2297,15 @@ bool MainWindow::key_processes_down(UINT vk, bool ctrl, bool shift)
         if (cur >= 0 && st.rows[static_cast<size_t>(cur)].kind == 1) {
             const core::AppGroup& g = st.display_groups[static_cast<size_t>(st.rows[static_cast<size_t>(cur)].group_index)];
             if (g.pids.size() > 1 && st.expanded.count(g.main_pid) != 0) {
-                st.expanded.erase(g.main_pid);
+                procs_toggle_expand(st, g.main_pid);
+                procs_build(*this, st);
+                return true;
+            }
+        }
+        if (cur >= 0 && st.rows[static_cast<size_t>(cur)].kind == 3) {
+            const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(st.rows[static_cast<size_t>(cur)].tree_node)];
+            if (!procs_filter_active(*this) && node.has_children && st.tree_expanded.count(node.pid) != 0) {
+                procs_toggle_tree_expand(*this, st, node.pid);
                 procs_build(*this, st);
                 return true;
             }
@@ -1599,7 +2315,15 @@ bool MainWindow::key_processes_down(UINT vk, bool ctrl, bool shift)
         if (cur >= 0 && st.rows[static_cast<size_t>(cur)].kind == 1) {
             const core::AppGroup& g = st.display_groups[static_cast<size_t>(st.rows[static_cast<size_t>(cur)].group_index)];
             if (g.pids.size() > 1 && st.expanded.count(g.main_pid) == 0) {
-                st.expanded.insert(g.main_pid);
+                procs_toggle_expand(st, g.main_pid);
+                procs_build(*this, st);
+                return true;
+            }
+        }
+        if (cur >= 0 && st.rows[static_cast<size_t>(cur)].kind == 3) {
+            const core::TreeNode& node = st.tree.nodes[static_cast<size_t>(st.rows[static_cast<size_t>(cur)].tree_node)];
+            if (!procs_filter_active(*this) && node.has_children && st.tree_expanded.count(node.pid) == 0) {
+                procs_toggle_tree_expand(*this, st, node.pid);
                 procs_build(*this, st);
                 return true;
             }
@@ -1611,6 +2335,7 @@ bool MainWindow::key_processes_down(UINT vk, bool ctrl, bool shift)
     if (target < 0)
         return false;
     procs_select_row(st, st.rows[static_cast<size_t>(target)]);
+    st.sel_anchor_row = target;
     procs_ensure_visible(st, target);
     return true;
 }

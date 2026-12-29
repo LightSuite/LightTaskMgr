@@ -11,6 +11,10 @@ Items intentionally not faked in v1; documented honestly until implemented:
   gutter are clipped; shrink/reset/auto-fit all brings them back).
 
 - UWP/AUMID grouping fidelity (package identity + AppX manifest grouping).
+- UWP package icon lookup via WinRT (process icons prefer the visible window icon, then the
+  shell exe icon, then the generic window-tile/service fallback).
+- Process icon cache is keyed by normalized exe path (PID reuse/image path change gets a new
+  key immediately; an in-place binary update at the same path refreshes on next app start).
 - Wake locks / battery usage per process.
 - Real startup-impact boot tracing (v1 always shows `Not measured`).
 - ETW per-process network accounting (v1 best effort in process rows; App history shows `—`).

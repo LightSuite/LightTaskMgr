@@ -124,6 +124,8 @@ struct PerformanceData {
     double npu_percent = 0.0;
 
     // 60-sample history rings (index 0 = newest, index 59 = oldest; 0..100 %).
+    static constexpr int kMaxCoreHistory = 64;
+    float per_core_hist[kMaxCoreHistory][60] = {}; // per logical processor, % utilization
     float cpu_hist[60] = {};
     float mem_hist[60] = {};
     float disk_hist[60] = {};

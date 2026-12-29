@@ -13,12 +13,24 @@ struct CleanerInfo {
     std::wstring exe_path;    // resolved LightCleaner.exe path when installed
     bool running = false;
     bool link_fresh = false;  // LightCleaner state file updated recently
+    bool busy = false;        // LightLink `busy`=1 or status cleaning/scanning
     std::wstring last_clean;  // last clean summary when published by LightCleaner
-    std::wstring status_text; // pill text after the dot, e.g. "Boost", "Open", "Not installed"
+    std::wstring status_text; // pill text after the dot, e.g. "Boost", "Open", "Cleaning", "Not installed"
 };
 
 constexpr const char* kLinkKeyTaskMgr = "taskmgr";
 constexpr const char* kLinkKeyCleaner = "cleaner";
+
+// Command-line arguments and STARTUPINFO show state used when LightTaskMgr
+// launches LightCleaner itself. LightCleaner supports "--minimized" (aka
+// "--tray"): a fresh launch stays in the notification area instead of popping
+// its main window; when an instance is already running LightCleaner keeps its
+// existing show/refocus behavior. Pure helper (unit + harness tested).
+struct CleanerLaunchSpec {
+    std::wstring parameters;
+    int show_command = 0; // SW_* value
+};
+CleanerLaunchSpec cleaner_launch_spec();
 
 CleanerInfo cleaner_detect();
 ActionResult cleaner_open();    // launch (or focus) LightCleaner

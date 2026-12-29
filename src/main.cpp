@@ -14,8 +14,10 @@
 
 #include "app.h"
 #include "app_version.h"
+#include "core/taskmgr_cli.h"
 #include "platform/storage.h"
 #include "platform/task_scheduler.h"
+#include "platform/taskmgr_replace.h"
 #include "platform/util.h"
 #include "text.h"
 #include "ui/main_window.h"
@@ -157,12 +159,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     bool relaunch_attempted = false;
     bool dev_mode = ltm_exe_name_is_dev(exe_path());
     std::wstring dev_root_arg;
+    std::vector<std::wstring> cli_args;
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         for (int i = 1; i < argc; ++i) {
             std::wstring arg = argv[i];
+            cli_args.push_back(arg);
             if (arg == L"--minimized" || arg == L"--tray") {
                 start_minimized = true;
             } else if (arg == L"--quit") {
@@ -234,6 +238,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         if (existing)
             PostMessageW(existing, MainWindow::WM_APP_QUIT, 0, 0);
         return 0;
+    }
+
+    // Quick integration toggles (Start Menu shortcuts / CLI): enable or disable
+    // the Task Manager IFEO redirect and exit without opening the main UI.
+    // Production self-elevates via the standard runas relaunch (preserving the
+    // flag); DEV reports the block cleanly with exit code 2.
+    const core::TaskMgrCliAction taskmgr_action = core::parse_taskmgr_cli_action(cli_args);
+    if (taskmgr_action != core::TaskMgrCliAction::None) {
+        if (dev_mode) {
+            const core::TaskMgrCliResult r = core::taskmgr_cli_result(taskmgr_action, false, true, L"");
+            write_console_line(L"LightTaskMgr DEV: " + r.message);
+            return r.exit_code;
+        }
+        if (!is_user_elevated()) {
+            if (relaunch_attempted) {
+                const core::TaskMgrCliResult r = core::taskmgr_cli_result(
+                    taskmgr_action, false, false,
+                    L"LightTaskMgr still does not have administrator rights after the elevation request.");
+                write_console_line(r.message);
+                MessageBoxW(nullptr, r.message.c_str(), L"LightTaskMgr", MB_ICONERROR | MB_OK);
+                return r.exit_code;
+            }
+            if (relaunch_elevated(false))
+                return 0;
+            return 1;
+        }
+        const std::wstring self = exe_path();
+        const ActionResult res = taskmgr_action == core::TaskMgrCliAction::Enable
+                                     ? taskmgr_replace_enable(self)
+                                     : taskmgr_replace_disable(self);
+        const core::TaskMgrCliResult r = core::taskmgr_cli_result(taskmgr_action, res.ok, false, res.message);
+        write_console_line(r.message);
+        MessageBoxW(nullptr, r.message.c_str(), L"LightTaskMgr",
+                    (res.ok ? MB_ICONINFORMATION : MB_ICONWARNING) | MB_OK);
+        return r.exit_code;
     }
 
     // Production GUI runs elevated by default. Precheck for an existing window

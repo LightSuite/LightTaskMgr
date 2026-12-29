@@ -146,8 +146,9 @@ int launch_cleaner_exe(const CleanerInfo& info, ActionResult& out)
 {
     if (info.exe_path.empty())
         return 0;
-    const HINSTANCE r =
-        ShellExecuteW(nullptr, L"open", info.exe_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const CleanerLaunchSpec spec = cleaner_launch_spec();
+    const HINSTANCE r = ShellExecuteW(nullptr, L"open", info.exe_path.c_str(), spec.parameters.c_str(), nullptr,
+                                      spec.show_command);
     if (reinterpret_cast<INT_PTR>(r) <= 32) {
         out = { false, L"Could not launch LightCleaner: " +
                            format_win_error(static_cast<DWORD>(reinterpret_cast<INT_PTR>(r))) };
@@ -158,6 +159,18 @@ int launch_cleaner_exe(const CleanerInfo& info, ActionResult& out)
 }
 
 } // namespace
+
+CleanerLaunchSpec cleaner_launch_spec()
+{
+    CleanerLaunchSpec spec;
+    // LightCleaner parses --minimized/--tray and starts hidden with its tray
+    // icon (on_create adds the tray regardless of the initial show state).
+    // When LightCleaner is already running, its single-instance path still
+    // receives this flag but keeps refocusing the existing window.
+    spec.parameters = L"--minimized";
+    spec.show_command = SW_SHOWMINNOACTIVE;
+    return spec;
+}
 
 CleanerInfo cleaner_detect()
 {
@@ -179,13 +192,22 @@ CleanerInfo cleaner_detect()
         const char* last = lightlink_get_value(&st, "last_clean");
         if (last && *last)
             info.last_clean = wide_from_utf8(last);
+        const char* busy = lightlink_get_value(&st, "busy");
+        if (info.link_fresh && busy) {
+            const std::string b(busy);
+            if (b == "1" || b == "true" || b == "yes")
+                info.busy = true;
+        }
         const char* status = lightlink_get_value(&st, "status");
         if (info.link_fresh && status) {
             const std::string s(status);
-            if (s == "cleaning")
+            if (s == "cleaning") {
                 info.status_text = L"Cleaning";
-            else if (s == "scanning")
+                info.busy = true;
+            } else if (s == "scanning") {
                 info.status_text = L"Scanning";
+                info.busy = true;
+            }
         }
     }
 
@@ -194,6 +216,8 @@ CleanerInfo cleaner_detect()
         return info;
     }
     if (info.link_fresh) {
+        if (info.busy && info.status_text.empty())
+            info.status_text = L"Working";
         if (info.status_text.empty())
             info.status_text = L"Boost";
     } else {

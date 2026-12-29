@@ -224,6 +224,13 @@ matrices; report files, commands, results.
 - [x] Version 1.0.1 (`app_version.h`, `app.manifest`, `setup.manifest`), new pulse icon picked up by build, docs updated (README, qa-coverage, pending, memory, playbook)
 - [x] Renders (`RENDER_DONE written=9 failures=0` + dark-96 performance), flows (`FLOWS_DONE failures=0 steps=44`), release-local, elevated install, IFEO + hash + PID verified
 
+## Follow-up v1.2.0 (2026-12-29) — process icons, quick toggles, Settings hierarchy
+- [x] Real process icons in Processes flat/tree rows, Details rows and quick-panel top process: path-keyed async cache (`core/icon_cache`, `platform/process_icons`), window icon priority (`WM_GETICON` big/small > class big/small) then shell 48 px/32 px exe icon, premultiplied BGRA conversion + Canvas area-filtered alpha blit; vector fallbacks (gear for svchost/Service Host, blue/white window tile otherwise); shared paint/hit-test/auto-fit name geometry (16 px icon + 8 px gap before text)
+- [x] CLI `--taskmgr-on` / `--taskmgr-off` (elevates via existing runas preserving flag, idempotent, DEV blocked exit 2, no main UI) + setup Start Menu shortcuts `LightTaskMgr (ON)` / `LightTaskMgr (OFF)` (args set on shell links, removed on uninstall incl. legacy per-user links); pure specs/tests
+- [x] Settings reordered: N1 Task Manager integration toggle first/top; Appearance + Refresh; Behavior + ProBalance; Data; Updates second-to-last; About last
+- [x] Tests/flows/renders: `TEST_OK 582 checks`; `FLOWS_DONE failures=0 steps=100` (`process-icons`, `tree-icon-indent`, `settings-taskmgr-top`, `settings-scrolled-bottom`, `settings-updates-before-about`); light-96/dark-96 `processes`, `processes-tree`, `details`, `quick`, `settings`, `settings-probalance` inspected
+- [x] Docs updated (`README`, `docs/qa-coverage.md`, `docs/pending.md`, `docs/agents/memory.md`); release-local + elevated install/relaunch/hash/PID (no commit/push/tag/release)
+
 ## Verification
 
 - `scripts\build.bat` (full) → `TEST_OK <n> checks` + `BUILD_OK`.

@@ -35,6 +35,7 @@
 
 #include "app_icon.h"
 #include "app_version.h"
+#include "core/taskmgr_cli.h"
 #include "gfx.h"
 #include "text.h"
 #include "theme.h"
@@ -160,7 +161,7 @@ std::wstring default_install_dir()
 // Shortcuts go to the all-users locations because LightTaskMgr installs for
 // all users; legacy per-user links from older builds are removed on update
 // and uninstall.
-std::wstring shortcut_path(REFKNOWNFOLDERID folder, const wchar_t* name)
+std::wstring shortcut_path(REFKNOWNFOLDERID folder, const std::wstring& name)
 {
     const std::wstring dir = known_folder(folder);
     return dir.empty() ? std::wstring() : join_ws(dir, name);
@@ -186,6 +187,16 @@ std::wstring startmenu_lnk_legacy()
     return shortcut_path(FOLDERID_Programs, L"LightTaskMgr.lnk");
 }
 
+std::wstring startmenu_integration_lnk(const std::wstring& name)
+{
+    return shortcut_path(FOLDERID_CommonPrograms, name + L".lnk");
+}
+
+std::wstring startmenu_integration_lnk_legacy(const std::wstring& name)
+{
+    return shortcut_path(FOLDERID_Programs, name + L".lnk");
+}
+
 bool is_elevated()
 {
     HANDLE token = nullptr;
@@ -199,7 +210,7 @@ bool is_elevated()
 }
 
 bool create_link(const std::wstring& lnk, const std::wstring& target, const std::wstring& workdir,
-                 const std::wstring& desc, const std::wstring& icon)
+                 const std::wstring& desc, const std::wstring& icon, const std::wstring& args = {})
 {
     IShellLinkW* link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW,
@@ -213,6 +224,8 @@ bool create_link(const std::wstring& lnk, const std::wstring& target, const std:
         link->SetDescription(desc.c_str());
     if (!icon.empty())
         link->SetIconLocation(icon.c_str(), 0);
+    if (!args.empty())
+        link->SetArguments(args.c_str());
     IPersistFile* file = nullptr;
     bool ok = false;
     if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, reinterpret_cast<void**>(&file))) && file) {
@@ -588,6 +601,15 @@ bool install_product(const std::wstring& dir, bool create_desktop, bool create_s
             if (!legacy.empty() && lower_ws(legacy) != lower_ws(lnk))
                 delete_file_if_exists(legacy);
         }
+        // Quick Task Manager integration toggles: "LightTaskMgr (ON)" / "LightTaskMgr (OFF)".
+        for (const core::IntegrationShortcut& sc : core::integration_shortcuts()) {
+            const std::wstring extra = startmenu_integration_lnk(sc.name);
+            if (!extra.empty())
+                create_link(extra, exe, dir, sc.description, exe, sc.arguments);
+            const std::wstring legacy = startmenu_integration_lnk_legacy(sc.name);
+            if (!legacy.empty() && lower_ws(legacy) != lower_ws(extra))
+                delete_file_if_exists(legacy);
+        }
     }
     if (elevated_allowed_system) {
         ensure_launch_task(exe, dir);
@@ -729,6 +751,10 @@ bool uninstall_cleanup(const std::wstring& dir, bool remove_data, bool remove_sy
     remove_lnk(desktop_lnk_legacy());
     remove_lnk(startmenu_lnk());
     remove_lnk(startmenu_lnk_legacy());
+    for (const core::IntegrationShortcut& sc : core::integration_shortcuts()) {
+        remove_lnk(startmenu_integration_lnk(sc.name));
+        remove_lnk(startmenu_integration_lnk_legacy(sc.name));
+    }
     reg_delete_value(HKEY_CURRENT_USER, kRunKey, L"LightTaskMgr");
     bool tasks_ok = true;
     if (remove_system) {

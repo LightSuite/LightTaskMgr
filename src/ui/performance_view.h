@@ -22,6 +22,7 @@ struct PerformanceViewState {
     RECT list_rect{};
     RECT main_rect{};
     RECT graph_rect{};
+    RECT cpu_graph_rect{}; // CPU graph / per-core grid hit area (right-click menu)
     RECT track{};
     struct CardHit {
         int kind = 0;

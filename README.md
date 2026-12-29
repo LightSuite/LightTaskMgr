@@ -28,14 +28,32 @@ update check.
 
 ## Features
 
-- **Processes & Details** — apps / background / Windows groups, heatmapped CPU·Memory·Disk·Network·GPU
-  columns, search and filters (`cpu>20`, `mem>500`, `pid:1234`, `user:name`, `disk>1`, `gpu>5`, `net>1`),
-  Run/End task, Efficiency mode, Suspend/Resume, Priority, dump, properties, CSV export, resource
-  alerts. Columns resize, reorder by dragging, auto-fit and persist per page. Memory shows the private
-  working set and CPU/Disk formats match Task Manager.
+- **Processes & Details** — apps / background / Windows groups (or a persisted **Tree** view with
+  parent→child links, expandable chevrons and aggregated parent CPU/Memory/Disk/Network/GPU),
+  multi-select (Ctrl/Shift) with batch End task, Efficiency mode, Suspend/Resume and Priority,
+  context actions (End process tree with count, Restart process, Bring to front, Open file location,
+  Always for this app…), heatmapped columns, search and filters (`cpu>20`, `mem>500`, `pid:1234`,
+  `user:name`, `disk>1`, `gpu>5`, `net>1`), dump, properties, CSV export, resource alerts. Columns
+  resize, reorder by dragging, auto-fit and persist per page. Memory shows the private working
+  set and CPU/Disk formats match Task Manager. Each row shows the app's real icon (window icon
+  first, then the shell icon for the exe), extracted asynchronously and cached by image path;
+  service hosts and processes without an icon get crisp generic gear/window-tile fallbacks.
 - **Performance** — CPU, memory, disks, Ethernet/Wi-Fi and GPU (NPU when present) with smooth 60 s
   graphs and theme level bands: per-core stats/caches, composition bar + SMBIOS RAM info, disk
-  transfer/capacity/page file/type, adapter IPv4/IPv6, GPU engines/memory/driver.
+  transfer/capacity/page file/type, adapter IPv4/IPv6, GPU engines/memory/driver. Right-click the
+  CPU graph to switch between **Overall utilization**, a **Logical processors** per-core grid and a
+  single logical processor (the choice persists; the default window height fits the GPU card).
+- **Rules & ProBalance** — persistent per-app rules (exe name or full-path wildcards): priority,
+  CPU affinity mask, efficiency mode and CPU watchdog (lower priority / efficiency / SmartTrim),
+  managed on the Rules page or from a process's context menu; optional ProBalance toggle and
+  contention threshold in Settings temporarily lower noisy background apps and restore them when
+  load drops (never foreground, protected, Light-family or non-Normal-priority processes).
+- **Locked files** — sidebar nav item or `Ctrl+F` opens the finder: Restart Manager first plus a
+  bounded handle-scan fallback, background search with Cancel, results with Close handle (where
+  safely supported), Open file location, End task, Copy path and Show in Processes.
+- **Window placement** — normal size/position and maximized state persist in settings and are
+  validated against the monitor work area so the window never opens off-screen; LightCleaner
+  opens start minimized in the tray while an already-running instance is still refocused.
 - **App history** — usage recorded by LightTaskMgr itself (CPU time, disk, last active; persisted,
   sortable, searchable, deletable). Not Windows SRUM.
 - **Startup apps** — Run keys (32/64-bit) and Startup folders; enable/disable and open location.
@@ -46,10 +64,12 @@ update check.
 - **Tray quick panel** — single-click the tray icon for a rounded Windows 11 flyout: live CPU/Memory
   sparklines, top process, uptime, LightCleaner Boost/Open, Refresh/Open rows. Double-click opens the
   window; right-click shows the menu.
-- **Updates & options** — Settings has an Updates card (GitHub release → setup + `.sha256` →
-  unattended install), theme (System/Light/Dark), refresh rate, tray/alerts toggles, and the opt-in
-  **Open LightTaskMgr from the Task Manager entry** (IFEO hook for taskbar → Task Manager,
-  Ctrl+Shift+Esc and `taskmgr`; reversible, never overwrites third-party hooks).
+- **Updates & options** — Settings leads with the opt-in **Open LightTaskMgr from the Task Manager
+  entry** toggle (IFEO hook for taskbar → Task Manager, Ctrl+Shift+Esc and `taskmgr`; reversible,
+  never overwrites third-party hooks), followed by Appearance, Refresh, Behavior, ProBalance and
+  Data; the Updates card (GitHub release → setup + `.sha256` → unattended install) sits just above
+  About at the bottom. Setup also installs Start Menu shortcuts **LightTaskMgr (ON)** and
+  **LightTaskMgr (OFF)**; the same toggles are available as `--taskmgr-on` / `--taskmgr-off`.
 - **Honest metrics** — unavailable values render `—`/`Not measured`; no fabricated data.
 
 ## Download
@@ -64,7 +84,7 @@ Uninstall from Settings → Apps; `%APPDATA%\LightTaskMgr` is removed only if yo
 Setup registers the on-demand elevated task `LightTaskMgr Launch`, so the installed app starts
 elevated without a UAC prompt; if the task is missing it falls back to one `runas` prompt. A second
 launch reuses the existing window. Close hides to tray (configurable). Flags: `--version`, `--quit`,
-`--minimized`, `--dev`, `--dev-root`.
+`--minimized`, `--dev`, `--dev-root`, `--taskmgr-on`, `--taskmgr-off`.
 
 ## Compatibility
 
@@ -91,8 +111,8 @@ Windowless harness (fake in-memory data; never touches real processes, services,
 registry):
 
 ```powershell
-build\LightTaskMgr-render.exe --render build\qa\renders   # 14 screens, light-96
-build\LightTaskMgr-render.exe --flows build\qa\flows      # nav, processes, details, quick, pages (52 steps)
+build\LightTaskMgr-render.exe --render build\qa\renders   # 22 screens, light-96
+build\LightTaskMgr-render.exe --flows build\qa\flows      # nav, processes, details, quick, pages, features (96 steps)
 ```
 
 ## Author

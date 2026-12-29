@@ -22,6 +22,11 @@ struct SettingsViewState {
     RECT toggle_boxes[4]{};
     RECT toggle_row_taskmgr{};
     RECT toggle_box_taskmgr{};
+    RECT toggle_row_probalance{};
+    RECT toggle_box_probalance{};
+    RECT pb_thr_minus{};
+    RECT pb_thr_val{};
+    RECT pb_thr_plus{};
     RECT btn_open_data{};
     RECT btn_update{};
 };

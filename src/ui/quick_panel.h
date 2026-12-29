@@ -19,6 +19,8 @@ struct QuickPanelData {
     uint64_t mem_total = 0;
     double mem_percent = 0.0;
     std::wstring top_name;
+    std::wstring top_path; // exe path for the top process icon ("" -> fallback/name key)
+    std::wstring top_exe;  // exe file name (fallback key/icon family)
     double top_cpu = 0.0;
     uint32_t process_count = 0;
     uint64_t uptime_ms = 0;

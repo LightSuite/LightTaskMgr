@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include "../core/process_model.h"
+#include "../core/process_tree.h"
 
 // Processes page state (owned by the Processes page agent; additive only).
 struct ProcessesViewState {
@@ -62,13 +63,15 @@ struct ProcessesViewState {
     int reorder_drag_col = -1;
     int pending_sort_col = -1;
     struct Row {
-        int kind = 0; // 0 category header, 1 group row, 2 expanded child process
+        int kind = 0; // 0 category header, 1 group row, 2 expanded child process, 3 process-tree node
         int group_index = -1;
         int category = 0; // 0 Apps, 1 Background, 2 Windows
         uint32_t pid = 0;
         uint32_t group_main = 0;
         int top = 0;
         int bottom = 0;
+        int tree_node = -1; // index into tree.nodes when kind == 3
+        int depth = 0;      // indentation depth for tree rows
     };
     std::vector<Row> rows;
     std::vector<core::AppGroup> display_groups;
@@ -77,4 +80,27 @@ struct ProcessesViewState {
     int visible_h = 0;
     uint64_t last_click_ms = 0;
     uint32_t last_click_group = 0;
+
+    // ---- tree view + multi-selection (additive)
+    bool tree_mode = false;
+    std::unordered_set<uint32_t> tree_expanded;
+    uint64_t expand_version = 0; // bumped on any expand/collapse change
+    uint64_t tree_set_version = 0; // bumped on tree expanded/default changes
+    bool tree_expand_initialized = false;
+    std::unordered_set<uint32_t> selected_pids;
+    int sel_anchor_row = -1;
+    RECT toggle_list{};
+    RECT toggle_tree{};
+    RECT notice_rect{};
+    RECT notice_exclude{};
+    // Cached model (rows/display_groups/tree) rebuilt once per snapshot/filter/sort/expand.
+    bool model_valid = false;
+    uint64_t model_snapshot_ts = 0;
+    size_t model_process_count = 0;
+    std::wstring model_search;
+    core::ProcessSortKey model_sort_key = core::ProcessSortKey::Cpu;
+    bool model_sort_desc = true;
+    bool model_tree_mode = false;
+    uint64_t model_expand_version = 0;
+    core::ProcessTree tree;
 };

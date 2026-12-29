@@ -1,6 +1,7 @@
 #include "gfx.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -363,6 +364,122 @@ void Canvas::ring(int l, int t, int r, int b, int radius, int thickness, COLORRE
     round_fill(l, t, r, b, radius, edge);
     const int inner_radius = radius > thickness ? radius - thickness : 0;
     round_fill(l + thickness, t + thickness, r - thickness, b - thickness, inner_radius, fill);
+}
+
+void Canvas::draw_bitmap(const uint32_t* pixels, int src_w, int src_h, int dx, int dy, int dw, int dh)
+{
+    if (!pixels || !pixels_ || src_w <= 0 || src_h <= 0 || dw <= 0 || dh <= 0)
+        return;
+    dx -= ox_;
+    dy -= oy_;
+    int x0 = std::max(dx, 0);
+    int y0 = std::max(dy, 0);
+    int x1 = std::min(dx + dw, w_);
+    int y1 = std::min(dy + dh, h_);
+    if (has_clip_) {
+        x0 = std::max(x0, static_cast<int>(clip_.left));
+        y0 = std::max(y0, static_cast<int>(clip_.top));
+        x1 = std::min(x1, static_cast<int>(clip_.right));
+        y1 = std::min(y1, static_cast<int>(clip_.bottom));
+    }
+    if (x1 <= x0 || y1 <= y0)
+        return;
+    GdiFlush(); // pending GDI ops must complete before direct bit writes
+
+    const bool upscale = dw > src_w || dh > src_h;
+    const double sx_scale = static_cast<double>(src_w) / static_cast<double>(dw);
+    const double sy_scale = static_cast<double>(src_h) / static_cast<double>(dh);
+    const auto unpack = [&](int sx, int sy, double& b, double& g, double& r, double& a) {
+        sx = std::clamp(sx, 0, src_w - 1);
+        sy = std::clamp(sy, 0, src_h - 1);
+        const uint32_t p = pixels[static_cast<size_t>(sy) * static_cast<size_t>(src_w) + static_cast<size_t>(sx)];
+        b = static_cast<double>(p & 0xFF);
+        g = static_cast<double>((p >> 8) & 0xFF);
+        r = static_cast<double>((p >> 16) & 0xFF);
+        a = static_cast<double>((p >> 24) & 0xFF);
+    };
+
+    for (int y = y0; y < y1; ++y) {
+        const int py = y - dy;
+        uint32_t* row = pixels_ + static_cast<size_t>(y) * static_cast<size_t>(stride_);
+        for (int x = x0; x < x1; ++x) {
+            const int px = x - dx;
+            double sb = 0, sg = 0, sr = 0, sa = 0;
+            if (upscale) {
+                // Bilinear sample at the destination pixel centre.
+                const double fx = (px + 0.5) * sx_scale - 0.5;
+                const double fy = (py + 0.5) * sy_scale - 0.5;
+                const int ix = static_cast<int>(std::floor(fx));
+                const int iy = static_cast<int>(std::floor(fy));
+                const double tx = fx - ix;
+                const double ty = fy - iy;
+                double b00, g00, r00, a00;
+                double b10, g10, r10, a10;
+                double b01, g01, r01, a01;
+                double b11, g11, r11, a11;
+                unpack(ix, iy, b00, g00, r00, a00);
+                unpack(ix + 1, iy, b10, g10, r10, a10);
+                unpack(ix, iy + 1, b01, g01, r01, a01);
+                unpack(ix + 1, iy + 1, b11, g11, r11, a11);
+                const double w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty);
+                const double w01 = (1 - tx) * ty, w11 = tx * ty;
+                sb = b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11;
+                sg = g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11;
+                sr = r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11;
+                sa = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+            } else {
+                // Premultiplied area filter (box average of overlapping source pixels).
+                const double sx0 = px * sx_scale;
+                const double sx1 = (px + 1) * sx_scale;
+                const double sy0 = py * sy_scale;
+                const double sy1 = (py + 1) * sy_scale;
+                const int ix0 = std::max(0, static_cast<int>(std::floor(sx0)));
+                const int ix1 = std::min(src_w, static_cast<int>(std::ceil(sx1)));
+                const int iy0 = std::max(0, static_cast<int>(std::floor(sy0)));
+                const int iy1 = std::min(src_h, static_cast<int>(std::ceil(sy1)));
+                double total = 0;
+                for (int iy = iy0; iy < iy1; ++iy) {
+                    const double wy = std::min(static_cast<double>(iy + 1), sy1) -
+                                      std::max(static_cast<double>(iy), sy0);
+                    if (wy <= 0)
+                        continue;
+                    for (int ix = ix0; ix < ix1; ++ix) {
+                        const double wx = std::min(static_cast<double>(ix + 1), sx1) -
+                                          std::max(static_cast<double>(ix), sx0);
+                        if (wx <= 0)
+                            continue;
+                        double b, g, r, a;
+                        unpack(ix, iy, b, g, r, a);
+                        const double wgt = wx * wy;
+                        sb += b * wgt;
+                        sg += g * wgt;
+                        sr += r * wgt;
+                        sa += a * wgt;
+                        total += wgt;
+                    }
+                }
+                if (total <= 0)
+                    continue;
+                sb /= total;
+                sg /= total;
+                sr /= total;
+                sa /= total;
+            }
+            const int a = static_cast<int>(std::clamp(std::lround(sa), 0L, 255L));
+            if (a == 0)
+                continue;
+            const uint32_t old = row[x];
+            const int db = static_cast<int>(old & 0xFF);
+            const int dg = static_cast<int>((old >> 8) & 0xFF);
+            const int dr = static_cast<int>((old >> 16) & 0xFF);
+            const int inv = 255 - a;
+            const int nb = std::clamp(static_cast<int>(std::lround(sb)) + (db * inv + 127) / 255, 0, 255);
+            const int ng = std::clamp(static_cast<int>(std::lround(sg)) + (dg * inv + 127) / 255, 0, 255);
+            const int nr = std::clamp(static_cast<int>(std::lround(sr)) + (dr * inv + 127) / 255, 0, 255);
+            row[x] = (static_cast<uint32_t>(nr) << 16) | (static_cast<uint32_t>(ng) << 8) |
+                     static_cast<uint32_t>(nb);
+        }
+    }
 }
 
 void Canvas::text(const UiFont& font, const std::wstring& value, RECT rect, UINT format,

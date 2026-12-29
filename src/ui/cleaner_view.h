@@ -13,5 +13,4 @@ struct CleanerViewState {
     RECT btn_open{};
     RECT btn_boost{};
     RECT btn_analyze{};
-    RECT btn_show{};
 };

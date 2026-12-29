@@ -1391,6 +1391,14 @@ struct PerformanceSampler::Impl {
             max_gpu = std::max(max_gpu, g.util_percent);
 
         shift_history(data.cpu_hist, static_cast<float>(data.cpu_percent));
+        {
+            const size_t cores = std::min<size_t>(data.per_core_percent.size(),
+                                                  static_cast<size_t>(PerformanceData::kMaxCoreHistory));
+            for (size_t i = 0; i < cores; ++i)
+                shift_history(data.per_core_hist[i], static_cast<float>(data.per_core_percent[i]));
+            for (size_t i = cores; i < static_cast<size_t>(PerformanceData::kMaxCoreHistory); ++i)
+                shift_history(data.per_core_hist[i], 0.0f);
+        }
         shift_history(data.mem_hist, static_cast<float>(data.mem_used_percent));
         shift_history(data.disk_hist, static_cast<float>(max_disk_active));
         shift_history(data.net_hist, static_cast<float>(net_util));
