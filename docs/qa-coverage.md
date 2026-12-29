@@ -117,3 +117,4 @@ fakes only (no real processes/services/startup/registry/users).
   values for the per-core grid (pure clamp/round-trip, sampler bounds and harness renders cover
   the same handlers); native CPU right-click popup TrackPopupMenuEx (specs/apply covered).
 - v1.2.3: manifests embed Common Controls 6.0 (app + setup); native frame caption buttons; no new harness cases.
+- v1.2.4: native `IFileOpenDialog` locked-path picker (no LightExplorer launch); window titles read with bounded `SendMessageTimeoutW`; foreground restore fallback for taskbar/minimized launch; no new harness cases.
