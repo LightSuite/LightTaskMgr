@@ -811,9 +811,9 @@ void MainWindow::paint_details(Canvas& c)
             const bool selected = st.selected_pid != 0 && row.pid == st.selected_pid;
             const int cy = static_cast<int>(mouse_.y) - st.list_area.top + st.scroll;
             const bool hover = rect_contains(st.list_area, mouse_) && cy >= row.top && cy < row.bottom;
+            const COLORREF row_base = selected ? style_current_row(th) : (hover ? style_hover_card(th) : th.card);
             if (selected || hover) {
-                c.round_fill(row_bg_left, y + s(1), row_bg_right, y + h - s(1), s(5),
-                             selected ? style_current_row(th) : style_hover_card(th));
+                c.round_fill(row_bg_left, y + s(1), row_bg_right, y + h - s(1), s(5), row_base);
             }
             for (int col = 0; col < kDetsColCount; ++col) {
                 if ((st.col_mask & (1u << col)) == 0)
@@ -853,8 +853,10 @@ void MainWindow::paint_details(Canvas& c)
                     if (v.known && v.pct > 0.3) {
                         const double max_a = th.dark ? 0.35 : 0.30;
                         const double pct = std::max(0.0, std::min(100.0, v.pct));
+                        // Heat over the row surface (card/hover/selected) so hover never
+                        // leaves a light box around the value.
                         c.round_fill(tx0, y + s(3), tx1, y + h - s(3), s(3),
-                                     blend_color(th.card, dets_heat_color(th, col), pct / 100.0 * max_a));
+                                     blend_color(row_base, dets_heat_color(th, col), pct / 100.0 * max_a));
                     }
                     c.text(fonts_.small, v.text, tr, fmt, v.known ? th.text : th.text2);
                     break;

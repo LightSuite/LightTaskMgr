@@ -315,12 +315,14 @@ void procs_draw_badges(Canvas& c, MainWindow& w, uint32_t flags, int right_x, in
 }
 
 void procs_draw_cell(Canvas& c, const Theme& th, const UiFont& font, RECT cell, int y, int h, int col,
-                     const ProcsCell& v)
+                     const ProcsCell& v, COLORREF row_base)
 {
     if (v.known && v.pct > 0.3) {
         const double max_a = th.dark ? 0.35 : 0.30;
         const double pct = std::max(0.0, std::min(100.0, v.pct));
-        const COLORREF heat = blend_color(th.card, procs_heat_color(th, col), pct / 100.0 * max_a);
+        // Blend the heat over the actual row surface (card, hover or selected row)
+        // so hovering never paints a light box behind the value.
+        const COLORREF heat = blend_color(row_base, procs_heat_color(th, col), pct / 100.0 * max_a);
         c.round_fill(cell.left + c.s(2), y + c.s(4), cell.right - c.s(2), y + h - c.s(4), c.s(3), heat);
     }
     c.text(font, v.text, RECT{ cell.left + c.s(4), y, cell.right - c.s(8), y + h },
@@ -1150,9 +1152,9 @@ void MainWindow::paint_processes(Canvas& c)
             const bool selected = procs_row_selected(st, row);
             const int cy = static_cast<int>(mouse_.y) - st.list_area.top + st.scroll;
             const bool hover = rect_contains(st.list_area, mouse_) && cy >= row.top && cy < row.bottom;
+            const COLORREF row_base = selected ? style_current_row(th) : (hover ? style_hover_card(th) : th.card);
             if (selected || hover) {
-                c.round_fill(row_bg_left, y + s(1), row_bg_right, y + h - s(1), s(5),
-                             selected ? style_current_row(th) : style_hover_card(th));
+                c.round_fill(row_bg_left, y + s(1), row_bg_right, y + h - s(1), s(5), row_base);
             }
             if (row.kind == 1) {
                 const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
@@ -1174,7 +1176,7 @@ void MainWindow::paint_processes(Canvas& c)
                     if ((st.col_mask & (1u << col)) == 0)
                         continue;
                     const ProcsCell v = procs_group_cell(*this, g, net_known, col);
-                    procs_draw_cell(c, th, fonts_.body, st.col_rects[col], y, h, col, v);
+                    procs_draw_cell(c, th, fonts_.body, st.col_rects[col], y, h, col, v, row_base);
                 }
             } else {
                 const core::ProcessInfo* p = core::find_process(snapshot_, row.pid);
@@ -1190,7 +1192,7 @@ void MainWindow::paint_processes(Canvas& c)
                     if ((st.col_mask & (1u << col)) == 0)
                         continue;
                     const ProcsCell v = procs_proc_cell(*this, *p, col);
-                    procs_draw_cell(c, th, fonts_.small, st.col_rects[col], y, h, col, v);
+                    procs_draw_cell(c, th, fonts_.small, st.col_rects[col], y, h, col, v, row_base);
                 }
             }
         }

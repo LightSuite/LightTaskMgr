@@ -1593,6 +1593,18 @@ void ux_flow_processes(UxCtx& ux)
                      " svchost=" + std::to_string(svchost_groups));
     }
 
+    // Hover a data row with heat cells: the heat must blend over the hover
+    // surface, never leave a light card-colored box behind the value.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_build(w, st);
+        const POINT hp{ st.col_rects[3].left + w.s(16), st.list_area.top + w.s(46) };
+        w.on_mouse_move(hp);
+        procs_build(w, st);
+        ux_check(ux, flow, "row-hover-heat", rect_contains(st.list_area, hp), "hover capture");
+        w.on_mouse_leave();
+    }
+
     // Expand the Microsoft Edge group through its chevron hit zone.
     {
         const int edge_row = ux_find_process_row(w, 4100, 1);

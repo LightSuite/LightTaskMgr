@@ -9,7 +9,7 @@ fakes only (no real processes/services/startup/registry/users).
 | Foundation | DEV identity, mutex, AUMID, data roots, path canonicalization | `LightTaskMgr-tests.exe` identity checks | — | COVERED (tests) |
 | Engine core | process model/sort (Windows processes as individual groups), filter, format, history, alerts, settings (INI roundtrip incl. column masks/width lists, Name-bit forcing, malformed-list rejection) | `LightTaskMgr-tests.exe` (engine unit checks) | — | COVERED (tests) |
 | Task Manager IFEO | `taskmgr_replace_value_is_ours` (quoted absolute path, case-insensitive, trailing `--task-manager`, rejects other exe/relative/extra args); DEV blocks enable/disable | `LightTaskMgr-tests.exe` (`test_taskmgr_replace`) | — | COVERED (pure + DEV wall) |
-| Processes | grouped list (Apps/Background/Windows), expandable group + child row, heatmaps, sortable headers (CPU toggle + Name), search (`edge`) and numeric filter (`cpu>5`), selection, Efficiency mode confirm + fake action, End task confirm + fake terminate, command bar, context menu, CSV export (Save-as dialog), alerts | `--flows processes` (13 steps) + engine/view tests | `flow-processes-*.png`, `processes_light-96.png` | COVERED (flow, fake platform); context menu/CSV Save-as dialog NC (below) |
+| Processes | grouped list (Apps/Background/Windows), expandable group + child row, heatmaps (blended over the actual row surface so hover/selection never shows a light box behind values), sortable headers (CPU toggle + Name), search (`edge`) and numeric filter (`cpu>5`), selection, Efficiency mode confirm + fake action, End task confirm + fake terminate, command bar, context menu, CSV export (Save-as dialog), alerts | `--flows processes` (14 steps incl. `row-hover-heat`) + engine/view tests | `flow-processes-*.png` (incl. `flow-processes-13-row-hover-heat.png`), `processes_light-96.png` | COVERED (flow, fake platform); context menu/CSV Save-as dialog NC (below) |
 | Columns (Processes) | flow layout, divider hover (`IDC_SIZEWE` state), live drag resize (CPU right edge +30 px grows only CPU; Memory keeps its width and shifts +30; Name unchanged; widths materialize on first drag), double-click auto-fit (Status 96→54, clamped to min 40..600), column reorder by hold-drag header (CPU dragged before Name; persisted `process_col_order`), hide/show, Auto-fit all, Reset to default, persisted mask/widths/order | `--flows processes` (`column-drag-resize`, `column-autofit-dblclick`, `column-visibility-reset`, `column-reorder-drag`) | `flow-processes-16..19-*.png` | COVERED (flow); native right-click header popup + real WM_SETCURSOR cursor NC (manual) |
 | Columns (Details) | defaults preserved (13 dividers: one per visible column, fixed widths 66/78, Path fills to content right), drag PID right edge +20 px (only PID grows, Status keeps width and shifts +20), double-click auto-fit Status, reorder/reset, hide User, hide Path (default mode: Name fills), reset defaults | `--flows details` (4 steps: `details-defaults`, `details-drag-resize`, `details-autofit-dblclick`, `details-hide-path-reset`) | `flow-details-25..28-*.png`, `details_light-96.png` | COVERED (flow); native right-click header popup NC (manual) |
 | Tray quick panel | single-click tray flyout: layout/hit-test for Boost, Open LightCleaner, Refresh, Open LightTaskMgr rows, no-LightCleaner layout, 144 DPI scaling; rounded panel paint (light + dark) with live CPU/Memory sparklines, top process, processes/uptime, LightCleaner status/actions, Refresh/Open rows | `--flows quick` (3 steps: `quick-layout-hit-test`, `quick-no-cleaner-layout`, `quick-dpi-scale`); `--render quick` (light); `--render-one ... quick 1 96` (dark) | `quick_light-96.png`, `quick_dark-96.png`, `docs/screenshots/quick.png` | COVERED (render light+dark, hit-test flow); real flyout window (WM_ACTIVATE/capture/live refresh/tray single-click) NC (manual) |
@@ -43,12 +43,13 @@ fakes only (no real processes/services/startup/registry/users).
   `RENDER_DONE written=1 failures=0`.
   Full lean pass: `--render build\qa\renders` → `RENDER_DONE written=14 failures=0`.
 - Flows: `build\LightTaskMgr-render.exe --flows build\qa\flows [flow|all]` with flows
-  `nav` (11 steps), `processes` (13 steps), `details` (4 steps), `quick` (3 steps), `pages`
-  (20 steps); full pass expects `FLOWS_DONE failures=0 steps=51`.
-- PNGs inspected in v1.1.1: `quick_light-96.png` and `quick_dark-96.png` (tray quick panel);
-  v1.1.0: `settings` (Updates card pinned first); v1.0.2: `performance`, `perf-memory`,
-  `perf-disk`, `perf-net`, `perf-gpu`, `processes`, `details` (light-96) plus the v1.0.1
-  dark render of `performance`.
+  `nav` (11 steps), `processes` (14 steps), `details` (4 steps), `quick` (3 steps), `pages`
+  (20 steps); full pass expects `FLOWS_DONE failures=0 steps=52`.
+- PNGs inspected in v1.1.2: `flow-processes-13-row-hover-heat.png` (heat cells blended over
+  the hovered row surface, no light box behind values); v1.1.1: `quick_light-96.png` and
+  `quick_dark-96.png` (tray quick panel); v1.1.0: `settings` (Updates card pinned first);
+  v1.0.2: `performance`, `perf-memory`, `perf-disk`, `perf-net`, `perf-gpu`, `processes`,
+  `details` (light-96) plus the v1.0.1 dark render of `performance`.
 
 ## Out of automated scope (not covered / manual DEV)
 
