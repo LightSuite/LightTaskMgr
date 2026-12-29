@@ -538,42 +538,42 @@ core::Snapshot make_fake_snapshot()
     // Apps (user-facing, grouped)
     s.processes.push_back(make_proc(4100, 3000, L"msedge.exe", L"Microsoft Edge",
                                     L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 420, 6.2, 120000, true,
+                                    L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 420, 6.2, 120000, true,
                                     1800000, 3.1, 42, 2800, 1, kNormal, 0, ProcessCategory::App));
     s.processes.push_back(make_proc(4120, 4100, L"msedge.exe", L"Microsoft Edge",
                                     L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 180, 2.1, 40000, true,
+                                    L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 180, 2.1, 40000, true,
                                     600000, 0.9, 24, 1400, 1, kBelowNormal, ProcessFlags::Efficient,
                                     ProcessCategory::App));
     s.processes.push_back(make_proc(5200, 3000, L"Spotify.exe", L"Spotify",
                                     L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe",
-                                    L"Spotify AB", L"DESKTOP-7F3K\\Daniel", 310, 3.4, 60000, true, 3000000, 1.6,
+                                    L"Spotify AB", L"DESKTOP-LIGHT\\Alex", 310, 3.4, 60000, true, 3000000, 1.6,
                                     36, 1200, 1, kNormal, 0, ProcessCategory::App));
     s.processes.push_back(make_proc(6100, 3000, L"Discord.exe", L"Discord",
                                     L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe",
-                                    L"Discord Inc.", L"DESKTOP-7F3K\\Daniel", 280, 5.1, 90000, true, 2200000,
+                                    L"Discord Inc.", L"DESKTOP-LIGHT\\Alex", 280, 5.1, 90000, true, 2200000,
                                     4.2, 31, 980, 1, kNormal, 0, ProcessCategory::App));
     s.processes.push_back(make_proc(7000, 3000, L"LightMusic.exe", L"LightMusic",
                                     L"C:\\Program Files\\LightMusic\\LightMusic.exe", L"LightSuite",
-                                    L"DESKTOP-7F3K\\Daniel", 120, 1.2, 20000, false, 0, 0.4, 14, 420, 1,
+                                    L"DESKTOP-LIGHT\\Alex", 120, 1.2, 20000, false, 0, 0.4, 14, 420, 1,
                                     kNormal, 0, ProcessCategory::App));
     s.processes.push_back(make_proc(8000, 3000, L"LightTaskMgr.exe", L"LightTaskMgr",
                                     L"C:\\Program Files\\LightTaskMgr\\LightTaskMgr.exe", L"LightSuite",
-                                    L"DESKTOP-7F3K\\Daniel", 64, 0.6, 8000, false, 0, 0.2, 11, 380, 1,
+                                    L"DESKTOP-LIGHT\\Alex", 64, 0.6, 8000, false, 0, 0.2, 11, 380, 1,
                                     kNormal, ProcessFlags::Elevated, ProcessCategory::App));
     s.processes.push_back(make_proc(3000, 900, L"explorer.exe", L"Windows Explorer",
                                     L"C:\\Windows\\explorer.exe", L"Microsoft Corporation",
-                                    L"DESKTOP-7F3K\\Daniel", 95, 0.8, 12000, false, 0, 0.5, 58, 2100, 1,
+                                    L"DESKTOP-LIGHT\\Alex", 95, 0.8, 12000, false, 0, 0.5, 58, 2100, 1,
                                     kNormal, 0, ProcessCategory::App));
     s.processes.push_back(make_proc(9100, 3000, L"Code.exe", L"Visual Studio Code",
                                     L"C:\\Users\\Tester\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
-                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 520, 2.4, 30000, false,
+                                    L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 520, 2.4, 30000, false,
                                     0, 1.8, 48, 1600, 1, kNormal, 0, ProcessCategory::App));
 
     // Background processes
     s.processes.push_back(make_proc(2000, 900, L"RuntimeBroker.exe", L"Runtime Broker",
                                     L"C:\\Windows\\System32\\RuntimeBroker.exe", L"Microsoft Corporation",
-                                    L"DESKTOP-7F3K\\Daniel", 42, 0.3, 4000, false, 0, 0.1, 12, 360, 1,
+                                    L"DESKTOP-LIGHT\\Alex", 42, 0.3, 4000, false, 0, 0.1, 12, 360, 1,
                                     kNormal, 0, ProcessCategory::Background));
     s.processes.push_back(make_proc(2100, 900, L"SearchIndexer.exe", L"Windows Search",
                                     L"C:\\Windows\\System32\\SearchIndexer.exe", L"Microsoft Corporation",
@@ -581,11 +581,11 @@ core::Snapshot make_fake_snapshot()
                                     kBelowNormal, ProcessFlags::Efficient, ProcessCategory::Background));
     s.processes.push_back(make_proc(2200, 3000, L"OneDrive.exe", L"Microsoft OneDrive",
                                     L"C:\\Users\\Tester\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe",
-                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 110, 0.4, 6000, true,
+                                    L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 110, 0.4, 6000, true,
                                     120000, 0.0, 22, 640, 1, kNormal, 0, ProcessCategory::Background));
     s.processes.push_back(make_proc(2300, 3000, L"steam.exe", L"Steam",
                                     L"C:\\Program Files (x86)\\Steam\\steam.exe", L"Valve Corporation",
-                                    L"DESKTOP-7F3K\\Daniel", 150, 0.2, 4000, true, 80000, 0.2, 24, 540, 1,
+                                    L"DESKTOP-LIGHT\\Alex", 150, 0.2, 4000, true, 80000, 0.2, 24, 540, 1,
                                     kNormal, ProcessFlags::Efficient, ProcessCategory::Background));
 
     // Windows processes
@@ -927,7 +927,7 @@ std::vector<UserSession> make_fake_users()
 {
     UserSession a;
     a.session_id = 1;
-    a.user = L"DESKTOP-7F3K\\Daniel";
+    a.user = L"DESKTOP-LIGHT\\Alex";
     a.state = L"Active";
     a.active = true;
     a.pids = { 4100, 4120, 5200, 6100, 7000, 8000, 3000, 9100, 2000, 2200, 2300 };
@@ -940,7 +940,7 @@ std::vector<UserSession> make_fake_users()
     a.gpu_percent = 8.4;
     UserSession b;
     b.session_id = 2;
-    b.user = L"DESKTOP-7F3K\\Guest";
+    b.user = L"DESKTOP-LIGHT\\Guest";
     b.state = L"Disconnected";
     b.active = false;
     b.pids = { 2100 };

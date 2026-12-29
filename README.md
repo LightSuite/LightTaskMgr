@@ -10,7 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/LightSuite/LightTaskMgr?style=for-the-badge&color=blue" alt="MIT License"></a>
 </p>
 <p align="center">
-  <img src="docs/screenshots/settings.png" alt="LightTaskMgr Settings with Updates, Appearance, Refresh and Behavior" width="820">
+  <img src="docs/screenshots/hero-processes.png" alt="LightTaskMgr Processes filtered by 'light' showing the whole Light family" width="920">
 </p>
 
 ## What it is
@@ -30,6 +30,12 @@ keeps the Windows 11 layout and adds those without a WebView shell.
 ## Inspiration
 
 Windows 11 Task Manager, rebuilt native for the Light family.
+
+## Demo
+
+<p align="center">
+  <img src="docs/screenshots/demo.gif" alt="Navigating LightTaskMgr: Processes, Performance, App history, Startup apps, Users, Details, Services, Cleaner and Settings" width="900">
+</p>
 
 ## Screenshots
 

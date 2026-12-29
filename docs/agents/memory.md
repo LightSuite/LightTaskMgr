@@ -2,6 +2,8 @@
 
 Newest first, one line per task: `date | intent | summary | commit`.
 
+- 2026-12-28 | LightTaskMgr docs/marketing | audit: no hardcoded user/machine paths in shipped code (env/known folders only); sanitized render fixtures (`DESKTOP-LIGHT\Alex`); real README hero capture (all Light apps running, Processes filtered by `light`) + `docs/screenshots/demo.gif` (9-page navigation, 15.4 s) generated from live installed v1.1.2; refreshed docs screenshots (fixture render); pushed | pending
+
 - 2026-12-28 | LightTaskMgr v1.1.2 | heat cells (Processes/Details) blend over the actual row surface (card / hover / selected) so hovering no longer shows a light box behind values; regression flow `row-hover-heat` (+1 step, 52 total), 14 renders, 360 tests, refreshed docs screenshots, release v1.1.2 | pending
 
 - 2026-12-28 | LightTaskMgr v1.1.1 | tray quick panel flyout (single-click tray: rounded Win11 LightAPO/LightMonitor-style panel; CPU/Memory AA sparklines, top process, processes+uptime, LightCleaner Boost/Open actions, Refresh/Open rows; right-click menu adds Quick panel; double-click still opens main window; quick_panel layout/paint/hit-test shared with harness: screen `quick` light+dark, flow `quick` 3 steps), 14 renders, 51 flow steps, 360 tests, release v1.1.1 committed/pushed/released | pending
