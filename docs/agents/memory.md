@@ -2,7 +2,7 @@
 
 Newest first, one line per task: `date | intent | summary | commit`.
 
-- 2026-12-28 | README cleanup | trimmed README gallery from ~30 images to: hero (real app, Processes filtered `light`, all Light apps running), `demo.gif` rebuilt from harness renders only (fake data, no real processes/IPs), 3 real hardware graph captures (CPU/Memory/Disk), fake GPU/Cleaner/quick-panel renders; removed real Ethernet capture (IPs) and unused docs screenshots; pushed | pending
+- 2026-12-28 | README slim + gif purge | README compacted (~150 lines; compact Features) with only 2 screenshots: hero (real app, Processes filtered `light`, all Light apps) + Settings/options (sample-data render); removed demo.gif and purged it from all git history via filter-branch; hardware/extra docs screenshots removed; force-pushed main + rewritten tag v1.1.3 and refreshed release asset without the gif | pending
 
 - 2026-12-28 | LightTaskMgr v1.1.3 | Task Manager value parity: process Memory = private working set (`WorkingSetPrivateSize`, fallback total WS) so values match Windows TM; CPU list columns use TM style ("0%", "0.1%" below 1%, integer otherwise); Disk list columns always MB/s (0.1 MB/s minimum, like TM); applied to Processes/Details/Users/quick panel; hero+demo.gif re-captured from live v1.1.3; 360 tests, 52 flows, 14 renders, release v1.1.3 | pending
 
