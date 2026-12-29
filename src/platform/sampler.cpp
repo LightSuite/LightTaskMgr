@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cwctype>
+#include <iterator>
 #include <dwmapi.h>
 #include <map>
 #include <sddl.h>
@@ -192,18 +193,26 @@ BOOL CALLBACK enum_window_proc(HWND hwnd, LPARAM lparam)
         return TRUE;
     if (!IsWindowVisible(hwnd))
         return TRUE;
-    const int title_len = GetWindowTextLengthW(hwnd);
-    if (title_len <= 0)
-        return TRUE;
-    // Skip cloaked UWP shell windows.
+    // Skip cloaked UWP shell windows before querying text.
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0)
         return TRUE;
-    std::wstring title(static_cast<size_t>(title_len) + 1, L'\0');
-    const int got = GetWindowTextW(hwnd, &title[0], title_len + 1);
-    if (got <= 0)
+    // Never call GetWindowTextLengthW/GetWindowTextW here: both are synchronous cross-process
+    // messages and block this sampler (the UI thread) while any other app is busy/hung. Ask
+    // with SMTO_ABORTIFHUNG + a short timeout so one stuck window cannot freeze LightTaskMgr.
+    wchar_t title_buf[512] = {};
+    DWORD_PTR title_result = 0;
+    if (!SendMessageTimeoutW(hwnd, WM_GETTEXT, static_cast<WPARAM>(std::size(title_buf)),
+                             reinterpret_cast<LPARAM>(title_buf), SMTO_ABORTIFHUNG | SMTO_BLOCK, 40,
+                             &title_result) ||
+        title_result == 0)
         return TRUE;
-    title.resize(static_cast<size_t>(got));
+    size_t title_len = 0;
+    while (title_len < std::size(title_buf) && title_buf[title_len] != L'\0')
+        ++title_len;
+    if (title_len == 0)
+        return TRUE;
+    std::wstring title(title_buf, title_len);
     wchar_t cls[256] = {};
     const int cls_len = GetClassNameW(hwnd, cls, 256);
     DWORD pid = 0;

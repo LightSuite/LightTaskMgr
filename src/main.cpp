@@ -99,6 +99,10 @@ void activate_existing(HWND existing, bool start_minimized)
 {
     if (!existing || start_minimized)
         return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(existing, &pid);
+    if (pid)
+        AllowSetForegroundWindow(pid);
     if (IsIconic(existing))
         ShowWindow(existing, SW_RESTORE);
     PostMessageW(existing, MainWindow::WM_APP_SHOW, 0, 0);

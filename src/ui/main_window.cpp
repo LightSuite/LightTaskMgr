@@ -291,7 +291,27 @@ void MainWindow::open_show()
         ShowWindow(hwnd_, SW_SHOWMAXIMIZED);
     else
         ShowWindow(hwnd_, SW_SHOW);
+    // Bring to front reliably even when another process (taskbar / IFEO launcher) asked us
+    // to show: plain SetForegroundWindow is often denied by the foreground lock, leaving a
+    // minimized/restored window behind. Attach to the foreground input queue and fall back
+    // to the shell switch if needed.
+    HWND fg = GetForegroundWindow();
+    const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD self_tid = GetCurrentThreadId();
+    const bool attached = fg_tid && fg_tid != self_tid &&
+                          AttachThreadInput(self_tid, fg_tid, TRUE) != FALSE;
+    BringWindowToTop(hwnd_);
     SetForegroundWindow(hwnd_);
+    SetActiveWindow(hwnd_);
+    if (attached)
+        AttachThreadInput(self_tid, fg_tid, FALSE);
+    if (GetForegroundWindow() != hwnd_) {
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(hwnd_);
+    }
+    if (GetForegroundWindow() != hwnd_)
+        SwitchToThisWindow(hwnd_, TRUE);
     sync_presence();
     if (deferred_done_ && hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
