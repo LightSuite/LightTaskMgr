@@ -156,6 +156,37 @@ inline COLORREF style_disabled(const Theme& t)
 {
     return blend_color(t.bg, t.text2, 0.45);
 }
+// Nav selection: subtle neutral fill (never accent-tinted); the accent pill
+// carries the selection colour (UI-STANDARD §3).
+inline COLORREF style_nav_selected(const Theme& t)
+{
+    return blend_color(t.bg, t.text, t.dark ? 0.16 : 0.10);
+}
+inline COLORREF style_switch_knob(const Theme& t)
+{
+    return t.dark ? t.text : t.card;
+}
+// Toggle switch track for every state (UI-STANDARD §3 + §4 accent rule).
+inline COLORREF style_switch_track(const Theme& t, bool on, bool hovered, bool pressed, bool disabled)
+{
+    if (disabled)
+        return blend_color(t.bg, t.text2, 0.28);
+    if (on)
+        return pressed ? style_accent_pressed(t) : (hovered ? style_accent_hover(t) : t.accent);
+    COLORREF track = t.track;
+    if (pressed)
+        track = blend_color(track, t.text, 0.30);
+    else if (hovered)
+        track = blend_color(track, t.text, 0.18);
+    return track;
+}
+
+// Shared logical-96 geometry (scaled with s() at paint and hit-test sites).
+inline constexpr int kToggleSwitchW = 40;
+inline constexpr int kToggleSwitchH = 20;
+inline constexpr int kNavPillW = 3;
+inline constexpr int kNavPillH = 16;
+inline constexpr int kNavPillRadius = 2;
 
 // Shared scrollbar gutter metrics (logical px, scale with s()): track hit zone
 // is 10px wide and inset 8px from the container's right edge; content keeps a

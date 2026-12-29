@@ -128,6 +128,14 @@ RECT MainWindow::nav_item_rect(int index) const
                  s(kNavTop) + pos * s(kNavPitch) + s(kNavHeight) };
 }
 
+RECT MainWindow::nav_pill_rect(int index) const
+{
+    const RECT r = nav_item_rect(index);
+    const int h = s(kNavPillH);
+    const int top = r.top + ((r.bottom - r.top) - h) / 2;
+    return RECT{ r.left, top, r.left + s(kNavPillW), top + h };
+}
+
 bool MainWindow::page_uses_search(int page) const
 {
     return page == PageProcesses || page == PageDetails || page == PageServices || page == PageStartup;
@@ -1805,8 +1813,9 @@ void MainWindow::draw_sidebar(Canvas& c)
         const bool selected = (page_ == i);
         const bool hover = rect_contains(r, mouse_);
         if (selected) {
-            c.round_fill(r.left, r.top, r.right, r.bottom, s(7), style_selected_side(theme_));
-            c.round_fill(r.left, r.top + s(8), r.left + s(3), r.bottom - s(8), s(1), theme_.accent);
+            c.round_fill(r.left, r.top, r.right, r.bottom, s(7), style_nav_selected(theme_));
+            const RECT pill = nav_pill_rect(i);
+            c.round_fill(pill.left, pill.top, pill.right, pill.bottom, s(kNavPillRadius), theme_.accent);
         } else if (hover) {
             c.round_fill(r.left, r.top, r.right, r.bottom, s(7), style_hover_fill(theme_));
         }
@@ -1965,6 +1974,41 @@ void MainWindow::paint_check_row(Canvas& c, RECT row, RECT box, const std::wstri
     c.text(fonts_.body, label, RECT{ box.right + s(10), row.top, row.right, row.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
            disabled ? style_disabled(theme_) : theme_.text);
+}
+
+void MainWindow::paint_switch(Canvas& c, RECT box, bool on, bool disabled, bool hovered, bool pressed,
+                              bool focused)
+{
+    if (disabled) {
+        hovered = false;
+        pressed = false;
+        focused = false;
+    }
+    const int h = box.bottom - box.top;
+    if (focused) {
+        const int grow = std::max(1, s(2));
+        c.ring(box.left - grow, box.top - grow, box.right + grow, box.bottom + grow, h / 2 + grow,
+               std::max(1, s(1)), theme_.accent, theme_.bg);
+    }
+    const COLORREF track = style_switch_track(theme_, on, hovered, pressed, disabled);
+    const COLORREF edge = disabled ? theme_.border : (on ? track : blend_color(theme_.track, theme_.bg, 0.35));
+    c.boxed(box.left, box.top, box.right, box.bottom, h / 2, track, edge);
+    const int knob_r = std::max(1, h * 3 / 10);
+    const int cx = on ? box.right - h / 2 : box.left + h / 2;
+    const COLORREF knob =
+        disabled ? blend_color(theme_.bg, theme_.text2, 0.45) : style_switch_knob(theme_);
+    c.fill_circle(cx, (box.top + box.bottom) / 2, knob_r, knob);
+}
+
+void MainWindow::paint_toggle_row(Canvas& c, RECT row, RECT box, const std::wstring& label, bool checked,
+                                  bool disabled)
+{
+    const bool hovered = !disabled && rect_contains(row, mouse_);
+    const bool pressed = hovered && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    c.text(fonts_.body, label, RECT{ row.left, row.top, box.left - s(12), row.bottom },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+           disabled ? style_disabled(theme_) : theme_.text);
+    paint_switch(c, box, checked, disabled, hovered, pressed);
 }
 
 int MainWindow::badge_width(Canvas& c, const std::wstring& text) const

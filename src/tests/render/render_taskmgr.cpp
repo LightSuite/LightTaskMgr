@@ -1865,6 +1865,18 @@ void ux_flow_nav(UxCtx& ux)
     MainWindow& w = ux.rw.w;
     init_window(ux.rw, false, 96);
     ux_check(ux, flow, "start-processes", w.page_ == MainWindow::PageProcesses, "page=processes");
+    {
+        const RECT item = w.nav_item_rect(MainWindow::PageProcesses);
+        const RECT pill = w.nav_pill_rect(MainWindow::PageProcesses);
+        const bool pill_ok = pill.right - pill.left == w.s(kNavPillW) &&
+                             pill.bottom - pill.top == w.s(kNavPillH) && pill.left == item.left &&
+                             pill.top - item.top == (item.bottom - item.top - (pill.bottom - pill.top)) / 2 &&
+                             item.bottom - item.top == w.s(36); // UI-STANDARD nav height
+        ux_check(ux, flow, "nav-pill-geometry", pill_ok,
+                 "pill=" + std::to_string(pill.right - pill.left) + "x" +
+                     std::to_string(pill.bottom - pill.top) + " item_h=" +
+                     std::to_string(item.bottom - item.top));
+    }
 
     for (int p = 0; p < MainWindow::PageCount; ++p) {
         const int n = ++ux.step_no;
@@ -2683,7 +2695,7 @@ void ux_flow_pages(UxCtx& ux)
                  "tm_top=" + std::to_string(st.toggle_row_taskmgr.top) + " theme_top=" +
                      std::to_string(st.pills_theme[0].top) + " area_top=" + std::to_string(st.area.top));
     }
-    // ---- Windows Task Manager checkbox (N1 top card; fake IFEO calls).
+    // ---- Windows Task Manager toggle (N1 top card; fake IFEO calls).
     {
         ux_click(w, w.settings_view_.toggle_row_taskmgr);
         const bool ok = g_fx.taskmgr_replace_enable_calls == 1 && g_fx.taskmgr_replace_disable_calls == 0 &&
@@ -2722,9 +2734,23 @@ void ux_flow_pages(UxCtx& ux)
                      " light=" + std::to_string((int)light_ok) + " refresh=" + std::to_string((int)refresh_ok));
     }
     {
-        // N3: Behavior toggles.
+        // N3: Behavior toggles are 40x20 switches at the right edge of their rows.
+        const SettingsViewState& st3 = w.settings_view_;
+        bool toggle_geo_ok = st3.toggle_box_taskmgr.right - st3.toggle_box_taskmgr.left == w.s(kToggleSwitchW) &&
+                             st3.toggle_box_taskmgr.bottom - st3.toggle_box_taskmgr.top == w.s(kToggleSwitchH) &&
+                             st3.toggle_box_taskmgr.right == st3.toggle_row_taskmgr.right;
+        for (int i = 0; i < 4 && toggle_geo_ok; ++i) {
+            const RECT& b = st3.toggle_boxes[i];
+            const RECT& r = st3.toggle_rows[i];
+            toggle_geo_ok = b.right - b.left == w.s(kToggleSwitchW) &&
+                            b.bottom - b.top == w.s(kToggleSwitchH) && b.right == r.right &&
+                            b.left > r.left && b.top >= r.top && b.bottom <= r.bottom;
+        }
+        ux_check(ux, flow, "settings-toggle-geometry", toggle_geo_ok,
+                 "box0=" + std::to_string(st3.toggle_boxes[0].right - st3.toggle_boxes[0].left) + "x" +
+                     std::to_string(st3.toggle_boxes[0].bottom - st3.toggle_boxes[0].top));
         const int writes0 = g_fx.writes;
-        ux_click(w, w.settings_view_.toggle_rows[0]); // Confirm before ending tasks -> off
+        ux_click(w, w.settings_view_.toggle_boxes[0]); // switch itself: Confirm -> off
         const bool off_ok = !w.settings_.confirm_end_task && g_fx.writes == writes0 + 1 &&
                             g_fx.config_text.find(L"confirm_end_task=0") != std::wstring::npos;
         ux_click(w, w.settings_view_.toggle_rows[0]); // restore on

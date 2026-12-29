@@ -199,6 +199,7 @@ public:
     void apply_sysinfo_message(std::unique_ptr<SysInfoMessage> msg);
     void trim_working_set();
     RECT nav_item_rect(int index) const;
+    RECT nav_pill_rect(int index) const; // 3x16 accent pill, left + vertically centered
     bool page_uses_search(int page) const;
     std::wstring cleaner_pill_label() const;
     std::wstring cleaner_pill_state() const;
@@ -219,6 +220,12 @@ public:
                      bool hovered = false);
     void paint_check_row(Canvas& c, RECT row, RECT box, const std::wstring& label, bool checked,
                          bool disabled = false);
+    // Win11 toggle switch (40x20 logical) for real on/off settings only;
+    // list/multi-select options stay on paint_check/paint_check_row.
+    void paint_switch(Canvas& c, RECT box, bool on, bool disabled = false, bool hovered = false,
+                      bool pressed = false, bool focused = false);
+    void paint_toggle_row(Canvas& c, RECT row, RECT box, const std::wstring& label, bool checked,
+                          bool disabled = false);
     int badge_width(Canvas& c, const std::wstring& text) const;
     void paint_badge(Canvas& c, int right_x, int mid_y, const std::wstring& text, COLORREF fg, COLORREF bg,
                      int* left_out = nullptr);

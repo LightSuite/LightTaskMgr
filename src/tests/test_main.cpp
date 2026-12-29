@@ -67,7 +67,7 @@ static core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* n
 static void test_identity_and_dev()
 {
     // Version single source.
-    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.2");
+    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.3");
 
     // DEV exe name detection.
     CHECK(ltm_exe_name_is_dev(L"C:\\Apps\\LightTaskMgr-DEV.exe"));
@@ -891,6 +891,15 @@ static void test_update_core()
 static void test_live_samplers()
 {
     platform::ProcessSampler sampler;
+    // Burn a little CPU so this process always has non-zero kernel/user time
+    // (a freshly started process can report 0 ticks and flake the self check).
+    {
+        volatile uint64_t spin = 0;
+        const ULONGLONG spin_until = GetTickCount64() + 80;
+        while (GetTickCount64() < spin_until)
+            spin += 1;
+        (void)spin;
+    }
     Sleep(120);
     const core::Snapshot& snap = sampler.sample();
     CHECK(snap.timestamp_ms > 0);

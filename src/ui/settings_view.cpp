@@ -246,12 +246,20 @@ void MainWindow::paint_settings(Canvas& c)
     const int card_r = area.right - s(kScrollContentInset);
     const int inner_l = card_l + pad;
     const int inner_r = card_r - pad;
+    // On/off rows: 40x20 toggle at the right edge, vertically centered on the
+    // label line; the same rect paints and is stored for hit-testing.
+    auto toggle_box_at = [&](int top_y, int line_h) {
+        const int w = s(kToggleSwitchW);
+        const int h = s(kToggleSwitchH);
+        const int top = top_y + (line_h - h) / 2;
+        return RECT{ inner_r - w, top, inner_r, top + h };
+    };
 
-    // "Windows Task Manager" card metrics (checkbox row + wrapped description + status line).
+    // "Windows Task Manager" card metrics (toggle row + wrapped description + status line).
     const wchar_t* tm_desc =
         L"Taskbar right-click \u2192 Task Manager, Ctrl+Shift+Esc and taskmgr will open LightTaskMgr. "
         L"No system files are changed; turn off to restore Windows Task Manager.";
-    const int tm_desc_w = std::max(s(120), inner_r - (inner_l + s(28)));
+    const int tm_desc_w = std::max(s(120), inner_r - inner_l);
     const int tm_desc_line_h = s(18);
     const int tm_desc_h =
         std::max(tm_desc_line_h, measure_wrapped(c, fonts().small, tm_desc, tm_desc_w, tm_desc_line_h));
@@ -259,12 +267,12 @@ void MainWindow::paint_settings(Canvas& c)
     const int tm_status_h = s(20);
     const int tm_h = pad + tm_row_h + s(4) + tm_status_h + s(12);
 
-    // "ProBalance" card metrics (checkbox row + wrapped description + threshold row).
+    // "ProBalance" card metrics (toggle row + wrapped description + threshold row).
     const wchar_t* pb_desc =
         L"Temporarily lowers the priority of noisy background processes while system CPU stays above the "
         L"threshold. Never touches the foreground app, system or Light processes, or apps already running at a "
         L"non-Normal priority. Priorities are restored when load drops, on exclude, or when LightTaskMgr exits.";
-    const int pb_desc_w = std::max(s(120), inner_r - (inner_l + s(28)));
+    const int pb_desc_w = std::max(s(120), inner_r - inner_l);
     const int pb_desc_line_h = s(18);
     const int pb_desc_h =
         std::max(pb_desc_line_h, measure_wrapped(c, fonts().small, pb_desc, pb_desc_w, pb_desc_line_h));
@@ -306,17 +314,17 @@ void MainWindow::paint_settings(Canvas& c)
         const bool tm_enabled = tm.state == TaskMgrReplaceState::Enabled;
         const int row_top = y + pad;
         const RECT row{ inner_l, row_top, inner_r, row_top + tm_row_h };
-        const RECT box{ inner_l, row_top + s(3), inner_l + s(18), row_top + s(21) };
+        const RECT box = toggle_box_at(row_top, s(24));
         st.toggle_row_taskmgr = row;
         st.toggle_box_taskmgr = box;
         paint_card(c, card);
         if (rect_contains(row, mouse_pos()))
             c.round_fill(inner_l - s(6), row_top + s(1), inner_r + s(6), row_top + tm_row_h - s(1), s(6),
                          style_hover_card(th));
-        paint_check_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
-                        L"Open LightTaskMgr from the Task Manager entry", tm_enabled);
+        paint_toggle_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
+                         L"Open LightTaskMgr from the Task Manager entry", tm_enabled);
         draw_wrapped(c, fonts().small, tm_desc,
-                     RECT{ box.right + s(10), row_top + s(24), inner_r, row_top + s(24) + tm_desc_h }, th.text2,
+                     RECT{ inner_l, row_top + s(24), inner_r, row_top + s(24) + tm_desc_h }, th.text2,
                      tm_desc_line_h);
         std::wstring status;
         COLORREF status_fg = th.text2;
@@ -398,15 +406,15 @@ void MainWindow::paint_settings(Canvas& c)
             int ry = body_top(card);
             for (int i = 0; i < 4; ++i) {
                 const RECT row{ inner_l, ry, inner_r, ry + row_h };
-                const RECT box{ inner_l, ry + s(4), inner_l + s(18), ry + s(22) };
+                const RECT box = toggle_box_at(ry, s(26));
                 st.toggle_rows[i] = row;
                 st.toggle_boxes[i] = box;
                 if (rect_contains(row, mouse_pos()))
                     c.round_fill(inner_l - s(6), ry + s(1), inner_r + s(6), ry + row_h - s(1), s(6),
                                  style_hover_card(th));
-                paint_check_row(c, RECT{ inner_l, ry, inner_r, ry + s(26) }, box, titles[i], values[i]);
+                paint_toggle_row(c, RECT{ inner_l, ry, inner_r, ry + s(26) }, box, titles[i], values[i]);
                 c.text(fonts().small, descs[i],
-                       RECT{ box.right + s(10), ry + s(24), inner_r, ry + s(44) },
+                       RECT{ inner_l, ry + s(24), inner_r, ry + s(44) },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
                 ry += row_h;
             }
@@ -420,16 +428,16 @@ void MainWindow::paint_settings(Canvas& c)
         if (draw_card_bg(card, L"ProBalance")) {
             const int row_top = card.top + pad + title_h + title_gap;
             const RECT row{ inner_l, row_top, inner_r, row_top + pb_row_h };
-            const RECT box{ inner_l, row_top + s(3), inner_l + s(18), row_top + s(21) };
+            const RECT box = toggle_box_at(row_top, s(24));
             st.toggle_row_probalance = row;
             st.toggle_box_probalance = box;
             if (rect_contains(row, mouse_pos()))
                 c.round_fill(inner_l - s(6), row_top + s(1), inner_r + s(6), row_top + pb_row_h - s(1), s(6),
                              style_hover_card(th));
-            paint_check_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
-                            L"Keep background apps in check under high CPU load", cfg.probalance_enabled);
+            paint_toggle_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
+                             L"Keep background apps in check under high CPU load", cfg.probalance_enabled);
             draw_wrapped(c, fonts().small, pb_desc,
-                         RECT{ box.right + s(10), row_top + s(24), inner_r, row_top + s(24) + pb_desc_h }, th.text2,
+                         RECT{ inner_l, row_top + s(24), inner_r, row_top + s(24) + pb_desc_h }, th.text2,
                          pb_desc_line_h);
             const int thr_top = row_top + pb_row_h + s(6);
             const int stepper_h = s(26);

@@ -3,6 +3,14 @@
 Extends global (`~/.config/opencode/AGENTS.md`) and workspace (`windows_tools/AGENTS.md`).
 Read `docs/agents/memory.md` first and update it at task close.
 
+## UI look (mandatory)
+
+**UI look**: read `windows_tools/UI-STANDARD.md` before any UI edit; it overrides older style wording.
+Known visual gaps (seen in screenshots; some captures were mid-edit: confirm in code, delete the line if already fixed, fix only when that view is in scope):
+- Settings on/off options are checkboxes: use toggles.
+- Nav selection: apply the standard fill + accent pill.
+- Process and detail tables follow the Shell profile.
+
 ## Purpose and architecture
 
 - Native Win32 C++17 task manager for the Light family: processes/groups, performance graphs,
@@ -94,8 +102,7 @@ Read `docs/agents/memory.md` first and update it at task close.
 - UI: Light family visual language (theme.h tokens, DirectWrite text, Canvas, widgets);
   page-local state lives in `<page>_view.h` included by `main_window.h`, page functions
   implemented in `<page>_view.cpp` (only the page owner edits those two files); geometry
-  shared between paint and hit-test; no `MessageBoxW` in views (use themed
-  `dialog_message`/`dialog_prompt`); call `relayout()` after layout changes.
+  shared between paint and hit-test; no `MessageBoxW` in views (dialogs per `UI-STANDARD.md` §5); call `relayout()` after layout changes.
 - Shared contracts: foundation headers (`core/*.h`, `platform/*.h`, `main_window.h`) are
   owned by foundation; later agents make additive changes only and never rename/remove
   symbols. Engine agent owns `core/*.cpp` and platform implementation `.cpp`s (replace

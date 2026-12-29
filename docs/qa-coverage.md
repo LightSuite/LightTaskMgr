@@ -116,3 +116,4 @@ fakes only (no real processes/services/startup/registry/users).
 - Native window drag/maximize placement persistence with a live HWND and real Perf counter
   values for the per-core grid (pure clamp/round-trip, sampler bounds and harness renders cover
   the same handlers); native CPU right-click popup TrackPopupMenuEx (specs/apply covered).
+- v1.2.3: manifests embed Common Controls 6.0 (app + setup); native frame caption buttons; no new harness cases.
