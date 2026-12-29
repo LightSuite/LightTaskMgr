@@ -54,16 +54,92 @@ inline bool pick_csv_save_path(HWND owner, const std::wstring& suggested_name, c
     return true;
 }
 
-// Multi-select Windows picker (IFileOpenDialog). `folders` selects folders only
-// (FOS_PICKFOLDERS); otherwise files (FOS_FILEMUSTEXIST). Both allow multi-select
-// and return filesystem paths in dialog order. Cancel/empty returns an empty
-// vector. Must be called on an STA thread (main.cpp initializes COM);
-// DEV/harness never reach this (harness fakes the picker seam).
+inline std::wstring lightexplorer_exe_path()
+{
+    wchar_t local[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+        return std::wstring();
+    std::wstring path = std::wstring(local, n) + L"\\Programs\\LightExplorer\\LightExplorer.exe";
+    return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES ? path : std::wstring();
+}
+
+inline std::vector<std::wstring> run_lightexplorer_picker(bool folders)
+{
+    std::vector<std::wstring> out;
+    const std::wstring exe = lightexplorer_exe_path();
+    if (exe.empty())
+        return out;
+    wchar_t temp_dir[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, temp_dir) == 0)
+        return out;
+    static unsigned seq = 0;
+    const std::wstring outfile = std::wstring(temp_dir) + L"LightTaskMgr-pick-" +
+                                 std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                 std::to_wstring(GetTickCount64()) + L"-" +
+                                 std::to_wstring(++seq) + L".txt";
+    std::wstring cmd = L"\"" + exe + L"\" " + (folders ? L"--pick-folder" : L"--pick-files") +
+                       L" \"" + outfile + L"\"";
+    std::vector<wchar_t> cmdline(cmd.begin(), cmd.end());
+    cmdline.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                        &si, &pi))
+        return out;  // caller falls back to the native dialog
+    const DWORD waited = WaitForSingleObject(pi.hProcess, 300000);
+    if (waited == WAIT_TIMEOUT)
+        TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    HANDLE f = CreateFileW(outfile.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        const DWORD size = GetFileSize(f, nullptr);
+        if (size >= 2 && size < 8 * 1024 * 1024) {
+            std::vector<unsigned char> bytes(size);
+            DWORD read = 0;
+            if (ReadFile(f, bytes.data(), size, &read, nullptr) && read >= 2 &&
+                bytes[0] == 0xFF && bytes[1] == 0xFE) {
+                const size_t chars = (read - 2) / sizeof(wchar_t);
+                const wchar_t* p = reinterpret_cast<const wchar_t*>(bytes.data() + 2);
+                std::wstring line;
+                for (size_t i = 0; i < chars; ++i) {
+                    const wchar_t c = p[i];
+                    if (c == L'\r' || c == L'\n') {
+                        if (!line.empty()) {
+                            out.push_back(line);
+                            line.clear();
+                        }
+                    } else {
+                        line.push_back(c);
+                    }
+                }
+                if (!line.empty())
+                    out.push_back(line);
+            }
+        }
+        CloseHandle(f);
+        DeleteFileW(outfile.c_str());
+        return out;  // launched picker: empty means user cancelled (no fallback dialog)
+    }
+    return out;
+}
+
+// Multi-select picker: LightExplorer's own window (--pick-folder/--pick-files) when installed;
+// otherwise falls back to the native Windows IFileOpenDialog. `folders` selects folders only
+// (FOS_PICKFOLDERS); otherwise files (FOS_FILEMUSTEXIST). Both allow multi-select and return
+// filesystem paths in dialog order. Cancel/empty returns an empty vector. Must be called on an
+// STA thread (main.cpp initializes COM); DEV/harness never reach this (harness fakes the picker
+// seam because owner HWND is null).
 inline std::vector<std::wstring> pick_locked_paths(HWND owner, bool folders, const wchar_t* title)
 {
     std::vector<std::wstring> out;
     if (!owner)
         return out;
+    if (!lightexplorer_exe_path().empty())
+        return run_lightexplorer_picker(folders);
     IFileOpenDialog* dlg = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog,
                                 reinterpret_cast<void**>(&dlg))) ||
