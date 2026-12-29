@@ -31,13 +31,6 @@ keeps the Windows 11 layout and adds those without a WebView shell.
 
 Windows 11 Task Manager, rebuilt native for the Light family.
 
-## Demo
-
-<p align="center">
-  <img src="docs/screenshots/demo.gif" alt="Navigating LightTaskMgr: Processes, Performance, App history, Startup apps, Users, Details, Services, Cleaner and Settings" width="900">
-</p>
-<p align="center"><sub>Harness-rendered UI walkthrough with sample data (no real machine processes).</sub></p>
-
 ## Screenshots
 
 The hero image above is the real installed app with Processes filtered by `light` while the
