@@ -575,7 +575,14 @@ struct ProcessSampler::Impl {
                 p.company = meta.company;
                 p.user = meta.user;
                 p.cmdline = meta.cmdline;
-                p.working_set = static_cast<uint64_t>(spi->VirtualMemoryCounters.WorkingSetSize);
+                // Memory column: private working set, matching Windows Task
+                // Manager (SYSTEM_PROCESS_INFORMATION.WorkingSetPrivateSize lives
+                // in the first Reserved LARGE_INTEGER slot of the public layout).
+                const uint64_t private_ws =
+                    static_cast<uint64_t>(std::max<LONGLONG>(0, spi->Reserved[0].QuadPart));
+                p.working_set = private_ws > 0
+                                    ? private_ws
+                                    : static_cast<uint64_t>(spi->VirtualMemoryCounters.WorkingSetSize);
                 p.private_bytes = static_cast<uint64_t>(spi->PrivatePageCount);
                 p.cpu_percent = cpu_pct;
                 p.cpu_time_100ns = cpu_time;

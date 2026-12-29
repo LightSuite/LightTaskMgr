@@ -304,7 +304,7 @@ void MainWindow::paint_users(Canvas& c)
                        RECT{ st.col_rects[1].left + s(8), y, st.col_rects[1].right - s(4), y + h },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                        has_state ? (sess.active ? th.text : th.text2) : th.text2);
-                const std::wstring cpu_text = core::format_percent(sess.cpu_percent, 0);
+                const std::wstring cpu_text = core::format_cpu_percent(sess.cpu_percent);
                 usrs_draw_cell(c, th, fonts_.body, st.col_rects[2], y, h, 2, cpu_text, sess.cpu_percent, true);
                 const std::wstring mem_text = core::format_bytes(sess.mem_bytes);
                 const double mem_pct = (mem_total > 0 && sess.mem_bytes > 0)
@@ -312,7 +312,7 @@ void MainWindow::paint_users(Canvas& c)
                                            : 0.0;
                 usrs_draw_cell(c, th, fonts_.body, st.col_rects[3], y, h, 3, mem_text, mem_pct, true);
                 const uint64_t disk = sess.disk_read_bps + sess.disk_write_bps;
-                const std::wstring disk_text = core::format_rate(disk);
+                const std::wstring disk_text = core::format_disk_rate(disk);
                 const double disk_pct = std::min(100.0, static_cast<double>(disk) * 100.0 / (100.0 * 1024.0 * 1024.0));
                 usrs_draw_cell(c, th, fonts_.body, st.col_rects[4], y, h, 4, disk_text, disk_pct, true);
                 const uint64_t net = sess.net_sent_bps + sess.net_recv_bps;
@@ -336,14 +336,14 @@ void MainWindow::paint_users(Canvas& c)
                        RECT{ st.col_rects[1].left + s(8), y, st.col_rects[1].right - s(4), y + h },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                        suspended ? usrs_warn_fg(th) : th.text2);
-                usrs_draw_cell(c, th, fonts_.small, st.col_rects[2], y, h, 2, core::format_percent(p->cpu_percent, 0),
+                usrs_draw_cell(c, th, fonts_.small, st.col_rects[2], y, h, 2, core::format_cpu_percent(p->cpu_percent),
                                p->cpu_percent, true);
                 const double mem_pct = (mem_total > 0 && p->working_set > 0)
                                            ? static_cast<double>(p->working_set) * 100.0 / static_cast<double>(mem_total)
                                            : 0.0;
                 usrs_draw_cell(c, th, fonts_.small, st.col_rects[3], y, h, 3, core::format_bytes(p->working_set), mem_pct, true);
                 const uint64_t disk = p->disk_read_bps + p->disk_write_bps;
-                usrs_draw_cell(c, th, fonts_.small, st.col_rects[4], y, h, 4, core::format_rate(disk),
+                usrs_draw_cell(c, th, fonts_.small, st.col_rects[4], y, h, 4, core::format_disk_rate(disk),
                                std::min(100.0, static_cast<double>(disk) * 100.0 / (100.0 * 1024.0 * 1024.0)), true);
                 if (!p->net_known) {
                     usrs_draw_cell(c, th, fonts_.small, st.col_rects[5], y, h, 5, L"\u2014", 0.0, false);

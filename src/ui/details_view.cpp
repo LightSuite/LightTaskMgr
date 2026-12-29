@@ -90,7 +90,7 @@ DetsCell dets_cell(const MainWindow& w, const core::ProcessInfo& p, int col)
     DetsCell out;
     switch (col) {
     case 4:
-        out.text = core::format_percent(p.cpu_percent, 0);
+        out.text = core::format_cpu_percent(p.cpu_percent);
         out.pct = p.cpu_percent;
         break;
     case 5: {
@@ -103,7 +103,7 @@ DetsCell dets_cell(const MainWindow& w, const core::ProcessInfo& p, int col)
     }
     case 6: {
         const uint64_t rate = p.disk_read_bps + p.disk_write_bps;
-        out.text = core::format_rate(rate);
+        out.text = core::format_disk_rate(rate);
         out.pct = std::min(100.0, static_cast<double>(rate) * 100.0 / (100.0 * 1024.0 * 1024.0));
         break;
     }

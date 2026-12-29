@@ -434,7 +434,7 @@ void quick_panel_paint(Canvas& c, const Theme& theme, const UiFonts& fonts, HICO
     // CPU row + sparkline.
     c.text(fonts.small, L"CPU", RECT{ lop.cpu_label.left, lop.cpu_label.top, lop.cpu_label.left + qs(90, dpi), lop.cpu_label.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
-    const std::wstring cpu_val = core::format_percent(data.cpu_percent, 0) + L" \u00B7 " + core::format_freq_mhz(data.cpu_speed_mhz);
+    const std::wstring cpu_val = core::format_cpu_percent(data.cpu_percent) + L" \u00B7 " + core::format_freq_mhz(data.cpu_speed_mhz);
     c.text(fonts.body_strong, cpu_val, RECT{ lop.cpu_label.left + qs(90, dpi), lop.cpu_label.top, lop.cpu_label.right, lop.cpu_label.bottom },
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
     qp_draw_spark(c, th, lop.cpu_graph, data.cpu_hist, 100.0, th.accent, inner_bg, dpi);
@@ -457,7 +457,7 @@ void quick_panel_paint(Canvas& c, const Theme& theme, const UiFonts& fonts, HICO
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
     const std::wstring top_val = data.top_name.empty()
                                      ? std::wstring(L"\u2014")
-                                     : (data.top_name + L" \u00B7 " + core::format_percent(data.top_cpu, 0) + L" CPU");
+                                     : (data.top_name + L" \u00B7 " + core::format_cpu_percent(data.top_cpu) + L" CPU");
     c.text(fonts.body_strong, top_val, RECT{ lop.top_row.left + qs(96, dpi), lop.top_row.top, lop.top_row.right, lop.top_row.bottom },
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
     c.text(fonts.small, L"Processes", RECT{ lop.proc_row.left, lop.proc_row.top, lop.proc_row.left + qs(96, dpi), lop.proc_row.bottom },

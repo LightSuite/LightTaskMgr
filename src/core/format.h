@@ -14,6 +14,10 @@ std::wstring format_rate(uint64_t bytes_per_sec);
 std::wstring format_net_rate(uint64_t bytes_per_sec);
 // 19.2 -> "19%" (decimals default 1? see .cpp); 0.0 -> "0%".
 std::wstring format_percent(double value, int decimals = 0);
+// List-column CPU% like Windows Task Manager: "0%", "0.3%" below 1%, else rounded integer ("4%").
+std::wstring format_cpu_percent(double value);
+// Detailed list disk rate like Task Manager: always MB/s (one decimal, 0.1 MB/s minimum for activity).
+std::wstring format_disk_rate(uint64_t bytes_per_sec);
 // Uptime/CPU time: "2:16:10:57" (days:hours:min:sec) when >= 1 day, else "1:02:03" / "2:16".
 std::wstring format_duration(uint64_t ms);
 // CPU time from 100ns units: "0:00:12" style (h:mm:ss when >= 1h).

@@ -70,6 +70,38 @@ std::wstring format_percent(double value, int decimals)
     return std::wstring(buf);
 }
 
+std::wstring format_cpu_percent(double value)
+{
+    if (!(value > 0.0))
+        return L"0%";
+    wchar_t buf[48] = {};
+    if (value < 1.0) {
+        const double rounded = std::round(value * 10.0) / 10.0;
+        if (rounded < 0.1)
+            return L"0%";
+        std::swprintf(buf, 48, L"%.1f%%", rounded);
+        return std::wstring(buf);
+    }
+    std::swprintf(buf, 48, L"%lld%%", static_cast<long long>(std::llround(value)));
+    return std::wstring(buf);
+}
+
+std::wstring format_disk_rate(uint64_t bytes_per_sec)
+{
+    if (bytes_per_sec == 0)
+        return L"0 MB/s";
+    const double mb = static_cast<double>(bytes_per_sec) / (1024.0 * 1024.0);
+    const double rounded = std::round(mb * 10.0) / 10.0;
+    wchar_t buf[48] = {};
+    if (rounded < 0.1)
+        return L"0.1 MB/s";
+    if (rounded >= 1024.0)
+        std::swprintf(buf, 48, L"%.1f GB/s", rounded / 1024.0);
+    else
+        std::swprintf(buf, 48, L"%.1f MB/s", rounded);
+    return std::wstring(buf);
+}
+
 std::wstring format_duration(uint64_t ms)
 {
     const uint64_t total_sec = ms / 1000ULL;
