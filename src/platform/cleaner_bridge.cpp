@@ -170,7 +170,11 @@ CleanerInfo cleaner_detect()
     if (lightlink_read_state(kLinkKeyCleaner, &st)) {
         const long long updated = lightlink_get_int(&st, "updated", 0);
         const long long now = lightlink_now_ms();
-        if (updated > 0 && now >= updated && now - updated <= 6000)
+        // A state file left behind by a LightCleaner that has just exited stays
+        // "recent" for a few seconds; only treat it as fresh while the process
+        // is actually alive, otherwise Open would queue a command nobody
+        // consumes and feel like a multi-second delay.
+        if (info.running && updated > 0 && now >= updated && now - updated <= 6000)
             info.link_fresh = true;
         const char* last = lightlink_get_value(&st, "last_clean");
         if (last && *last)
@@ -190,11 +194,10 @@ CleanerInfo cleaner_detect()
         return info;
     }
     if (info.link_fresh) {
-        info.running = true;
         if (info.status_text.empty())
             info.status_text = L"Boost";
     } else {
-        info.status_text = L"Open";
+        info.status_text = info.running ? L"Starting" : L"Open";
     }
     return info;
 }
@@ -206,10 +209,12 @@ ActionResult cleaner_open()
     CleanerInfo info = cleaner_detect();
     if (!info.installed)
         return { false, L"LightCleaner is not installed" };
-    if (info.link_fresh) {
+    if (info.link_fresh && info.running) {
         if (send_cleaner_command("show_window", info))
             return { true, L"Showing LightCleaner" };
     }
+    // Not running (or its state is stale): launch immediately instead of
+    // writing a show_window command into a dead LightLink mailbox.
     ActionResult out;
     launch_cleaner_exe(info, out);
     return out;
@@ -269,13 +274,11 @@ ActionResult cleaner_show()
         if (send_cleaner_command("show_window", info))
             return { true, L"Showing LightCleaner" };
     }
-    if (!info.running) {
-        ActionResult out;
-        if (launch_cleaner_exe(info, out))
-            return { true, L"Launched LightCleaner" };
-        return out;
-    }
-    return { false, L"LightCleaner is not linked (state is stale)" };
+    // Running-but-stale or not running: launching reuses the single instance
+    // and brings its window forward immediately (no waiting for a stale link).
+    ActionResult out;
+    launch_cleaner_exe(info, out);
+    return out;
 }
 
 namespace platform {

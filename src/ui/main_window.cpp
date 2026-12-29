@@ -923,7 +923,7 @@ void MainWindow::on_timer(UINT_PTR id)
         sample_now();
         last_refresh_ms_ = now;
     }
-    if (now - last_cleaner_refresh_ms_ >= 5000) {
+    if (now - last_cleaner_refresh_ms_ >= 2000) {
         refresh_cleaner();
         last_cleaner_refresh_ms_ = now;
     }

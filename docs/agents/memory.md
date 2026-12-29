@@ -2,6 +2,8 @@
 
 Newest first, one line per task: `date | intent | summary | commit`.
 
+- 2026-12-28 | LightTaskMgr v1.1.4 | fix LightCleaner open delay: `cleaner_detect` now requires the LightCleaner process to be alive before treating its LightLink state as fresh (stale state file for up to 6 s after exit made Open queue `show_window` to a dead mailbox and appear to do nothing); Open/Show launch the exe immediately (single-instance reveals window) when not fresh; cleaner status refreshed every 2 s instead of 5 s; measured direct LightCleaner launch ~0.9 s; 360 tests, 52 flows, 14 renders, release v1.1.4 | pending
+
 - 2026-12-28 | README slim + gif purge | README compacted (~150 lines; compact Features) with only 2 screenshots: hero (real app, Processes filtered `light`, all Light apps) + Settings/options (sample-data render); removed demo.gif and purged it from all git history via filter-branch; hardware/extra docs screenshots removed; force-pushed main + rewritten tag v1.1.3 and refreshed release asset without the gif | pending
 
 - 2026-12-28 | LightTaskMgr v1.1.3 | Task Manager value parity: process Memory = private working set (`WorkingSetPrivateSize`, fallback total WS) so values match Windows TM; CPU list columns use TM style ("0%", "0.1%" below 1%, integer otherwise); Disk list columns always MB/s (0.1 MB/s minimum, like TM); applied to Processes/Details/Users/quick panel; hero+demo.gif re-captured from live v1.1.3; 360 tests, 52 flows, 14 renders, release v1.1.3 | pending
