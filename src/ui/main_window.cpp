@@ -14,6 +14,7 @@
 #include "../platform/taskmgr_replace.h"
 #include "../platform/util.h"
 #include "app_icon.h"
+#include "quick_panel.h"
 #include "themed_menu.h"
 
 namespace {
@@ -907,13 +908,9 @@ void MainWindow::on_timer(UINT_PTR id)
         KillTimer(hwnd_, TimerTrayClick);
         if (GetTickCount() - last_tray_dblclick_tick_ > static_cast<DWORD>(GetDoubleClickTime())) {
             last_tray_dblclick_tick_ = GetTickCount();
-            if (IsIconic(hwnd_))
-                ShowWindow(hwnd_, SW_RESTORE);
-            else if (!IsWindowVisible(hwnd_))
-                open_show();
-            else
-                ShowWindow(hwnd_, SW_SHOW);
-            SetForegroundWindow(hwnd_);
+            // Single click on the tray icon opens the compact quick panel
+            // (Light family pattern); double click opens the main window.
+            show_tray_quick_panel();
         }
         return;
     }
@@ -951,16 +948,73 @@ void MainWindow::on_tray_event()
 void MainWindow::show_tray_menu(POINT screen_pt)
 {
     std::vector<ThemedMenuSpec> specs;
+    specs.emplace_back(L"Quick panel", 3);
     specs.emplace_back(L"Open LightTaskMgr", 1);
     specs.emplace_back(L"", 0, true);
     specs.emplace_back(L"Exit", 2);
     const int id = show_themed_menu(hwnd_, theme_, fonts_, dpi_, screen_pt, specs);
-    if (id == 1) {
+    if (id == 3) {
+        show_tray_quick_panel();
+    } else if (id == 1) {
         open_show();
     } else if (id == 2) {
         closing_ = true;
         DestroyWindow(hwnd_);
     }
+}
+
+// Compact system-tray quick panel (Light family flyout style, Windows 11
+// rounded surface): live CPU/Memory sparklines, top process, process count +
+// uptime, LightCleaner Boost/Open quick actions, Refresh and Open rows.
+void MainWindow::show_tray_quick_panel()
+{
+    if (!hwnd_)
+        return;
+    QuickPanelCallbacks cb;
+    cb.snapshot = [this]() {
+        QuickPanelData d;
+        const platform::PerformanceData& p = perf_data_;
+        d.cpu_percent = p.cpu_percent;
+        d.cpu_speed_mhz = p.cpu_speed_mhz;
+        d.mem_used = p.mem_used;
+        d.mem_total = p.mem_total;
+        d.mem_percent = p.mem_used_percent;
+        for (int i = 0; i < 60; ++i) {
+            d.cpu_hist[i] = p.cpu_hist[i];
+            d.mem_hist[i] = p.mem_hist[i];
+        }
+        d.process_count = p.process_count;
+        d.uptime_ms = p.uptime_ms;
+        const core::ProcessInfo* best = nullptr;
+        for (const core::ProcessInfo& pr : snapshot_.processes) {
+            if (!best || pr.cpu_percent > best->cpu_percent)
+                best = &pr;
+        }
+        if (best) {
+            d.top_name = best->display_name.empty() ? best->name : best->display_name;
+            d.top_cpu = best->cpu_percent;
+        }
+        d.cleaner_installed = cleaner_.installed;
+        d.cleaner_ready = cleaner_.link_fresh;
+        d.cleaner_status = !cleaner_.status_text.empty()
+                               ? cleaner_.status_text
+                               : (cleaner_.installed ? (cleaner_.link_fresh ? L"Active" : L"Ready") : L"Not installed");
+        d.version = LIGHTTASKMGR_VERSION_WIDE;
+        return d;
+    };
+    cb.refresh = [this]() {
+        sample_now();
+        refresh_cleaner();
+    };
+    cb.boost_cleaner = [this]() {
+        const ActionResult r = cleaner_boost();
+        if (r.ok)
+            refresh_cleaner();
+        return r.ok;
+    };
+    cb.open_cleaner = [this]() { do_cleaner_open(); };
+    cb.open_main = [this]() { open_show(); };
+    show_quick_panel(hwnd_, icon_big_, theme_, fonts_, dpi_, cb);
 }
 
 void MainWindow::on_paint(HDC dc, const RECT* dirty)

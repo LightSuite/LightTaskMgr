@@ -16,6 +16,7 @@ Read `docs/agents/memory.md` first and update it at task close.
   `cleaner_bridge`, `taskmgr_replace`, `task_scheduler` (on-demand elevated launch task),
   `update` (WinHTTP GitHub release, BCrypt SHA-256, unattended setup install).
 - `src/ui/`: `theme`, `text`, `gfx`, `ui_style.h`, `app_icon`, `tray`, `themed_menu`,
+  `quick_panel` (tray flyout: layout + paint + windowless render + hit-test),
   `widgets`, `dialogs`, `main_window`, and page views (`processes_view`, `performance_view`,
   `history_view`, `startup_view`, `users_view`, `details_view`, `services_view`,
   `cleaner_view`, `settings_view`).

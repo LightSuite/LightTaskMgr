@@ -107,6 +107,7 @@ void clipboard_set_text(const std::wstring& text);
 #include "../../ui/services_view.cpp"
 #include "../../ui/cleaner_view.cpp"
 #include "../../ui/settings_view.cpp"
+#include "../../ui/quick_panel.cpp"
 #undef protected
 #undef private
 
@@ -1013,6 +1014,7 @@ const struct {
     { L"settings", MainWindow::PageSettings },
     { L"perf-memory", MainWindow::PagePerformance }, { L"perf-disk", MainWindow::PagePerformance },
     { L"perf-net", MainWindow::PagePerformance },    { L"perf-gpu", MainWindow::PagePerformance },
+    { L"quick", -1 }, // tray quick-panel flyout (drawn standalone, not a page)
 };
 const int kScreenCount = static_cast<int>(sizeof(kScreens) / sizeof(kScreens[0]));
 
@@ -1091,6 +1093,52 @@ void apply_main_case(RenderWindow& ctx, const wchar_t* screen)
         }
     }
     w.mouse_ = POINT{ -100000, -100000 };
+}
+
+// Fake live data for the tray quick panel (windowless render + hit-test flow).
+QuickPanelData make_fake_quick_data(const MainWindow& w)
+{
+    QuickPanelData d;
+    const platform::PerformanceData& p = w.perf_data_;
+    d.cpu_percent = p.cpu_percent;
+    d.cpu_speed_mhz = p.cpu_speed_mhz;
+    d.mem_used = p.mem_used;
+    d.mem_total = p.mem_total;
+    d.mem_percent = p.mem_used_percent;
+    for (int i = 0; i < 60; ++i) {
+        d.cpu_hist[i] = p.cpu_hist[i];
+        d.mem_hist[i] = p.mem_hist[i];
+    }
+    d.process_count = p.process_count;
+    d.uptime_ms = p.uptime_ms;
+    const core::ProcessInfo* best = nullptr;
+    for (const core::ProcessInfo& pr : w.snapshot_.processes) {
+        if (!best || pr.cpu_percent > best->cpu_percent)
+            best = &pr;
+    }
+    if (best) {
+        d.top_name = best->display_name.empty() ? best->name : best->display_name;
+        d.top_cpu = best->cpu_percent;
+    }
+    d.cleaner_installed = true;
+    d.cleaner_ready = true;
+    d.cleaner_status = L"Ready";
+    d.version = LIGHTTASKMGR_VERSION_WIDE;
+    return d;
+}
+
+void render_quick_case(RenderWindow& ctx, HDC dc, int dpi, int hover_hit, bool boosted)
+{
+    const QuickPanelLayout layout = quick_panel_layout(dpi, true);
+    const QuickPanelData data = make_fake_quick_data(ctx.w);
+    Canvas c;
+    if (!c.begin(dc, layout.width, layout.height, ctx.w.theme_.bg, dpi, 0, 0))
+        return;
+    HICON icon = create_themed_app_icon(ctx.w.theme_, MulDiv(28, dpi, 96));
+    quick_panel_paint(c, ctx.w.theme_, ctx.w.fonts_, icon, dpi, data, layout, hover_hit, boosted);
+    if (icon)
+        DestroyIcon(icon);
+    c.end(0, 0);
 }
 
 // ------------------------------------------------------------------- PNG out
@@ -1255,7 +1303,9 @@ int run_one(const std::wstring& out_dir, const wchar_t* screen, int dark, int dp
     }
     RenderWindow ctx;
     init_window(ctx, dark != 0, dpi);
-    if (page_for_screen(screen) < 0) {
+    const int screen_page = page_for_screen(screen);
+    const bool quick_screen = wcscmp(screen, L"quick") == 0;
+    if (screen_page < 0 && !quick_screen) {
         std::printf("RENDER_FAIL unknown screen %ls\n", screen);
         std::printf("RENDER_DONE written=0 failures=1\n");
         text_shutdown();
@@ -1270,14 +1320,24 @@ int run_one(const std::wstring& out_dir, const wchar_t* screen, int dark, int dp
     apply_main_case(ctx, screen);
     ctx.w.relayout();
     DibDC d;
-    if (!d.create(ctx.w.client_w_, ctx.w.client_h_, ctx.w.theme_.bg)) {
+    int out_w = ctx.w.client_w_;
+    int out_h = ctx.w.client_h_;
+    if (quick_screen) {
+        const QuickPanelLayout ql = quick_panel_layout(dpi, true);
+        out_w = ql.width;
+        out_h = ql.height;
+    }
+    if (!d.create(out_w, out_h, ctx.w.theme_.bg)) {
         std::printf("RENDER_FAIL dib\n");
         std::printf("RENDER_DONE written=0 failures=1\n");
         text_shutdown();
         return 1;
     }
-    ctx.w.on_paint(d.mem);
-    if (!check_page_title(ctx.w, d)) {
+    if (quick_screen)
+        render_quick_case(ctx, d.mem, dpi, 0, false);
+    else
+        ctx.w.on_paint(d.mem);
+    if (!quick_screen && !check_page_title(ctx.w, d)) {
         std::printf("RENDER_FAIL page title missing %ls\n", screen);
         d.destroy();
         std::printf("RENDER_DONE written=0 failures=1\n");
@@ -1892,6 +1952,34 @@ void ux_flow_details(UxCtx& ux)
     }
 }
 
+void ux_flow_quick(UxCtx& ux)
+{
+    const std::string flow = "quick";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+    (void)w;
+    const QuickPanelLayout lop = quick_panel_layout(96, true);
+    const QuickPanelLayout nolop = quick_panel_layout(96, false);
+    const bool ok1 = quick_panel_hit(lop, center_of(lop.btn_boost)) == QPHit_Boost &&
+                     quick_panel_hit(lop, center_of(lop.btn_cleaner)) == QPHit_OpenCleaner &&
+                     quick_panel_hit(lop, center_of(lop.row_refresh)) == QPHit_Refresh &&
+                     quick_panel_hit(lop, center_of(lop.row_open)) == QPHit_Open &&
+                     quick_panel_hit(lop, POINT{ 2, 2 }) == QPHit_None && lop.has_cleaner_buttons &&
+                     lop.height > lop.width * 3 / 4;
+    ux_check(ux, flow, "quick-layout-hit-test", ok1,
+             "w=" + std::to_string(lop.width) + " h=" + std::to_string(lop.height));
+    const bool ok2 = !nolop.has_cleaner_buttons &&
+                     quick_panel_hit(nolop, center_of(nolop.row_open)) == QPHit_Open &&
+                     quick_panel_hit(nolop, center_of(nolop.row_refresh)) == QPHit_Refresh &&
+                     nolop.height < lop.height;
+    ux_check(ux, flow, "quick-no-cleaner-layout", ok2, "h=" + std::to_string(nolop.height));
+    const QuickPanelLayout lop144 = quick_panel_layout(144, true);
+    const bool ok3 = lop144.width > lop.width && lop144.height > lop.height &&
+                     quick_panel_hit(lop144, center_of(lop144.btn_boost)) == QPHit_Boost &&
+                     quick_panel_hit(lop144, center_of(lop144.row_open)) == QPHit_Open;
+    ux_check(ux, flow, "quick-dpi-scale", ok3, "w=" + std::to_string(lop144.width));
+}
+
 void ux_flow_pages(UxCtx& ux)
 {
     const std::string flow = "pages";
@@ -2147,6 +2235,10 @@ int run_ux(const std::wstring& out_dir, const std::wstring& only)
         matched = true;
         ux_flow_details(ux);
     }
+    if (want("quick")) {
+        matched = true;
+        ux_flow_quick(ux);
+    }
     if (want("pages")) {
         matched = true;
         ux_flow_pages(ux);
@@ -2154,7 +2246,7 @@ int run_ux(const std::wstring& out_dir, const std::wstring& only)
 
     std::printf("FLOWS_NOT_COVERED real process/service/startup/user enumeration and real mutations, UAC, live HWND inputs\n");
     std::printf("FLOWS_NOT_COVERED right-click column header popup (native TrackPopupMenu needs HWND), real mouse capture/WM_SETCURSOR sizing cursor\n");
-    std::printf("FLOWS_NOT_COVERED modal dialog HWND loop, tray flyout, LightLink publish, CSV file dialog\n");
+    std::printf("FLOWS_NOT_COVERED modal dialog HWND loop, real tray flyout window (WM_ACTIVATE/capture/live refresh; quick panel render + hit-test covered), LightLink publish, CSV file dialog\n");
     std::printf("FLOWS_NOT_COVERED real HKLM IFEO Task Manager registry writes (DEV blocked; manual admin smoke)\n");
     if (!matched) {
         std::printf("FLOW_FAIL unknown flow name\n");

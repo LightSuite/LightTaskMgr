@@ -12,7 +12,8 @@ fakes only (no real processes/services/startup/registry/users).
 | Processes | grouped list (Apps/Background/Windows), expandable group + child row, heatmaps, sortable headers (CPU toggle + Name), search (`edge`) and numeric filter (`cpu>5`), selection, Efficiency mode confirm + fake action, End task confirm + fake terminate, command bar, context menu, CSV export (Save-as dialog), alerts | `--flows processes` (13 steps) + engine/view tests | `flow-processes-*.png`, `processes_light-96.png` | COVERED (flow, fake platform); context menu/CSV Save-as dialog NC (below) |
 | Columns (Processes) | flow layout, divider hover (`IDC_SIZEWE` state), live drag resize (CPU right edge +30 px grows only CPU; Memory keeps its width and shifts +30; Name unchanged; widths materialize on first drag), double-click auto-fit (Status 96→54, clamped to min 40..600), column reorder by hold-drag header (CPU dragged before Name; persisted `process_col_order`), hide/show, Auto-fit all, Reset to default, persisted mask/widths/order | `--flows processes` (`column-drag-resize`, `column-autofit-dblclick`, `column-visibility-reset`, `column-reorder-drag`) | `flow-processes-16..19-*.png` | COVERED (flow); native right-click header popup + real WM_SETCURSOR cursor NC (manual) |
 | Columns (Details) | defaults preserved (13 dividers: one per visible column, fixed widths 66/78, Path fills to content right), drag PID right edge +20 px (only PID grows, Status keeps width and shifts +20), double-click auto-fit Status, reorder/reset, hide User, hide Path (default mode: Name fills), reset defaults | `--flows details` (4 steps: `details-defaults`, `details-drag-resize`, `details-autofit-dblclick`, `details-hide-path-reset`) | `flow-details-25..28-*.png`, `details_light-96.png` | COVERED (flow); native right-click header popup NC (manual) |
-| Performance | resource sidebar (CPU, Memory, disks with type + %, single real Ethernet adapter, GPU; NPU only when present), smooth anti-aliased 60 s graphs + mini sparklines, theme-derived 25% level bands + 75/50/25% index labels, axis labels in header/footer strips, per-resource content parity: CPU 2-col stats; Memory usage + composition bar + pools/SMBIOS speed/slots/form factor/hardware reserved; Disk Active time + transfer-rate graphs + capacity/formatted/system/page file/type/response; Network throughput + send/receive + adapter/connection type/IPv4/IPv6; GPU engine grid + dedicated/shared graphs + driver info | render harness (`performance`, `perf-memory`, `perf-disk`, `perf-net`, `perf-gpu`; `--render build\qa\renders` = 13 screens); engine perf tests | `performance_light-96.png`, `perf-memory_light-96.png`, `perf-disk_light-96.png`, `perf-net_light-96.png`, `perf-gpu_light-96.png` (+ `performance_dark-96.png` from v1.0.1) | COVERED (render light; perf-* inspected v1.0.2); sidebar scroll/selection & dark perf-* NC (light-96 render only) |
+| Tray quick panel | single-click tray flyout: layout/hit-test for Boost, Open LightCleaner, Refresh, Open LightTaskMgr rows, no-LightCleaner layout, 144 DPI scaling; rounded panel paint (light + dark) with live CPU/Memory sparklines, top process, processes/uptime, LightCleaner status/actions, Refresh/Open rows | `--flows quick` (3 steps: `quick-layout-hit-test`, `quick-no-cleaner-layout`, `quick-dpi-scale`); `--render quick` (light); `--render-one ... quick 1 96` (dark) | `quick_light-96.png`, `quick_dark-96.png`, `docs/screenshots/quick.png` | COVERED (render light+dark, hit-test flow); real flyout window (WM_ACTIVATE/capture/live refresh/tray single-click) NC (manual) |
+| Performance | resource sidebar (CPU, Memory, disks with type + %, single real Ethernet adapter, GPU; NPU only when present), smooth anti-aliased 60 s graphs + mini sparklines, theme-derived 25% level bands + 75/50/25% index labels, axis labels in header/footer strips, per-resource content parity: CPU 2-col stats; Memory usage + composition bar + pools/SMBIOS speed/slots/form factor/hardware reserved; Disk Active time + transfer-rate graphs + capacity/formatted/system/page file/type/response; Network throughput + send/receive + adapter/connection type/IPv4/IPv6; GPU engine grid + dedicated/shared graphs + driver info | render harness (`performance`, `perf-memory`, `perf-disk`, `perf-net`, `perf-gpu`; `--render build\qa\renders` = 14 screens); engine perf tests | `performance_light-96.png`, `perf-memory_light-96.png`, `perf-disk_light-96.png`, `perf-net_light-96.png`, `perf-gpu_light-96.png` (+ `performance_dark-96.png` from v1.0.1) | COVERED (render light; perf-* inspected v1.0.2); sidebar scroll/selection & dark perf-* NC (light-96 render only) |
 | App history | table (Name, CPU time heatmap, Disk, Network `—`, Last active), caption row, sortable headers (CPU time toggle), search, selection, wheel/thumb drag | `--flows pages` (history sort toggle) | `history_light-96.png`, `flow-pages-21..22-*.png` | COVERED (render + sort flow) |
 | App history | Delete usage history (confirm dialog → clears `history_` → writes `history.ini` via fake storage) | `--flows pages` (`history-delete`: dialog + fake write counter + status) | `flow-pages-23-history-delete.png` | COVERED (flow, fake platform) |
 | Startup apps | table (Name, Publisher, Status, Startup impact `Not measured`, Location), sortable headers, search, selection, wheel/thumb drag | `--render startup`; `--flows pages` startup-page | `startup_light-96.png` | COVERED (render); sort/search NC (no flow) |
@@ -38,15 +39,16 @@ fakes only (no real processes/services/startup/registry/users).
 
 - Renders (lean light-96 single screen): `build\LightTaskMgr-render.exe --render build\qa\renders <screen>`
   for `processes`, `performance`, `perf-memory`, `perf-disk`, `perf-net`, `perf-gpu`,
-  `history`, `startup`, `users`, `details`, `services`, `cleaner`, `settings`; expects
+  `history`, `startup`, `users`, `details`, `services`, `cleaner`, `settings`, `quick`; expects
   `RENDER_DONE written=1 failures=0`.
-  Full lean pass: `--render build\qa\renders` → `RENDER_DONE written=13 failures=0`.
+  Full lean pass: `--render build\qa\renders` → `RENDER_DONE written=14 failures=0`.
 - Flows: `build\LightTaskMgr-render.exe --flows build\qa\flows [flow|all]` with flows
-  `nav` (11 steps), `processes` (13 steps), `details` (4 steps), `pages` (20 steps); full
-  pass expects `FLOWS_DONE failures=0 steps=48`.
-- PNGs inspected in v1.1.0: `settings` (Updates card pinned first, light-96); v1.0.2:
-  `performance`, `perf-memory`, `perf-disk`, `perf-net`, `perf-gpu`, `processes`, `details`
-  (light-96) plus the v1.0.1 dark render of `performance`.
+  `nav` (11 steps), `processes` (13 steps), `details` (4 steps), `quick` (3 steps), `pages`
+  (20 steps); full pass expects `FLOWS_DONE failures=0 steps=51`.
+- PNGs inspected in v1.1.1: `quick_light-96.png` and `quick_dark-96.png` (tray quick panel);
+  v1.1.0: `settings` (Updates card pinned first); v1.0.2: `performance`, `perf-memory`,
+  `perf-disk`, `perf-net`, `perf-gpu`, `processes`, `details` (light-96) plus the v1.0.1
+  dark render of `performance`.
 
 ## Out of automated scope (not covered / manual DEV)
 
@@ -60,7 +62,9 @@ fakes only (no real processes/services/startup/registry/users).
   UI; engine smoke tests only check structural consistency of live samples unelevated.
 - GPU temperature, DirectX version and Physical location are `—` when unavailable (no source
   wired yet); virtualization text remains `—` until a reliable source is added.
-- UAC flow, modal dialog HWND loops, tray flyout, CSV file save dialog, live HWND inputs.
+- UAC flow, modal dialog HWND loops, real tray flyout window activation/capture/live
+  refresh (quick panel render, hit-test and DPI flow cover the shared geometry/paint),
+  CSV file save dialog, live HWND inputs.
 - Real in-app update network/installer path (WinHTTP GitHub, BCrypt SHA-256, unattended setup
   relaunch) and real scheduled launch task / IFEO elevated launch without UAC (manual after
   install; DEV blocks tasks; harness uses synchronous fakes).

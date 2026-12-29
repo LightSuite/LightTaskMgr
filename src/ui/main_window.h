@@ -129,6 +129,7 @@ public:
     void on_timer(UINT_PTR id);
     void on_tray_event();
     void show_tray_menu(POINT screen_pt);
+    void show_tray_quick_panel();
 
     void rebuild_fonts();
     void update_icons();

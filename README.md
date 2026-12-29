@@ -56,6 +56,9 @@ Windows 11 Task Manager, rebuilt native for the Light family.
   <img src="docs/screenshots/perf-net.png" alt="Network detail" width="440">
   <img src="docs/screenshots/perf-gpu.png" alt="GPU detail" width="440">
 </p>
+<p align="center">
+  <img src="docs/screenshots/quick.png" alt="Tray quick panel with live CPU and Memory sparklines, top process and LightCleaner actions" width="340">
+</p>
 
 ## Features
 
@@ -98,6 +101,12 @@ Windows 11 Task Manager, rebuilt native for the Light family.
   `LightSuite/LightTaskMgr` is parsed, the `LightTaskMgr-v<ver>-win64-setup.exe` asset and its
   `.sha256` sidecar are downloaded from github.com only, the hash is verified with BCrypt
   SHA-256, and the setup runs unattended into the current install folder.
+- **Tray quick panel (Windows 11 flyout):** single-click the tray icon for a compact rounded
+  Light-family flyout anchored to the taskbar area: app header, live CPU and Memory
+  sparklines, top process, process count + uptime, LightCleaner Boost / Open LightCleaner
+  quick actions (when installed), plus Refresh and Open LightTaskMgr rows. Double-click the
+  tray icon opens the main window; right-click shows the menu (Quick panel / Open / Exit).
+  Theme (light/dark) and accent follow the app settings.
 - **Windows Task Manager entry (opt-in):** Settings → "Open LightTaskMgr from the Task
   Manager entry". Writes the standard Image File Execution Options `Debugger` hook at
   `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe`
