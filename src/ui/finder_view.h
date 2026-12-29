@@ -13,11 +13,24 @@
 #include "../core/file_lock.h"
 #include "widgets.h"
 
+// One selected path in a picker batch (results are grouped per path).
+struct FinderPathState {
+    std::wstring path; // normalized display path
+    bool done = false;
+    bool scanning = false;
+    bool cancelled = false;
+    bool needs_admin_hint = false;
+    bool truncated = false;
+    std::wstring error;
+    int count = 0;
+};
+
 // "Locked files" finder page state.
 struct FinderViewState {
     RECT area{};
     RECT path_card{};
     RECT path_field{};
+    RECT btn_add{};
     RECT btn_search{};
     RECT btn_cancel{};
     RECT status_rect{};
@@ -48,6 +61,10 @@ struct FinderViewState {
     bool cancelled = false;
     bool needs_admin_hint = false;
     bool truncated = false;
+    bool multi = false; // picker batch: results are grouped per selected path
+    std::vector<FinderPathState> paths;
+    std::vector<std::wstring> queue;
+    std::wstring scanning_path;
     std::wstring error;
     std::wstring status_line;
     std::wstring result_path;

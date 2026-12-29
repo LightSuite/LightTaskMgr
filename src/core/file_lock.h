@@ -17,6 +17,7 @@ struct FileLockEntry {
     uint64_t handle_value = 0; // remote handle value when discovered by handle scan
     bool can_close = false;    // safely closable via DuplicateHandle(DUPLICATE_CLOSE_SOURCE)
     std::wstring close_hint;   // explanation when closing is unavailable
+    std::wstring matched_path; // finder batch: selected path that this process is locking
 };
 
 // Canonical lowercase comparison form: trimmed, quotes removed, forward

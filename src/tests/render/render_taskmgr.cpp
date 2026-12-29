@@ -224,10 +224,19 @@ struct HarnessFakes {
     int update_install_calls = 0;
     // locked files finder fakes
     FileLockScanResult file_scan_result;
+    std::vector<FileLockScanResult> file_scan_queue; // optional per-scan scripted results
+    std::vector<std::wstring> file_scan_paths;       // every scanned path, in call order
     bool file_scan_cancelled = false;
     int file_scan_calls = 0;
     int file_close_calls = 0;
     bool file_close_ok = true;
+    // "Add file or folder…" picker seam: menu choice (0 cancel, 1 file, 2 folder)
+    // and the paths returned by the next native dialog call.
+    int finder_menu_choice = 0;
+    std::vector<std::wstring> finder_pick_paths;
+    int finder_pick_calls = 0;
+    int finder_file_pick_calls = 0;
+    int finder_folder_pick_calls = 0;
 };
 HarnessFakes g_fx;
 
@@ -348,16 +357,39 @@ ActionResult fake_action_smart_trim(uint32_t pid) { return fake_action(L"smart_t
 FileLockScanResult harness_file_lock_scan(const std::wstring& path)
 {
     ++g_fx.file_scan_calls;
+    g_fx.file_scan_paths.push_back(path);
     if (g_fx.file_scan_cancelled) {
         FileLockScanResult r;
         r.cancelled = true;
         r.display_path = core::file_lock_display_path(path);
         return r;
     }
-    FileLockScanResult r = g_fx.file_scan_result;
+    FileLockScanResult r;
+    if (!g_fx.file_scan_queue.empty()) {
+        r = g_fx.file_scan_queue.front();
+        g_fx.file_scan_queue.erase(g_fx.file_scan_queue.begin());
+    } else {
+        r = g_fx.file_scan_result;
+    }
     if (r.display_path.empty())
         r.display_path = core::file_lock_display_path(path);
     return r;
+}
+
+// Fake "Add file or folder…" flyout + native picker (no dialog, no disk I/O).
+int harness_finder_menu_choice()
+{
+    return g_fx.finder_menu_choice;
+}
+
+std::vector<std::wstring> harness_finder_pick(int folders)
+{
+    ++g_fx.finder_pick_calls;
+    if (folders)
+        ++g_fx.finder_folder_pick_calls;
+    else
+        ++g_fx.finder_file_pick_calls;
+    return g_fx.finder_pick_paths;
 }
 
 ActionResult harness_file_lock_close(uint32_t pid, uint64_t handle_value, const std::wstring& handle_type)
@@ -1207,6 +1239,7 @@ const struct {
     { L"rules", MainWindow::PageRules },
     { L"finder", MainWindow::PageFinder },
     { L"finder-results", MainWindow::PageFinder },
+    { L"finder-multi", MainWindow::PageFinder },
 };
 const int kScreenCount = static_cast<int>(sizeof(kScreens) / sizeof(kScreens[0]));
 
@@ -1257,6 +1290,7 @@ void init_window(RenderWindow& ctx, bool dark, int dpi)
     w.rules_view_ = RulesViewState{};
     w.finder_view_ = FinderViewState{};
     w.finder_cancel_.reset();
+    w.finder_scan_seq_ = 0;
     w.rule_engine_.reset();
     w.probalance_ = core::ProBalanceEngine{};
     w.probalance_cfg_ = core::ProBalanceConfig{};
@@ -1398,6 +1432,38 @@ void apply_main_case(RenderWindow& ctx, const wchar_t* screen)
         f.entries.push_back(fake_lock_entry(4, L"System", L"System", L"NT AUTHORITY\\SYSTEM", L"", L"File", 0, false,
                                             L"Protected system process"));
         f.selected = 0;
+    }
+    if (wcscmp(screen, L"finder-multi") == 0) {
+        FinderViewState& f = w.finder_view_;
+        f.multi = true;
+        f.searched = true;
+        FinderPathState g1;
+        g1.path = L"C:\\Users\\Tester\\Documents\\report.xlsx";
+        g1.done = true;
+        g1.count = 2;
+        FinderPathState g2;
+        g2.path = L"C:\\Users\\Tester\\Downloads";
+        g2.done = true;
+        g2.count = 0;
+        FinderPathState g3;
+        g3.path = L"D:\\Archive\\Q4";
+        g3.done = true;
+        g3.error = L"Path not found: D:\\Archive\\Q4";
+        f.paths = { g1, g2, g3 };
+        core::FileLockEntry e1 = fake_lock_entry(
+            5200, L"Spotify.exe", L"Spotify", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe", L"File", 0x1A4, true, L"");
+        e1.matched_path = g1.path;
+        core::FileLockEntry e2 = fake_lock_entry(
+            4100, L"msedge.exe", L"Microsoft Edge", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"File", 0, false,
+            L"Close handle is only available for handles found by the deep handle scan; end the task instead.");
+        e2.matched_path = g1.path;
+        f.entries = { e1, e2 };
+        f.selected = 0;
+        f.result_path = g1.path;
+        f.status_line = L"Found 2 processes across 3 paths. 1 path could not be searched.";
+        f.needs_admin_hint = true;
     }
     w.mouse_ = POINT{ -100000, -100000 };
 }
@@ -3261,6 +3327,96 @@ void ux_flow_features(UxCtx& ux)
                              fv.entries.empty() && fv.selected == -1;
         ux_check(ux, flow, "finder-cancel-error", cancelled && errored,
                  "cancelled=" + std::to_string((int)cancelled) + " errored=" + std::to_string((int)errored));
+    }
+    // ---- Locked files "Add file or folder…" (fake flying menu + native picker).
+    {
+        w.do_open_finder();
+        FinderViewState& fv = w.finder_view_;
+        const std::vector<ThemedMenuSpec> specs = finder_add_menu_specs();
+        const bool specs_ok = specs.size() == 2 && specs[0].text == L"Add file\u2026" && specs[0].id == 1 &&
+                              specs[1].text == L"Add folder\u2026" && specs[1].id == 2;
+        g_fx.finder_menu_choice = 1; // Add file…
+        g_fx.finder_pick_paths = { L"C:/Data/Report.TXT", L"", L"   ", L"c:\\data\\report.txt",
+                                   L"\"C:\\Data\\Folder\\\"" };
+        g_fx.file_scan_queue.clear();
+        FileLockScanResult r1;
+        r1.ok = true;
+        r1.entries.push_back(fake_lock_entry(
+            5200, L"Spotify.exe", L"Spotify", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe", L"File", 0x1A4, true, L""));
+        g_fx.file_scan_queue.push_back(r1);
+        FileLockScanResult r2;
+        r2.ok = true;
+        g_fx.file_scan_queue.push_back(r2);
+        const int pick0 = g_fx.finder_pick_calls;
+        const int file_pick0 = g_fx.finder_file_pick_calls;
+        const int scans0 = g_fx.file_scan_calls;
+        const size_t paths0 = g_fx.file_scan_paths.size();
+        ux_click(w, fv.btn_add);
+        const std::vector<std::wstring> scanned(g_fx.file_scan_paths.begin() + paths0, g_fx.file_scan_paths.end());
+        const bool order_ok = scanned.size() == 2 && scanned[0] == L"C:\\Data\\Report.TXT" &&
+                              scanned[1] == L"C:\\Data\\Folder";
+        const bool ok = specs_ok && g_fx.finder_pick_calls == pick0 + 1 &&
+                        g_fx.finder_file_pick_calls == file_pick0 + 1 && g_fx.file_scan_calls == scans0 + 2 &&
+                        order_ok && fv.multi && fv.paths.size() == 2 &&
+                        fv.paths[0].path == L"C:\\Data\\Report.TXT" &&
+                        fv.paths[1].path == L"C:\\Data\\Folder" && fv.entries.size() == 1 &&
+                        fv.entries[0].pid == 5200 && fv.entries[0].matched_path == L"C:\\Data\\Report.TXT" &&
+                        fv.selected == 0 && !fv.busy && fv.searched &&
+                        finder_group_summary(fv.paths[0]) == L"1 process" &&
+                        finder_group_summary(fv.paths[1]) == L"No processes are locking this path." &&
+                        fv.status_line.find(L"Found 1 process across 2 paths.") != std::wstring::npos;
+        ux_check(ux, flow, "finder-add-files", ok,
+                 "order=" + std::to_string((int)order_ok) + " scanned=" + std::to_string(scanned.size()) +
+                     " paths=" + std::to_string(fv.paths.size()) + " entries=" +
+                     std::to_string(fv.entries.size()));
+    }
+    {
+        FinderViewState& fv = w.finder_view_;
+        g_fx.finder_menu_choice = 2; // Add folder…
+        g_fx.finder_pick_paths = { L"C:\\Users\\Tester\\Downloads" };
+        g_fx.file_scan_queue.clear();
+        FileLockScanResult r;
+        r.ok = true;
+        g_fx.file_scan_queue.push_back(r);
+        const int folder0 = g_fx.finder_folder_pick_calls;
+        const int scans0 = g_fx.file_scan_calls;
+        ux_click(w, fv.btn_add);
+        const bool ok = g_fx.finder_folder_pick_calls == folder0 + 1 && g_fx.file_scan_calls == scans0 + 1 &&
+                        fv.paths.size() == 1 && fv.paths[0].path == L"C:\\Users\\Tester\\Downloads" &&
+                        finder_group_summary(fv.paths[0]) == L"No processes are locking this path." &&
+                        fv.entries.empty() && fv.path_edit.text == L"C:\\Users\\Tester\\Downloads" &&
+                        fv.status_line.find(L"Found 0 processes using this path.") != std::wstring::npos;
+        ux_check(ux, flow, "finder-add-folder", ok,
+                 "folder_calls=" + std::to_string(g_fx.finder_folder_pick_calls - folder0) +
+                     " scans=" + std::to_string(g_fx.file_scan_calls - scans0) +
+                     " entries=" + std::to_string(fv.entries.size()));
+    }
+    {
+        FinderViewState& fv = w.finder_view_;
+        const std::wstring status_before = fv.status_line;
+        const size_t entries_before = fv.entries.size();
+        const int pick0 = g_fx.finder_pick_calls;
+        const int folder0 = g_fx.finder_folder_pick_calls;
+        const int scans0 = g_fx.file_scan_calls;
+        g_fx.finder_menu_choice = 0; // dismissed flyout
+        g_fx.finder_pick_paths = { L"C:\\ShouldNotScan.txt" };
+        ux_click(w, fv.btn_add);
+        const bool dismissed_noop = g_fx.finder_pick_calls == pick0 && g_fx.file_scan_calls == scans0;
+        g_fx.finder_menu_choice = 2; // Add folder… then cancel/empty dialog
+        g_fx.finder_pick_paths.clear();
+        ux_click(w, fv.btn_add);
+        const bool cancel_noop = g_fx.finder_pick_calls == pick0 + 1 &&
+                                 g_fx.finder_folder_pick_calls == folder0 + 1 && g_fx.file_scan_calls == scans0 &&
+                                 fv.status_line == status_before && fv.entries.size() == entries_before &&
+                                 fv.paths.size() == 1;
+        g_fx.finder_menu_choice = 0;
+        g_fx.finder_pick_paths.clear();
+        g_fx.file_scan_queue.clear();
+        g_fx.file_scan_result = FileLockScanResult{};
+        ux_check(ux, flow, "finder-add-cancel", dismissed_noop && cancel_noop,
+                 "dismissed=" + std::to_string((int)dismissed_noop) + " cancel=" +
+                     std::to_string((int)cancel_noop) + " scans=" + std::to_string(g_fx.file_scan_calls - scans0));
     }
     // ---- Users page hover: heat cells must not leave white pills on a hovered row.
     {

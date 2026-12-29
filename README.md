@@ -23,8 +23,12 @@ update check.
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/settings.png" alt="Settings page with Updates, Appearance, Refresh, Behavior and Windows Task Manager entry" width="900">
+  <img src="docs/screenshots/performance.png" alt="Performance page with live CPU graph and CPU, memory, disk, Ethernet and GPU cards" width="920">
 </p>
+
+The hero shot above shows the Processes page filtered by `light` with the whole Light family
+running (LightMusic, LightTaskMgr, LightAPM, LightExplorer, LightCleaner, LightCompressor,
+LightSuite, LightAPO and LightMonitor), each with its real app icon and live metrics.
 
 ## Features
 
@@ -50,7 +54,10 @@ update check.
   load drops (never foreground, protected, Light-family or non-Normal-priority processes).
 - **Locked files** — sidebar nav item or `Ctrl+F` opens the finder: Restart Manager first plus a
   bounded handle-scan fallback, background search with Cancel, results with Close handle (where
-  safely supported), Open file location, End task, Copy path and Show in Processes.
+  safely supported), Open file location, End task, Copy path and Show in Processes. **Add file or
+  folder…** opens a native multi-select picker (Add file… / Add folder…); picked paths are
+  normalized, de-duplicated and scanned one after another with results grouped per path (folders
+  use the bounded scan and report honestly when no process is locking the path).
 - **Window placement** — normal size/position and maximized state persist in settings and are
   validated against the monitor work area so the window never opens off-screen; LightCleaner
   opens start minimized in the tray while an already-running instance is still refocused.

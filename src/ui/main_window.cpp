@@ -8,6 +8,7 @@
 #include <windowsx.h>
 
 #include "../app_version.h"
+#include "../core/ui_scale.h"
 #include "../platform/lightlink.h"
 #include "../platform/process_actions.h"
 #include "../platform/storage.h"
@@ -175,10 +176,30 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
     theme_ = load_theme(settings_.theme_mode);
 
     HDC screen = GetDC(nullptr);
-    dpi_ = GetDeviceCaps(screen, LOGPIXELSX);
+    monitor_dpi_ = GetDeviceCaps(screen, LOGPIXELSX);
     ReleaseDC(nullptr, screen);
-    if (dpi_ < 96)
-        dpi_ = 96;
+    if (monitor_dpi_ < 96)
+        monitor_dpi_ = 96;
+
+    // Restore the persisted normal placement, validated against the work area
+    // of the monitor it belongs to (or the primary monitor when centered).
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    if (settings_.window_position_set) {
+        RECT saved{ MulDiv(settings_.window_x, monitor_dpi_, 96),
+                    MulDiv(settings_.window_y, monitor_dpi_, 96),
+                    MulDiv(settings_.window_x, monitor_dpi_, 96) + MulDiv(settings_.window_w, monitor_dpi_, 96),
+                    MulDiv(settings_.window_y, monitor_dpi_, 96) + MulDiv(settings_.window_h, monitor_dpi_, 96) };
+        HMONITOR mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && GetMonitorInfoW(mon, &mi))
+            work = mi.rcWork;
+    }
+    // Effective UI DPI adapts to monitor work area/resolution; monitor_dpi_
+    // stays the real DPI for native frame metrics.
+    dpi_ = resolve_ui_dpi(monitor_dpi_, work.right - work.left, work.bottom - work.top,
+                          core::kDefaultWindowW, core::kDefaultWindowH);
     rebuild_fonts();
     icon_small_ = create_themed_app_icon(theme_, GetSystemMetrics(SM_CXSMICON));
     icon_big_ = create_themed_app_icon(theme_, GetSystemMetrics(SM_CXICON));
@@ -195,20 +216,6 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
     wc.lpszClassName = class_name();
     RegisterClassExW(&wc);
 
-    // Restore the persisted normal placement, validated against the work area
-    // of the monitor it belongs to (or the primary monitor when centered).
-    RECT work{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-    if (settings_.window_position_set) {
-        RECT saved{ s(settings_.window_x), s(settings_.window_y),
-                    s(settings_.window_x) + s(settings_.window_w),
-                    s(settings_.window_y) + s(settings_.window_h) };
-        HMONITOR mon = MonitorFromRect(&saved, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (mon && GetMonitorInfoW(mon, &mi))
-            work = mi.rcWork;
-    }
     core::WindowPlacement wp;
     wp.x = settings_.window_x;
     wp.y = settings_.window_y;
@@ -241,6 +248,7 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
     }
     normal_rect_ = RECT{ x, y, x + w, y + h };
     normal_rect_valid_ = true;
+    sync_ui_scale(nullptr, false);
     if (!start_minimized_ && !silent_) {
         ShowWindow(hwnd_, settings_.window_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
         UpdateWindow(hwnd_);
@@ -352,7 +360,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         client_h_ = HIWORD(lparam);
         on_size();
         const UINT sz = static_cast<UINT>(wparam);
-        if (created_ && normal_rect_valid_ && hwnd_) {
+        if (created_ && normal_rect_valid_ && hwnd_ && !adjusting_window_) {
             if (sz == SIZE_RESTORED) {
                 update_normal_rect();
                 const bool max_now = IsZoomed(hwnd_) != FALSE;
@@ -374,6 +382,11 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_MOVE:
         if (created_ && normal_rect_valid_ && hwnd_ && !IsZoomed(hwnd_) && !IsIconic(hwnd_))
             update_normal_rect();
+        if (!adjusting_window_ && !in_size_move_ && last_monitor_ && hwnd_) {
+            const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+            if (monitor && monitor != last_monitor_)
+                sync_ui_scale(nullptr, false);
+        }
         return 0;
     case WM_ENTERSIZEMOVE:
         in_size_move_ = true;
@@ -385,6 +398,11 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
                 update_normal_rect();
             if (!IsIconic(hwnd_))
                 settings_.window_maximized = IsZoomed(hwnd_) != FALSE;
+            if (last_monitor_ && !IsIconic(hwnd_)) {
+                const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+                if (monitor && monitor != last_monitor_)
+                    sync_ui_scale(nullptr, false);
+            }
             save_window_placement(true);
         }
         return 0;
@@ -394,6 +412,9 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         on_dpi_changed(nd, suggested);
         return 0;
     }
+    case WM_DISPLAYCHANGE:
+        sync_ui_scale(nullptr, true);
+        return 0;
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
         mmi->ptMinTrackSize.x = s(980);
@@ -401,6 +422,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_SETTINGCHANGE:
+        if (lparam && wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"WorkArea") == 0) {
+            sync_ui_scale(nullptr, false);
+            return 0;
+        }
         if (lparam && wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"ImmersiveColorSet") == 0) {
             if (settings_.theme_mode == 0)
                 on_theme_changed();
@@ -1035,19 +1060,67 @@ void MainWindow::on_size()
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void MainWindow::on_dpi_changed(int new_dpi, const RECT* suggested)
+void MainWindow::sync_ui_scale(const RECT* suggested, bool recenter)
 {
-    if (new_dpi >= 96)
-        dpi_ = new_dpi;
-    rebuild_fonts();
-    update_icons();
-    if (suggested) {
-        SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
-                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
-        if (!IsZoomed(hwnd_) && !IsIconic(hwnd_)) {
-            normal_rect_ = *suggested;
-            normal_rect_valid_ = true;
-        }
+    if (!hwnd_)
+        return;
+    const int window_dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+    if (window_dpi > 0)
+        monitor_dpi_ = window_dpi > 96 ? window_dpi : 96;
+    const HMONITOR monitor = MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    RECT work{};
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (monitor && GetMonitorInfoW(monitor, &mi))
+        work = mi.rcWork;
+    else
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    if (work.right <= work.left || work.bottom <= work.top)
+        return;
+    const int work_w = work.right - work.left;
+    const int work_h = work.bottom - work.top;
+    const int new_dpi = resolve_ui_dpi(monitor_dpi_, work_w, work_h,
+                                       core::kDefaultWindowW, core::kDefaultWindowH);
+    const int old_dpi = dpi_ > 0 ? dpi_ : 96;
+    const bool scale_changed = new_dpi != dpi_;
+    dpi_ = new_dpi;
+    last_monitor_ = monitor;
+    if (scale_changed) {
+        rebuild_fonts();
+        update_icons();
+    }
+
+    RECT cur{};
+    GetWindowRect(hwnd_, &cur);
+    int outer_w = cur.right - cur.left;
+    int outer_h = cur.bottom - cur.top;
+    if (scale_changed) {
+        // Preserve the user's logical window size across resolution/DPI changes.
+        const int logical_w = MulDiv(outer_w, 96, old_dpi);
+        const int logical_h = MulDiv(outer_h, 96, old_dpi);
+        outer_w = MulDiv(logical_w, dpi_, 96);
+        outer_h = MulDiv(logical_h, dpi_, 96);
+    }
+    if (outer_w > work_w)
+        outer_w = work_w;
+    if (outer_h > work_h)
+        outer_h = work_h;
+    int x = suggested ? suggested->left : cur.left;
+    int y = suggested ? suggested->top : cur.top;
+    if (recenter || (!suggested && scale_changed)) {
+        x = work.left + (work_w - outer_w) / 2;
+        y = work.top + (work_h - outer_h) / 2;
+    }
+    x = std::max<int>(work.left, std::min<int>(x, work.right - outer_w));
+    y = std::max<int>(work.top, std::min<int>(y, work.bottom - outer_h));
+
+    const bool resize = scale_changed || recenter || suggested;
+    if (resize && !IsIconic(hwnd_) && !IsZoomed(hwnd_)) {
+        adjusting_window_ = true;
+        SetWindowPos(hwnd_, nullptr, x, y, outer_w, outer_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        adjusting_window_ = false;
+        normal_rect_ = RECT{ x, y, x + outer_w, y + outer_h };
+        normal_rect_valid_ = true;
     }
     RECT rc{};
     GetClientRect(hwnd_, &rc);
@@ -1055,7 +1128,13 @@ void MainWindow::on_dpi_changed(int new_dpi, const RECT* suggested)
     client_h_ = rc.bottom - rc.top;
     relayout();
     InvalidateRect(hwnd_, nullptr, FALSE);
-    UpdateWindow(hwnd_);
+}
+
+void MainWindow::on_dpi_changed(int new_dpi, const RECT* suggested)
+{
+    if (new_dpi >= 96)
+        monitor_dpi_ = new_dpi;
+    sync_ui_scale(suggested, false);
 }
 
 void MainWindow::on_theme_changed()
@@ -1668,7 +1747,7 @@ void MainWindow::show_tray_quick_panel()
     quick_panel_open_ = true;
     refresh_cleaner();
     request_perf_refresh();
-    show_quick_panel(hwnd_, icon_big_, theme_, fonts_, dpi_, cb);
+    show_quick_panel(hwnd_, icon_big_, theme_, fonts_, dpi_, cb); // effective UI dpi
     quick_panel_open_ = false;
     update_perf_activity();
 }

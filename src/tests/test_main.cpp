@@ -19,6 +19,7 @@
 #include "../core/rules.h"
 #include "../core/settings.h"
 #include "../core/taskmgr_cli.h"
+#include "../core/ui_scale.h"
 #include "../core/update.h"
 #include "../platform/cleaner_bridge.h"
 #include "../platform/file_lock.h"
@@ -66,7 +67,7 @@ static core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* n
 static void test_identity_and_dev()
 {
     // Version single source.
-    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.1");
+    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.2");
 
     // DEV exe name detection.
     CHECK(ltm_exe_name_is_dev(L"C:\\Apps\\LightTaskMgr-DEV.exe"));
@@ -1239,6 +1240,19 @@ static void test_rules_core()
     CHECK(c4.x == -1500 && c4.y == 40 && c4.w == 1200 && c4.h == 800);
     core::WindowPlacement tiny = core::clamp_window_placement(centered, 0, 0, 800, 500);
     CHECK(tiny.w == 800 && tiny.h == 500 && tiny.x == 0 && tiny.y == 0);
+    // Resolution-adaptive UI scale: 1080p/96 baseline stays 96, larger screens
+    // grow with work height, small notebooks clamp down to fit, real monitor
+    // scaling is a floor, and invalid dimensions fall back to monitor DPI.
+    CHECK(resolve_ui_dpi(96, 1920, 1040, 1180, 820) == 96);
+    CHECK(resolve_ui_dpi(96, 2560, 1400, 1180, 820) == 129);
+    CHECK(resolve_ui_dpi(96, 3840, 2120, 1180, 820) == 196);
+    CHECK(resolve_ui_dpi(144, 3840, 2120, 1180, 820) == 196);
+    CHECK(resolve_ui_dpi(240, 3840, 2120, 1180, 820) == 224);
+    CHECK(resolve_ui_dpi(96, 1366, 728, 1180, 820) == 76);
+    CHECK(resolve_ui_dpi(144, 1920, 1040, 1180, 820) == 108);
+    CHECK(resolve_ui_dpi(0, 1920, 1040, 1180, 820) == 96);
+    CHECK(resolve_ui_dpi(120, 0, 0, 1180, 820) == 120);
+
     core::Settings bad_cfg;
     CHECK(!core::settings_parse(L"rules=not-valid-data", bad_cfg));
     CHECK(bad_cfg.rules.empty());

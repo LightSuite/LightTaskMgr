@@ -74,6 +74,8 @@ public:
 
     struct FinderMessage {
         FileLockScanResult result;
+        uint64_t seq = 0;
+        std::wstring path;
     };
     struct SysInfoMessage {
         uint64_t services_seq = 0;
@@ -148,6 +150,7 @@ public:
     void on_paint(HDC dc, const RECT* dirty = nullptr);
     void on_size();
     void on_dpi_changed(int new_dpi, const RECT* suggested);
+    void sync_ui_scale(const RECT* suggested, bool recenter);
     void on_theme_changed();
     void on_mouse_move(POINT pt);
     bool on_setcursor(); // true when a page custom cursor (column resize) is active
@@ -279,6 +282,13 @@ public:
     void finder_cancel_scan();
     void finder_apply_result(const FileLockScanResult& result);
     void finder_on_message(std::unique_ptr<FinderMessage> msg);
+    void finder_add_clicked();
+    void finder_pick_and_add(bool folders);
+    void finder_add_paths(const std::vector<std::wstring>& raw_paths);
+    void finder_start_batch(const std::vector<std::wstring>& paths, bool grouped);
+    void finder_scan_next();
+    void finder_apply_path_result(const std::wstring& path, const FileLockScanResult& result);
+    void finder_finish_batch();
     // Rules editor helpers.
     void rules_open_new(const std::wstring& match, bool match_path);
     void rules_open_edit(uint64_t rule_id);
@@ -411,7 +421,10 @@ private:
     DWORD last_tray_dblclick_tick_ = 0;
     Theme theme_;
     UiFonts fonts_;
-    int dpi_ = 96;
+    int dpi_ = 96;         // effective UI DPI (resolution-adaptive; used by s()/paint/fonts)
+    int monitor_dpi_ = 96; // real monitor DPI (native frame metrics)
+    HMONITOR last_monitor_ = nullptr;
+    bool adjusting_window_ = false;
     int client_w_ = 0;
     int client_h_ = 0;
     bool start_minimized_ = false;
@@ -507,6 +520,7 @@ private:
     RulesViewState rules_view_;
     FinderViewState finder_view_;
     std::shared_ptr<std::atomic<bool>> finder_cancel_;
+    uint64_t finder_scan_seq_ = 0;
 
     // in-app update state
     UpdateUiState update_state_ = UpdateUiState::Idle;

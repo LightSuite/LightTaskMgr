@@ -11,10 +11,14 @@
 #include "../platform/file_lock.h"
 #include "../platform/process_actions.h"
 #include "../platform/util.h"
+#include "file_dialog.h"
+#include "themed_menu.h"
 
 #ifdef LIGHTTASKMGR_HARNESS
 FileLockScanResult harness_file_lock_scan(const std::wstring& path);
 ActionResult harness_file_lock_close(uint32_t pid, uint64_t handle_value, const std::wstring& handle_type);
+int harness_finder_menu_choice();
+std::vector<std::wstring> harness_finder_pick(int folders);
 #endif
 
 namespace {
@@ -23,7 +27,73 @@ constexpr int finder_kPad = 14;
 constexpr int finder_kGap = 12;
 constexpr int finder_kRowH = 34;
 constexpr int finder_kHeaderH = 28;
+constexpr int finder_kGroupH = 30;
 constexpr int finder_kBtnH = 30;
+
+// "Add file or folder…" button opens this themed flyout (files vs folders need
+// separate native pickers: FOS_PICKFOLDERS only lists folders).
+std::vector<ThemedMenuSpec> finder_add_menu_specs()
+{
+    return { ThemedMenuSpec(L"Add file\u2026", 1), ThemedMenuSpec(L"Add folder\u2026", 2) };
+}
+
+struct FinderDisplayRow {
+    int y = 0; // content-relative top
+    int h = 0;
+    int entry = -1; // index into FinderViewState::entries (-1 for group header)
+    int group = -1; // index into FinderViewState::paths (-1 for flat file result)
+    bool header = false;
+};
+
+// Shared row model for paint, scroll extent and hit-testing. Single-path
+// results stay flat (unchanged); picker batches add one header per path with
+// "No processes are locking this path." / error / count on the right.
+void finder_build_rows(const FinderViewState& st, int row_h, int group_h, std::vector<FinderDisplayRow>& rows,
+                       int& content_h)
+{
+    rows.clear();
+    int y = 0;
+    if (!st.multi) {
+        rows.reserve(st.entries.size());
+        for (size_t i = 0; i < st.entries.size(); ++i) {
+            rows.push_back(FinderDisplayRow{ y, row_h, static_cast<int>(i), -1, false });
+            y += row_h;
+        }
+        content_h = y;
+        return;
+    }
+    for (size_t g = 0; g < st.paths.size(); ++g) {
+        const FinderPathState& ps = st.paths[g];
+        rows.push_back(FinderDisplayRow{ y, group_h, -1, static_cast<int>(g), true });
+        y += group_h;
+        for (size_t i = 0; i < st.entries.size(); ++i) {
+            const core::FileLockEntry& e = st.entries[i];
+            const bool match = !e.matched_path.empty() ? core::file_lock_paths_equal(e.matched_path, ps.path)
+                                                       : (st.paths.size() == 1);
+            if (!match)
+                continue;
+            rows.push_back(FinderDisplayRow{ y, row_h, static_cast<int>(i), static_cast<int>(g), false });
+            y += row_h;
+        }
+    }
+    content_h = y;
+}
+
+std::wstring finder_group_summary(const FinderPathState& g)
+{
+    if (!g.done)
+        return g.scanning ? L"Searching\u2026" : L"Queued";
+    if (g.cancelled)
+        return L"Search cancelled.";
+    if (!g.error.empty())
+        return g.error;
+    if (g.count == 0)
+        return L"No processes are locking this path.";
+    std::wstring out = g.count == 1 ? L"1 process" : std::to_wstring(g.count) + L" processes";
+    if (g.truncated)
+        out += L" (limited)";
+    return out;
+}
 
 std::wstring finder_trim(const std::wstring& s)
 {
@@ -94,6 +164,10 @@ void MainWindow::finder_start_scan()
         return;
     const std::wstring path = finder_trim(st.path_edit.text);
     if (path.empty()) {
+        st.multi = false;
+        st.paths.clear();
+        st.queue.clear();
+        st.scanning_path.clear();
         st.error = L"Enter a file or folder path to search.";
         st.searched = true;
         st.cancelled = false;
@@ -107,32 +181,118 @@ void MainWindow::finder_start_scan()
             InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
-    st.busy = true;
-    st.searched = false;
+    finder_start_batch({ path }, false);
+}
+
+void MainWindow::finder_start_batch(const std::vector<std::wstring>& paths, bool grouped)
+{
+    FinderViewState& st = finder_view_;
+    if (finder_cancel_)
+        finder_cancel_->store(true);
+    finder_cancel_.reset();
+    ++finder_scan_seq_;
+    st.multi = grouped;
+    st.paths.clear();
+    st.queue.clear();
+    st.scanning_path.clear();
+    st.entries.clear();
+    st.selected = -1;
+    st.scroll = 0;
     st.cancelled = false;
     st.error.clear();
     st.needs_admin_hint = false;
     st.truncated = false;
-    st.entries.clear();
-    st.selected = -1;
-    st.scroll = 0;
-    st.result_path = core::file_lock_display_path(path);
-    st.status_line = L"Searching for processes using this path\u2026";
+    st.searched = false;
+    st.busy = true;
+    st.result_path.clear();
+    for (const std::wstring& p : paths) {
+        FinderPathState ps;
+        ps.path = core::file_lock_display_path(p);
+        if (ps.path.empty())
+            continue;
+        st.paths.push_back(ps);
+        st.queue.push_back(ps.path);
+    }
+    if (st.paths.empty()) {
+        st.busy = false;
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    st.result_path = st.paths.front().path;
+    if (st.paths.size() == 1)
+        st.status_line = L"Searching for processes using this path\u2026";
+    else
+        st.status_line = L"Searching " + std::to_wstring(st.paths.size()) + L" paths\u2026";
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
+    finder_scan_next();
+}
+
+void MainWindow::finder_scan_next()
+{
+    FinderViewState& st = finder_view_;
+    if (!st.busy)
+        return;
 #ifdef LIGHTTASKMGR_HARNESS
-    finder_apply_result(harness_file_lock_scan(path));
-    return;
+    while (!st.queue.empty()) {
+        const std::wstring path = st.queue.front();
+        st.queue.erase(st.queue.begin());
+        st.scanning_path = path;
+        for (FinderPathState& g : st.paths)
+            g.scanning = core::file_lock_paths_equal(g.path, path);
+        if (st.paths.size() > 1) {
+            const size_t idx = st.paths.size() - st.queue.size();
+            st.status_line = L"Searching " + std::to_wstring(idx) + L" of " +
+                             std::to_wstring(st.paths.size()) + L" paths\u2026";
+        }
+        const FileLockScanResult res = harness_file_lock_scan(path);
+        finder_apply_path_result(path, res);
+        if (res.cancelled)
+            break;
+    }
+    if (!st.queue.empty()) {
+        for (const std::wstring& path : st.queue) {
+            for (FinderPathState& g : st.paths) {
+                if (core::file_lock_paths_equal(g.path, path)) {
+                    g.done = true;
+                    g.cancelled = true;
+                    g.scanning = false;
+                }
+            }
+        }
+        st.queue.clear();
+    }
+    finder_finish_batch();
 #else
-    auto cancel = std::make_shared<std::atomic<bool>>(false);
-    finder_cancel_ = cancel;
-    HWND hwnd = hwnd_;
-    std::thread([hwnd, path, cancel]() {
-        auto* msg = new FinderMessage();
-        msg->result = file_lock_scan(path, cancel.get());
-        if (!hwnd || !PostMessageW(hwnd, MainWindow::WM_APP_FINDER, 0, reinterpret_cast<LPARAM>(msg)))
-            delete msg;
-    }).detach();
+    while (!st.queue.empty()) {
+        const std::wstring path = st.queue.front();
+        st.queue.erase(st.queue.begin());
+        st.scanning_path = path;
+        for (FinderPathState& g : st.paths)
+            g.scanning = core::file_lock_paths_equal(g.path, path);
+        if (st.paths.size() > 1) {
+            const size_t idx = st.paths.size() - st.queue.size();
+            st.status_line = L"Searching " + std::to_wstring(idx) + L" of " +
+                             std::to_wstring(st.paths.size()) + L" paths\u2026";
+            if (hwnd_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        finder_cancel_ = cancel;
+        HWND hwnd = hwnd_;
+        const uint64_t seq = finder_scan_seq_;
+        std::thread([hwnd, path, cancel, seq]() {
+            auto* msg = new FinderMessage();
+            msg->seq = seq;
+            msg->path = path;
+            msg->result = file_lock_scan(path, cancel.get());
+            if (!hwnd || !PostMessageW(hwnd, MainWindow::WM_APP_FINDER, 0, reinterpret_cast<LPARAM>(msg)))
+                delete msg;
+        }).detach();
+        return;
+    }
+    finder_finish_batch();
 #endif
 }
 
@@ -143,7 +303,134 @@ void MainWindow::finder_cancel_scan()
         return;
     if (finder_cancel_)
         finder_cancel_->store(true);
+    for (const std::wstring& path : st.queue) {
+        for (FinderPathState& g : st.paths) {
+            if (!g.done && core::file_lock_paths_equal(g.path, path)) {
+                g.done = true;
+                g.cancelled = true;
+                g.scanning = false;
+            }
+        }
+    }
+    st.queue.clear();
     st.status_line = L"Cancelling search\u2026";
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::finder_apply_path_result(const std::wstring& path, const FileLockScanResult& result)
+{
+    FinderViewState& st = finder_view_;
+    const std::wstring shown =
+        core::file_lock_display_path(result.display_path.empty() ? path : result.display_path);
+    FinderPathState* group = nullptr;
+    for (FinderPathState& g : st.paths) {
+        if (core::file_lock_paths_equal(g.path, path) || core::file_lock_paths_equal(g.path, shown)) {
+            group = &g;
+            break;
+        }
+    }
+    if (group) {
+        group->done = true;
+        group->scanning = false;
+        group->cancelled = result.cancelled;
+        group->error = result.error;
+        group->needs_admin_hint = result.needs_admin_hint;
+        group->truncated = result.truncated;
+        group->count = result.cancelled ? 0 : static_cast<int>(result.entries.size());
+    }
+    if (!result.cancelled) {
+        const std::wstring matched = group ? group->path : shown;
+        for (const core::FileLockEntry& e : result.entries) {
+            core::FileLockEntry row = e;
+            row.matched_path = matched;
+            st.entries.push_back(std::move(row));
+        }
+    }
+    st.searched = true;
+    st.needs_admin_hint = st.needs_admin_hint || result.needs_admin_hint;
+    st.truncated = st.truncated || result.truncated;
+    if (result.cancelled)
+        st.cancelled = true;
+    if (st.selected < 0 && !st.entries.empty())
+        st.selected = 0;
+}
+
+void MainWindow::finder_finish_batch()
+{
+    FinderViewState& st = finder_view_;
+    finder_cancel_.reset();
+    st.busy = false;
+    st.queue.clear();
+    st.scanning_path.clear();
+    st.searched = true;
+    for (FinderPathState& g : st.paths)
+        g.scanning = false;
+    const size_t total = st.paths.size();
+    size_t error_count = 0, cancel_count = 0;
+    bool any_admin = false, any_trunc = false;
+    for (const FinderPathState& g : st.paths) {
+        if (g.cancelled)
+            ++cancel_count;
+        if (!g.error.empty())
+            ++error_count;
+        any_admin = any_admin || g.needs_admin_hint;
+        any_trunc = any_trunc || g.truncated;
+    }
+    st.cancelled = cancel_count > 0;
+    st.needs_admin_hint = any_admin;
+    st.truncated = any_trunc;
+    st.error.clear();
+    if (total > 0)
+        st.result_path = st.paths.front().path;
+    if (total == 1) {
+        const FinderPathState& g = st.paths.front();
+        if (g.cancelled) {
+            st.status_line = L"Search cancelled.";
+            set_status(L"Locked files search cancelled.");
+        } else if (!g.error.empty()) {
+            st.error = g.error;
+            st.status_line = g.error;
+            set_status(g.error);
+        } else {
+            st.status_line = L"Found " + std::to_wstring(st.entries.size()) +
+                             (st.entries.size() == 1 ? L" process using this path." : L" processes using this path.");
+            if (g.truncated)
+                st.status_line += L" Results limited.";
+            set_status(st.status_line);
+        }
+    } else if (total > 1) {
+        if (!st.entries.empty() || cancel_count < total) {
+            if (error_count > 0 && st.entries.empty()) {
+                for (const FinderPathState& g : st.paths) {
+                    if (!g.error.empty()) {
+                        st.error = g.error;
+                        break;
+                    }
+                }
+            }
+        }
+        if (cancel_count == total) {
+            st.error.clear();
+            st.status_line = L"Search cancelled.";
+            set_status(L"Locked files search cancelled.");
+        } else {
+            std::wstring line = L"Found " + std::to_wstring(st.entries.size()) +
+                                (st.entries.size() == 1 ? L" process" : L" processes") + L" across " +
+                                std::to_wstring(total) + L" paths.";
+            if (error_count > 0)
+                line += L" " + std::to_wstring(error_count) +
+                        (error_count == 1 ? L" path could not be searched." : L" paths could not be searched.");
+            if (cancel_count > 0)
+                line += L" Search cancelled.";
+            if (any_trunc)
+                line += L" Results limited.";
+            st.status_line = line;
+            set_status(line);
+        }
+    }
+    if (st.selected < 0 && !st.entries.empty())
+        st.selected = 0;
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -151,39 +438,128 @@ void MainWindow::finder_cancel_scan()
 void MainWindow::finder_apply_result(const FileLockScanResult& result)
 {
     FinderViewState& st = finder_view_;
-    st.busy = false;
+    const std::wstring path =
+        core::file_lock_display_path(result.display_path.empty() ? st.path_edit.text : result.display_path);
+    if (finder_cancel_)
+        finder_cancel_->store(true);
     finder_cancel_.reset();
-    st.result_path = result.display_path.empty() ? core::file_lock_display_path(st.path_edit.text) : result.display_path;
-    st.cancelled = result.cancelled;
-    st.error = result.error;
-    st.needs_admin_hint = result.needs_admin_hint;
-    st.truncated = result.truncated;
-    st.entries = result.entries;
-    st.selected = st.entries.empty() ? -1 : 0;
+    ++finder_scan_seq_;
+    st.multi = false;
+    st.paths.clear();
+    st.queue.clear();
+    st.scanning_path.clear();
+    st.entries.clear();
+    st.selected = -1;
     st.scroll = 0;
-    st.searched = true;
-    if (result.cancelled) {
-        st.status_line = L"Search cancelled.";
-        set_status(L"Locked files search cancelled.");
-    } else if (!result.error.empty()) {
-        st.status_line = result.error;
-        set_status(result.error);
-    } else {
-        st.status_line = L"Found " + std::to_wstring(st.entries.size()) +
-                         (st.entries.size() == 1 ? L" process using this path." : L" processes using this path.");
-        if (result.truncated)
-            st.status_line += L" Results limited.";
-        set_status(st.status_line);
-    }
-    if (hwnd_)
-        InvalidateRect(hwnd_, nullptr, FALSE);
+    st.cancelled = false;
+    st.error.clear();
+    st.needs_admin_hint = false;
+    st.truncated = false;
+    st.searched = false;
+    st.busy = true;
+    FinderPathState ps;
+    ps.path = path;
+    st.paths.push_back(ps);
+    st.result_path = path;
+    finder_apply_path_result(path, result);
+    finder_finish_batch();
 }
 
 void MainWindow::finder_on_message(std::unique_ptr<FinderMessage> msg)
 {
     if (!msg)
         return;
-    finder_apply_result(msg->result);
+    FinderViewState& st = finder_view_;
+    if (!st.busy || msg->seq != finder_scan_seq_)
+        return; // stale result from a cancelled/replaced batch
+    finder_apply_path_result(msg->path, msg->result);
+    if (msg->result.cancelled) {
+        for (const std::wstring& path : st.queue) {
+            for (FinderPathState& g : st.paths) {
+                if (core::file_lock_paths_equal(g.path, path)) {
+                    g.done = true;
+                    g.cancelled = true;
+                    g.scanning = false;
+                }
+            }
+        }
+        st.queue.clear();
+        finder_finish_batch();
+        return;
+    }
+    finder_scan_next();
+}
+
+void MainWindow::finder_add_clicked()
+{
+    FinderViewState& st = finder_view_;
+#ifdef LIGHTTASKMGR_HARNESS
+    const int cmd = harness_finder_menu_choice();
+    if (cmd == 1)
+        finder_pick_and_add(false);
+    else if (cmd == 2)
+        finder_pick_and_add(true);
+    else
+        (void)st;
+#else
+    if (!hwnd_)
+        return;
+    POINT sp{ st.btn_add.left, st.btn_add.bottom + s(2) };
+    ClientToScreen(hwnd_, &sp);
+    const int cmd = show_themed_menu(hwnd_, theme_, fonts_, dpi_, sp, finder_add_menu_specs());
+    if (cmd == 1)
+        finder_pick_and_add(false);
+    else if (cmd == 2)
+        finder_pick_and_add(true);
+#endif
+}
+
+void MainWindow::finder_pick_and_add(bool folders)
+{
+    std::vector<std::wstring> picked;
+#ifdef LIGHTTASKMGR_HARNESS
+    picked = harness_finder_pick(folders ? 1 : 0);
+#else
+    picked = uidialog::pick_locked_paths(hwnd_, folders, folders ? L"Add a folder to scan" : L"Add files to scan");
+#endif
+    finder_add_paths(picked);
+}
+
+void MainWindow::finder_add_paths(const std::vector<std::wstring>& raw_paths)
+{
+    FinderViewState& st = finder_view_;
+    std::vector<std::wstring> unique;
+    for (const std::wstring& raw : raw_paths) {
+        const std::wstring display = core::file_lock_display_path(raw);
+        if (display.empty())
+            continue;
+        bool dup = false;
+        for (const std::wstring& existing : unique) {
+            if (core::file_lock_paths_equal(existing, display)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+            unique.push_back(display);
+    }
+    if (unique.empty())
+        return; // dismissed/empty picker: leave current results untouched
+    if (st.busy) {
+        if (finder_cancel_)
+            finder_cancel_->store(true);
+        finder_cancel_.reset();
+        ++finder_scan_seq_;
+        st.busy = false;
+    }
+    if (unique.size() == 1) {
+        st.path_edit.set(unique.front());
+    } else {
+        st.path_edit.clear();
+    }
+    st.path_focused = false;
+    st.path_edit.active = false;
+    finder_start_batch(unique, true);
 }
 
 void MainWindow::paint_finder(Canvas& c)
@@ -200,6 +576,7 @@ void MainWindow::paint_finder(Canvas& c)
     const int inner_l = card_l + pad;
     const int inner_r = card_r - pad;
 
+    st.btn_add = RECT{};
     st.btn_search = RECT{};
     st.btn_cancel = RECT{};
     st.btn_close = st.btn_open = st.btn_end = st.btn_copy = st.btn_show = RECT{};
@@ -217,14 +594,18 @@ void MainWindow::paint_finder(Canvas& c)
     const int btn_top = row_top + s(2);
     const std::wstring search_label = L"Search";
     const std::wstring cancel_label = L"Cancel";
+    const std::wstring add_label = L"Add file or folder\u2026";
     const int sw = std::max(s(88), static_cast<int>(c.text_size(fonts().button, search_label).cx) + s(28));
     const int cw = std::max(s(84), static_cast<int>(c.text_size(fonts().button, cancel_label).cx) + s(28));
+    const int aw = static_cast<int>(c.text_size(fonts().button, add_label).cx) + s(28);
     st.btn_cancel = RECT{ inner_r - cw, btn_top, inner_r, btn_top + bh };
     st.btn_search = RECT{ st.btn_cancel.left - s(8) - sw, btn_top, st.btn_cancel.left - s(8), btn_top + bh };
-    st.path_field = RECT{ inner_l, row_top, st.btn_search.left - s(8), row_top + bh };
+    st.btn_add = RECT{ st.btn_search.left - s(8) - aw, btn_top, st.btn_search.left - s(8), btn_top + bh };
+    st.path_field = RECT{ inner_l, row_top, st.btn_add.left - s(8), row_top + bh };
     draw_text_edit(c, fonts().body, st.path_edit, st.path_field, th.text, th.text2,
                    L"Paste or type a file or folder path (Ctrl+V), or drop a file here",
                    st.path_focused, th.control, st.path_focused ? th.accent : th.border, th.accent);
+    paint_btn(c, st.btn_add, add_label, ButtonKind::Neutral, rect_contains(st.btn_add, mouse_pos()), false);
     paint_btn(c, st.btn_search, search_label, ButtonKind::Accent,
               rect_contains(st.btn_search, mouse_pos()) && !st.busy, st.busy);
     paint_btn(c, st.btn_cancel, cancel_label, ButtonKind::Neutral, rect_contains(st.btn_cancel, mouse_pos()),
@@ -359,14 +740,87 @@ void MainWindow::paint_finder(Canvas& c)
     }
 
     const int row_h = s(finder_kRowH);
-    st.content_h = static_cast<int>(st.entries.size()) * row_h;
+    const int group_h = s(finder_kGroupH);
     st.visible_h = std::max(0, static_cast<int>(st.list_area.bottom - st.list_area.top));
+    std::vector<FinderDisplayRow> rows;
+    int content_h = 0;
+    finder_build_rows(st, row_h, group_h, rows, content_h);
+    st.content_h = content_h;
     finder_clamp_scroll(st);
 
-    if (st.busy) {
+    const bool show_grouped = st.multi && !st.paths.empty() && (st.busy || st.searched);
+    if (show_grouped) {
+        c.set_clip(st.list_area.left, st.list_area.top, st.track.left - s(2), st.list_area.bottom);
+        const int row_bg_left = st.results_card.left + s(6);
+        const int row_bg_right = st.track.left - s(4);
+        for (const FinderDisplayRow& row : rows) {
+            const int y = st.list_area.top + row.y - st.scroll;
+            if (y + row.h <= st.list_area.top || y >= st.list_area.bottom)
+                continue;
+            if (row.header) {
+                const FinderPathState& g = st.paths[static_cast<size_t>(row.group)];
+                c.round_fill(row_bg_left, y + s(2), row_bg_right, y + row.h - s(2), s(5), style_header_bg(th));
+                const std::wstring summary = finder_group_summary(g);
+                const int summary_w = static_cast<int>(c.text_size(fonts().small, summary).cx);
+                const int text_l = row_bg_left + s(10);
+                const int text_r = row_bg_right - s(10);
+                const int avail_w = std::max(0, text_r - text_l);
+                const int sum_w = std::min(summary_w, std::max(s(120), avail_w / 2));
+                const int sum_l = text_r - sum_w;
+                if (sum_l - s(12) > text_l) {
+                    c.text(fonts().small_strong, g.path, RECT{ text_l, y, sum_l - s(12), y + row.h },
+                           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+                }
+                c.text(fonts().small, summary, RECT{ sum_l, y, text_r, y + row.h },
+                       DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                       !g.error.empty() ? th.bad : th.text2);
+                continue;
+            }
+            const size_t i = static_cast<size_t>(row.entry);
+            const core::FileLockEntry& e = st.entries[i];
+            const bool selected = static_cast<int>(i) == st.selected;
+            const bool hover = rect_contains(st.list_area, mouse_pos()) && mouse_pos().y >= y && mouse_pos().y < y + row_h;
+            const COLORREF row_base = selected ? style_current_row(th) : (hover ? style_hover_card(th) : th.card);
+            if (selected || hover)
+                c.round_fill(row_bg_left, y + s(1), row_bg_right, y + row_h - s(1), s(5), row_base);
+            // Name cell with a small process tile.
+            RECT name_r = st.col_rects[0];
+            const int tile = s(20);
+            const int tile_x = name_r.left + s(8);
+            const int tile_y = y + (row_h - tile) / 2;
+            const std::wstring shown_name = e.display_name.empty() ? e.name : e.display_name;
+            c.round_fill(tile_x, tile_y, tile_x + tile, tile_y + tile, s(4),
+                         blend_color(row_base, th.accent, th.dark ? 0.26 : 0.18));
+            c.text(fonts().icons_small, finder_upper_first(e.name.empty() ? shown_name : e.name),
+                   RECT{ tile_x, tile_y, tile_x + tile, tile_y + tile },
+                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text);
+            c.text(fonts().body, shown_name,
+                   RECT{ tile_x + tile + s(8), y, name_r.right - s(6), y + row_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+            c.text(fonts().small, std::to_wstring(e.pid),
+                   RECT{ st.col_rects[1].left + s(4), y, st.col_rects[1].right - s(8), y + row_h },
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text);
+            c.text(fonts().small, e.user.empty() ? L"\u2014" : e.user,
+                   RECT{ st.col_rects[2].left + s(8), y, st.col_rects[2].right - s(6), y + row_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+            c.text(fonts().small, e.handle_type.empty() ? L"File" : e.handle_type,
+                   RECT{ st.col_rects[3].left + s(8), y, st.col_rects[3].right - s(6), y + row_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+            c.text(fonts().small, e.path.empty() ? L"\u2014" : e.path,
+                   RECT{ st.col_rects[4].left + s(8), y, st.col_rects[4].right - s(8), y + row_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+        }
+        c.clear_clip();
+        if (st.content_h > st.visible_h) {
+            const RECT hit_zone{ st.track.left - s(4), st.track.top, st.results_card.right, st.track.bottom };
+            draw_scrollbar(c, st.track, st.content_h, st.visible_h, st.scroll, rect_contains(hit_zone, mouse_pos()),
+                           st.drag_scroll, th);
+        }
+    } else if (st.busy) {
         paint_empty(c, st.list_area, L"Searching\u2026", L"Looking for processes using this path. Choose Cancel to stop.");
     } else if (!st.searched) {
-        paint_empty(c, st.list_area, L"No results yet", L"Enter a file or folder path and choose Search.");
+        paint_empty(c, st.list_area, L"No results yet",
+                    L"Enter a path and choose Search, or choose Add file or folder\u2026.");
     } else if (st.cancelled) {
         paint_empty(c, st.list_area, L"Search cancelled", L"Choose Search to try again.");
     } else if (!st.error.empty()) {
@@ -378,10 +832,11 @@ void MainWindow::paint_finder(Canvas& c)
         c.set_clip(st.list_area.left, st.list_area.top, st.track.left - s(2), st.list_area.bottom);
         const int row_bg_left = st.results_card.left + s(6);
         const int row_bg_right = st.track.left - s(4);
-        for (size_t i = 0; i < st.entries.size(); ++i) {
-            const int y = st.list_area.top + static_cast<int>(i) * row_h - st.scroll;
+        for (const FinderDisplayRow& row : rows) {
+            const int y = st.list_area.top + row.y - st.scroll;
             if (y + row_h <= st.list_area.top || y >= st.list_area.bottom)
                 continue;
+            const size_t i = static_cast<size_t>(row.entry);
             const core::FileLockEntry& e = st.entries[i];
             const bool selected = static_cast<int>(i) == st.selected;
             const bool hover = rect_contains(st.list_area, mouse_pos()) && mouse_pos().y >= y && mouse_pos().y < y + row_h;
@@ -441,6 +896,10 @@ bool MainWindow::mouse_finder_down(POINT pt, bool right_button)
     if (st.path_focused && !hit(st.path_field)) {
         st.path_focused = false;
         st.path_edit.active = false;
+    }
+    if (hit(st.btn_add)) {
+        finder_add_clicked();
+        return true;
     }
     if (hit(st.btn_search)) {
         if (!st.busy)
@@ -550,10 +1009,21 @@ bool MainWindow::mouse_finder_down(POINT pt, bool right_button)
         }
         if (rect_contains(st.list_area, pt)) {
             const int row_h = s(finder_kRowH);
-            const int idx = static_cast<int>(pt.y - st.list_area.top + st.scroll) / std::max(1, row_h);
-            if (idx >= 0 && idx < static_cast<int>(st.entries.size()))
-                st.selected = idx;
-            else
+            const int group_h = s(finder_kGroupH);
+            std::vector<FinderDisplayRow> rows;
+            int content_h = 0;
+            finder_build_rows(st, row_h, group_h, rows, content_h);
+            const int content_y = static_cast<int>(pt.y - st.list_area.top) + st.scroll;
+            bool found = false;
+            for (const FinderDisplayRow& row : rows) {
+                if (content_y < row.y || content_y >= row.y + row.h)
+                    continue;
+                if (!row.header)
+                    st.selected = row.entry;
+                found = true;
+                break;
+            }
+            if (!found)
                 st.selected = -1;
             return true;
         }
