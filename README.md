@@ -1,113 +1,143 @@
-<p align="center">
-  <img src="docs/screenshots/icon.png" width="96" height="96" alt="LightTaskMgr icon">
-</p>
-<h1 align="center">LightTaskMgr</h1>
-<p align="center"><strong>Fast native Windows task manager with Task Manager parity, performance graphs and LightCleaner integration.</strong></p>
-<p align="center">
-  <a href="https://github.com/LightSuite/LightTaskMgr/releases/latest"><img src="https://img.shields.io/github/v/release/LightSuite/LightTaskMgr?style=for-the-badge&logo=github&label=release&color=2ea44f" alt="Latest release"></a>
-  <a href="#compatibility"><img src="https://img.shields.io/badge/Windows-10%2022H2%20%7C%2011%20x64-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10 22H2 and Windows 11 x64"></a>
-  <a href="#building"><img src="https://img.shields.io/badge/C%2B%2B-17-00599C?style=for-the-badge&logo=c%2B%2B&logoColor=white" alt="C++17"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/LightSuite/LightTaskMgr?style=for-the-badge&color=blue" alt="MIT License"></a>
-</p>
-<p align="center">
-  <img src="docs/screenshots/hero-processes.png" alt="LightTaskMgr Processes filtered by 'light' showing the Light family" width="920">
-</p>
+<div align="center">
 
-## What it is
+<img src="docs/screenshots/icon.png" alt="LightTaskMgr icon" width="96">
 
-A native Win32 (C++17) task manager for the Light family. Same look and data sources as
-Windows 11 Task Manager, plus extra controls, tray quick panel, self-updates and
-LightCleaner/LightSuite integration. No telemetry; the only network access is the explicit
-update check.
+<h1>LightTaskMgr</h1>
 
-## Screenshots
+<p><strong>Take back control of every running process</strong></p>
 
-<p align="center">
-  <img src="docs/screenshots/performance.png" alt="Performance page with live CPU graph and CPU, memory, disk, Ethernet and GPU cards" width="920">
+<p>LightTaskMgr replaces the built-in Task Manager with the same familiar pages — processes, performance, startup, users, services and details — plus a process tree, per-app rules, a locked-files finder and one-click LightCleaner Boost.</p>
+
+<p>It starts fast, stays lean in the tray, and never invents a number. Native C++17, no Electron, no telemetry; the only network access is the update check you ask for.</p>
+
+<p>
+  <a href="https://github.com/LightSuite/LightTaskMgr/releases/latest"><img src="https://img.shields.io/github/v/release/LightSuite/LightTaskMgr?style=flat&label=release&color=08C" alt="Latest release"></a>
+  <a href="#notes"><img src="https://img.shields.io/badge/Windows%2010%2022H2%20%7C%2011%20x64-4493F8?style=flat-square&logo=windows&logoColor=white" alt="Windows 10 22H2 and Windows 11 x64"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/LightSuite/LightTaskMgr?style=flat&color=08C" alt="MIT License"></a>
 </p>
 
-The hero shot above shows the Processes page filtered by `light` with the whole Light family
-running (LightMusic, LightTaskMgr, LightAPM, LightExplorer, LightCleaner, LightCompressor,
-LightSuite, LightAPO and LightMonitor), each with its real app icon and live metrics.
+<p>
+  <a href="https://github.com/LightSuite/LightTaskMgr/releases/latest">Download</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#building-from-source">Build from source</a> ·
+  <a href="#notes">Notes</a>
+</p>
+
+</div>
+
+<p align="center"><img src="docs/screenshots/hero-processes.png" alt="LightTaskMgr Processes page filtered by 'light' showing the Light family" width="100%"></p>
+
+## Why LightTaskMgr
+
+Windows Task Manager can end a stuck app, but it will not hold per-app rules, find what is locking a file, or show a clean process tree with honest gaps. LightTaskMgr keeps the pages you already know and adds the tools you reach for when something is misbehaving.
+
+| | LightTaskMgr | Windows Task Manager |
+|---|---|---|
+| Per-app rules (priority, CPU affinity, efficiency mode, CPU watchdog) | Yes, by exe name or path wildcard | No |
+| ProBalance | Temporarily calms noisy background apps, then restores them | No |
+| Locked-file finder | `Ctrl+F`: Restart Manager plus a bounded handle scan, with Close handle and End task | No |
+| App history source | Recorded by LightTaskMgr itself | Windows SRUM |
+| LightCleaner Boost | One-click from the header pill and Cleaner page | No |
+| Drop-in replacement | Opt-in and reversible, with ON/OFF shortcuts | Built in |
+
+<sub>LightTaskMgr can route Taskbar, Ctrl+Shift+Esc and `taskmgr` to itself. It never overwrites third-party hooks, and you can switch back at any time.</sub>
+
+## Table of contents
+
+- [Why LightTaskMgr](#why-lighttaskmgr)
+- [Features](#features)
+- [Screenshots](#screenshots)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Building from source](#building-from-source)
+- [Notes](#notes)
+- [Contributing](#contributing)
+- [License](#license)
+- [Acknowledgements](#acknowledgements)
 
 ## Features
 
-- **Processes & Details** — apps / background / Windows groups (or a persisted **Tree** view with
-  parent→child links, expandable chevrons and aggregated parent CPU/Memory/Disk/Network/GPU),
-  multi-select (Ctrl/Shift) with batch End task, Efficiency mode, Suspend/Resume and Priority,
-  context actions (End process tree with count, Restart process, Bring to front, Open file location,
-  Always for this app…), heatmapped columns, search and filters (`cpu>20`, `mem>500`, `pid:1234`,
-  `user:name`, `disk>1`, `gpu>5`, `net>1`), dump, properties, CSV export, resource alerts. Columns
-  resize, reorder by dragging, auto-fit and persist per page. Memory shows the private working
-  set and CPU/Disk formats match Task Manager. Each row shows the app's real icon (window icon
-  first, then the shell icon for the exe), extracted asynchronously and cached by image path;
-  service hosts and processes without an icon get crisp generic gear/window-tile fallbacks.
-- **Performance** — CPU, memory, disks, Ethernet/Wi-Fi and GPU (NPU when present) with smooth 60 s
-  graphs and theme level bands: per-core stats/caches, composition bar + SMBIOS RAM info, disk
-  transfer/capacity/page file/type, adapter IPv4/IPv6, GPU engines/memory/driver. Right-click the
-  CPU graph to switch between **Overall utilization**, a **Logical processors** per-core grid and a
-  single logical processor (the choice persists; the default window height fits the GPU card).
-- **Rules & ProBalance** — persistent per-app rules (exe name or full-path wildcards): priority,
-  CPU affinity mask, efficiency mode and CPU watchdog (lower priority / efficiency / SmartTrim),
-  managed on the Rules page or from a process's context menu; optional ProBalance toggle and
-  contention threshold in Settings temporarily lower noisy background apps and restore them when
-  load drops (never foreground, protected, Light-family or non-Normal-priority processes).
-- **Locked files** — sidebar nav item or `Ctrl+F` opens the finder: Restart Manager first plus a
-  bounded handle-scan fallback, background search with Cancel, results with Close handle (where
-  safely supported), Open file location, End task, Copy path and Show in Processes. **Add file or
-  folder…** opens a native multi-select picker (Add file… / Add folder…); picked paths are
-  normalized, de-duplicated and scanned one after another with results grouped per path (folders
-  use the bounded scan and report honestly when no process is locking the path).
-- **Window placement** — normal size/position and maximized state persist in settings and are
-  validated against the monitor work area so the window never opens off-screen; LightCleaner
-  opens start minimized in the tray while an already-running instance is still refocused.
-- **App history** — usage recorded by LightTaskMgr itself (CPU time, disk, last active; persisted,
-  sortable, searchable, deletable). Not Windows SRUM.
-- **Startup apps** — Run keys (32/64-bit) and Startup folders; enable/disable and open location.
-- **Users & Services** — WTS sessions with aggregates; SCM services with Start/Stop/Restart and
-  Open Services.
-- **LightCleaner integration** — header pill and Cleaner page drive LightLink (`boost`, `analyze`,
-  `show_window`); publishes `taskmgr` state for LightSuite; never writes LightCleaner files.
-- **Tray quick panel** — single-click the tray icon for a rounded Windows 11 flyout: live CPU/Memory
-  sparklines, top process, uptime, LightCleaner Boost/Open, Refresh/Open rows. Double-click opens the
-  window; right-click shows the menu.
-- **Updates & options** — Settings leads with the opt-in **Open LightTaskMgr from the Task Manager
-  entry** toggle (IFEO hook for taskbar → Task Manager, Ctrl+Shift+Esc and `taskmgr`; reversible,
-  never overwrites third-party hooks), followed by Appearance, Refresh, Behavior, ProBalance and
-  Data; the Updates card (GitHub release → setup + `.sha256` → unattended install) sits just above
-  About at the bottom. Setup also installs Start Menu shortcuts **LightTaskMgr (ON)** and
-  **LightTaskMgr (OFF)**; the same toggles are available as `--taskmgr-on` / `--taskmgr-off`.
-- **Fast startup & lean footprint** — the shell, header and sidebar paint immediately while the
-  process list, LightCleaner pill and background workers fill in asynchronously; performance/GPU
-  sampling runs only while visible pages or the tray quick panel consume it, and working set is
-  trimmed while parked in the tray.
-- **Honest metrics** — unavailable values render `—`/`Not measured`; no fabricated data.
+**Processes**
 
-## Download
+- **Every process, in the view you want:** Apps, background and Windows groups, or a persisted tree with parent-to-child links and aggregated resources.
+- **Real icons and honest metrics:** each row shows the app's real icon. Unavailable values render `—` or `Not measured` instead of a guess.
+- **Multi-select actions:** select several processes and End, set Efficiency mode, Suspend/Resume or change Priority in one pass.
+- **Context actions:** End process tree, Restart, Bring to front, Open file location, create a dump and open Properties.
+- **Find things fast:** heatmapped columns, live filters such as `cpu>20`, `mem>500`, `pid:1234`, `user:name` and more, CSV export and resource alerts.
+- **App history recorded honestly:** CPU time, disk and last active are recorded by LightTaskMgr itself — persisted, sortable, searchable and deletable. It is not Windows SRUM.
+- **Columns that stay put:** resize, reorder by dragging, auto-fit and persist columns per page.
 
-Grab `LightTaskMgr-v<version>-win64-setup.exe` from
-[Releases](https://github.com/LightSuite/LightTaskMgr/releases/latest) (all-users install, shortcuts,
-Apps entry) or the portable `LightTaskMgr-v<version>-win64.zip`; each asset has a `.sha256` sidecar.
-Uninstall from Settings → Apps; `%APPDATA%\LightTaskMgr` is removed only if you tick the option.
+**Performance**
+
+- **Performance that tells the truth:** CPU, memory, disks, Ethernet/Wi-Fi and GPU (NPU when present) with smooth 60-second graphs and theme level bands.
+- **Details one click from the graph:** per-core stats, RAM composition, SMBIOS info, page file, IPv4/IPv6 and GPU engines.
+- **CPU graph modes:** right-click the CPU graph to switch between overall, per-core grid and a single core.
+- **Rules and ProBalance:** persistent per-app rules set priority, CPU affinity, efficiency mode and a CPU watchdog from the Rules page or a process's context menu. Enable ProBalance to temporarily calm noisy background apps and restore them when load drops; it never touches foreground, protected, Light-family or non-Normal-priority processes.
+
+**Tools**
+
+- **Find what's locking your files:** press `Ctrl+F` or open **Locked files**. Restart Manager runs first with a bounded handle-scan fallback, in the background with Cancel. Results offer Close handle, Open file location, End task, Copy path and Show in Processes. Add files or folders with a native multi-select picker — they are scanned in order and grouped per path, even when nothing locks them.
+- **Services, startup, users and details:** start, stop and restart SCM services or open Services; toggle Run keys (32/64-bit) and Startup folder entries; view WTS sessions with aggregates; inspect process Details and copy paths.
+- **LightCleaner Boost:** a header pill and the Cleaner page drive LightLink — Boost, Analyze and Show window — and publish `taskmgr` state for LightSuite. LightTaskMgr never writes LightCleaner files; Boost, Analyze and Open just work, with busy feedback while a boost is pending.
+- **Opt-in Task Manager replacement:** route Taskbar, Ctrl+Shift+Esc and `taskmgr` to LightTaskMgr. It is reversible, never overwrites third-party hooks, and works from Settings, `--taskmgr-on` / `--taskmgr-off`, or the setup's **LightTaskMgr (ON)** and **LightTaskMgr (OFF)** Start Menu shortcuts.
+- **In-app updates:** explicit GitHub release check with `.sha256` verification before an unattended install. Off by default.
+
+**Tray & Desktop**
+
+- **Tray quick panel:** CPU/memory sparklines, top process, uptime and LightCleaner Boost/Open. Click the tray icon to open, right-click for the menu.
+- **Fast, lean start:** the shell paints immediately, data fills in asynchronously, sampling runs only while visible, and working set is trimmed while parked in the tray.
+- **Window memory:** size, position and maximized state are remembered and validated against the work area.
+- **Close hides to tray:** configurable in Settings.
+- **Honest and private:** no telemetry, protected processes are never ended, suspended or dumped, and the only network access is the explicit update check.
+
+## Screenshots
+
+<p align="center"><img src="docs/screenshots/processes-tree.png" alt="Processes page in tree view" width="100%"></p>
+
+<p align="center"><img src="docs/screenshots/rules.png" alt="Rules page with per-app rules and watchdogs" width="100%"></p>
+
+<p align="center"><img src="docs/screenshots/locked-files.png" alt="Locked files results showing processes using a file" width="100%"></p>
+
+## Installation
+
+Download the latest release from [GitHub Releases](https://github.com/LightSuite/LightTaskMgr/releases/latest). Each asset has a `.sha256` sidecar.
+
+| Asset | What it is |
+|---|---|
+| `LightTaskMgr-v<version>-win64-setup.exe` | Setup for all users, with shortcuts and an Apps entry. |
+| `LightTaskMgr-v<version>-win64.zip` | Portable build. |
+
+Uninstall from **Settings > Apps**. `%APPDATA%\LightTaskMgr` is removed only if you tick the option.
+
+<details>
+<summary>Elevation</summary>
+
+Setup registers the on-demand elevated task `LightTaskMgr Launch`, so the installed app starts elevated without a UAC prompt. If the task is missing, the app falls back to one `runas` prompt. A second launch reuses the existing window.
+
+</details>
 
 ## Usage
 
-Setup registers the on-demand elevated task `LightTaskMgr Launch`, so the installed app starts
-elevated without a UAC prompt; if the task is missing it falls back to one `runas` prompt. A second
-launch reuses the existing window. Close hides to tray (configurable). Flags: `--version`, `--quit`,
-`--minimized`, `--dev`, `--dev-root`, `--taskmgr-on`, `--taskmgr-off`.
+| To… | Do this |
+|---|---|
+| Open LightTaskMgr | Run `LightTaskMgr.exe`; a second launch reuses the existing window |
+| Replace Windows Task Manager | Use the Start Menu shortcuts **LightTaskMgr (ON)** / **LightTaskMgr (OFF)**, the Settings option, or `LightTaskMgr.exe --taskmgr-on` / `--taskmgr-off` |
+| Find what locks a file | Press `Ctrl+F` or open **Locked files**, then add files or folders |
+| Filter processes | Type a filter in the Processes search, such as `cpu>20`, `mem>500`, `pid:1234` or `user:name` |
+| Set a per-app rule | Open **Rules**, or right-click a process and choose the rule action |
+| End or suspend processes | Select one or more processes, then choose the action; confirm in the dialog |
+| Switch CPU graph mode | Right-click the CPU graph and pick overall, per-core grid or a single core |
+| Run a LightCleaner boost | Click the LightCleaner Boost pill in the header, or use the **Cleaner** page |
+| Start in the tray | Run `LightTaskMgr.exe --minimized` |
+| Close the running instance | Run `LightTaskMgr.exe --quit` |
+| Print the version | Run `LightTaskMgr.exe --version` |
 
-## Compatibility
+## Building from source
 
-Windows 10 22H2 / Windows 11 x64. Production runs elevated so all processes and services are
-manageable. `*-DEV.exe` / `--dev` stays unelevated (aborts if elevated) with isolated data
-(`%APPDATA%\LightTaskMgr-DEV`), sandbox `%TEMP%\LightTaskMgr-dev-sandbox`, separate
-mutex/AUMID/class/title, and every mutation blocked. Protected processes are never ended, suspended
-or dumped. See `SECURITY.md`.
-
-## Building
-
-Requires MinGW-w64 UCRT64 (`g++`, `windres`, `objdump`) on `PATH`.
+Requires MinGW-w64 UCRT64 with `g++`, `windres` and `objdump` on `PATH`.
 
 ```bat
 scripts\build.bat            :: full: app + setup + tests (TEST_OK, BUILD_OK)
@@ -115,17 +145,42 @@ scripts\build.bat skip-tests :: compile only
 scripts\release-local.ps1    :: build + tests + package dist\ zip/setup/sha256
 ```
 
-Outputs in `build\`: `LightTaskMgr.exe`, `LightTaskMgr-DEV.exe`, `LightTaskMgr-tests.exe`,
-`LightTaskMgr-render.exe`, `LightTaskMgrSetup.exe`.
+Outputs in `build\`: `LightTaskMgr.exe`, `LightTaskMgr-DEV.exe`, `LightTaskMgr-tests.exe`, `LightTaskMgr-render.exe` and `LightTaskMgrSetup.exe`.
 
-Windowless harness (fake in-memory data; never touches real processes, services, startup, users or
-registry):
+Windowless harness (fake in-memory data; never touches real processes, services, startup, users or registry):
 
 ```powershell
 build\LightTaskMgr-render.exe --render build\qa\renders   # 22 screens, light-96
-build\LightTaskMgr-render.exe --flows build\qa\flows      # nav, processes, details, quick, pages, features (96 steps)
+build\LightTaskMgr-render.exe --flows  build\qa\flows     # nav, processes, details, quick, pages, features
 ```
 
-## Author
+<details>
+<summary>Under the hood</summary>
 
-Daniel Khadour — MIT, see [LICENSE](LICENSE).
+- Native Win32 C++17, owner-drawn DirectWrite UI; pure tested `src/core/` (process model, filter, format, history, alerts, settings, update).
+- No telemetry or runtime network; the only network access is the explicit in-app GitHub release check and update, verified with SHA-256 before install and blocked in DEV.
+- LightLink sends `boost`, `analyze` and `show_window` to `cleaner` and publishes `taskmgr` state every ~2 s; it never writes LightCleaner files.
+- DEV isolates `%APPDATA%\LightTaskMgr-DEV`, fails closed if elevated, and blocks every process, service, startup and IFEO mutation.
+
+</details>
+
+## Notes
+
+- **Compatibility:** Windows 10 22H2 and Windows 11, x64.
+- **Elevation:** production runs elevated so all processes and services are manageable. Setup registers the `LightTaskMgr Launch` task; without it you get one `runas` prompt.
+- **Protected processes:** never ended, suspended or dumped regardless of what you select.
+- **Honest gaps:** some values Windows does not expose directly — such as startup impact — show `Not measured` instead of a number.
+- **App history is local:** it is recorded by LightTaskMgr itself, not read from Windows SRUM.
+- **DEV sandbox:** `LightTaskMgr-DEV.exe` / `--dev` stays unelevated with isolated data (`%APPDATA%\LightTaskMgr-DEV`), a sandbox under `%TEMP%\LightTaskMgr-dev-sandbox`, separate mutex, AUMID, class and title, and every mutation blocked. See `SECURITY.md`.
+
+## Contributing
+
+Found a bug or have an idea? Open an issue on [LightTaskMgr issues](https://github.com/LightSuite/LightTaskMgr/issues).
+
+## License
+
+MIT License. Created by Daniel Khadour. See [LICENSE](LICENSE).
+
+## Acknowledgements
+
+Created and maintained by Daniel Khadour. LightCleaner Boost and LightSuite state sharing use the shared LightLink protocol.
