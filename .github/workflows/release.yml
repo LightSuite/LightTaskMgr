@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate version tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $header = Get-Content src\app_version.h -Raw
+          if ($header -notmatch 'LIGHTTASKMGR_VERSION_ANSI\s+"([^"]+)"') {
+              throw 'Could not read LIGHTTASKMGR_VERSION_ANSI from app_version.h'
+          }
+          $version = $Matches[1]
+          $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v$version") {
+              throw "Tag $tag does not match app_version.h v$version"
+          }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          release: false
+          update: false
+          cache: true
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Build, test and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          & scripts\release-local.ps1
+          if ($LASTEXITCODE -ne 0) { throw "release-local.ps1 failed with exit code $LASTEXITCODE" }
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/LightTaskMgr-v*-win64.zip
+            dist/LightTaskMgr-v*-win64-setup.exe
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = "${{ github.repository }}"
+          $tag = "${{ github.ref_name }}"
+          $assets = @(
+              'dist\LightTaskMgr-v*-win64.zip',
+              'dist\LightTaskMgr-v*-win64.zip.sha256',
+              'dist\LightTaskMgr-v*-win64-setup.exe',
+              'dist\LightTaskMgr-v*-win64-setup.exe.sha256'
+          )
+          $files = foreach ($pattern in $assets) {
+              $f = Get-ChildItem $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+              if (-not $f) { throw "Missing release asset: $pattern" }
+              $f.FullName
+          }
+          $existing = @(gh release list --repo $repo --limit 200 --json tagName --jq '.[].tagName')
+          if ($LASTEXITCODE -ne 0) { throw "gh release list failed" }
+          if ($existing -contains $tag) {
+              gh release upload $tag @files --repo $repo --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          } else {
+              gh release create $tag @files --repo $repo --title "LightTaskMgr $tag" --generate-notes
+              if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+          }

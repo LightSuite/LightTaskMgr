@@ -1,0 +1,253 @@
+#include "settings.h"
+
+#include <cwctype>
+
+namespace core {
+namespace {
+
+std::wstring trim_copy(const std::wstring& s)
+{
+    size_t a = 0, b = s.size();
+    while (a < b && std::iswspace(s[a]))
+        ++a;
+    while (b > a && std::iswspace(s[b - 1]))
+        --b;
+    return s.substr(a, b - a);
+}
+
+std::wstring lower_copy(const std::wstring& s)
+{
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s)
+        out.push_back(static_cast<wchar_t>(std::towlower(c)));
+    return out;
+}
+
+bool parse_int(const std::wstring& text, int& out)
+{
+    const std::wstring t = trim_copy(text);
+    if (t.empty())
+        return false;
+    wchar_t* end = nullptr;
+    const long v = std::wcstol(t.c_str(), &end, 10);
+    if (end == t.c_str() || *end != L'\0')
+        return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_bool(const std::wstring& text, bool& out)
+{
+    const std::wstring t = lower_copy(trim_copy(text));
+    if (t == L"1" || t == L"true" || t == L"yes" || t == L"on") {
+        out = true;
+        return true;
+    }
+    if (t == L"0" || t == L"false" || t == L"no" || t == L"off") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+std::wstring serialize_int_list(const int* values, int count)
+{
+    std::wstring out;
+    for (int i = 0; i < count; ++i) {
+        if (i > 0)
+            out.push_back(L',');
+        out += std::to_wstring(values[i]);
+    }
+    return out;
+}
+
+bool parse_int_list(const std::wstring& text, int* out, int count, int lo, int hi)
+{
+    int parsed[16] = {};
+    if (count <= 0 || count > 16)
+        return false;
+    int n = 0;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t comma = text.find(L',', pos);
+        if (comma == std::wstring::npos)
+            comma = text.size();
+        const std::wstring token = trim_copy(text.substr(pos, comma - pos));
+        int v = 0;
+        if (n >= count || !parse_int(token, v) || v < lo || v > hi)
+            return false;
+        parsed[n++] = v;
+        if (comma == text.size())
+            break;
+        pos = comma + 1;
+    }
+    if (n != count)
+        return false;
+    for (int i = 0; i < count; ++i)
+        out[i] = parsed[i];
+    return true;
+}
+
+} // namespace
+
+std::wstring settings_serialize(const Settings& settings)
+{
+    std::wstring out;
+    out += L"[settings]\r\n";
+    out += L"theme_mode=" + std::to_wstring(settings.theme_mode) + L"\r\n";
+    out += L"refresh_ms=" + std::to_wstring(settings.refresh_ms) + L"\r\n";
+    out += std::wstring(L"confirm_end_task=") + (settings.confirm_end_task ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"minimize_to_tray=") + (settings.minimize_to_tray ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"show_tray=") + (settings.show_tray ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"alerts_enabled=") + (settings.alerts_enabled ? L"1" : L"0") + L"\r\n";
+    out += L"window_w=" + std::to_wstring(settings.window_w) + L"\r\n";
+    out += L"window_h=" + std::to_wstring(settings.window_h) + L"\r\n";
+    out += L"nav_page=" + std::to_wstring(settings.nav_page) + L"\r\n";
+    out += L"process_sort_key=" + std::to_wstring(settings.process_sort_key) + L"\r\n";
+    out += std::wstring(L"process_sort_desc=") + (settings.process_sort_desc ? L"1" : L"0") + L"\r\n";
+    out += L"detail_sort_key=" + std::to_wstring(settings.detail_sort_key) + L"\r\n";
+    out += std::wstring(L"detail_sort_desc=") + (settings.detail_sort_desc ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"perf_show_kernel=") + (settings.perf_show_kernel ? L"1" : L"0") + L"\r\n";
+    out += L"process_col_mask=" + std::to_wstring(settings.process_col_mask) + L"\r\n";
+    out += L"process_col_widths=" + serialize_int_list(settings.process_col_widths, 7) + L"\r\n";
+    out += L"process_col_order=" + serialize_int_list(settings.process_col_order, 7) + L"\r\n";
+    out += L"detail_col_mask=" + std::to_wstring(settings.detail_col_mask) + L"\r\n";
+    out += L"detail_col_widths=" + serialize_int_list(settings.detail_col_widths, 13) + L"\r\n";
+    out += L"detail_col_order=" + serialize_int_list(settings.detail_col_order, 13) + L"\r\n";
+    return out;
+}
+
+bool settings_parse(const std::wstring& text, Settings& out)
+{
+    bool applied_any = false;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find(L'\n', pos);
+        if (nl == std::wstring::npos)
+            nl = text.size();
+        std::wstring line = text.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == L'\r')
+            line.pop_back();
+        pos = nl + 1;
+
+        const std::wstring trimmed = trim_copy(line);
+        if (trimmed.empty() || trimmed[0] == L';' || trimmed[0] == L'#')
+            continue;
+        if (trimmed.front() == L'[') {
+            // Section headers are accepted and ignored; keys are flat.
+            continue;
+        }
+        const size_t eq = trimmed.find(L'=');
+        if (eq == std::wstring::npos)
+            continue;
+        const std::wstring key = lower_copy(trim_copy(trimmed.substr(0, eq)));
+        const std::wstring value = trim_copy(trimmed.substr(eq + 1));
+
+        int iv = 0;
+        bool bv = false;
+        if (key == L"theme_mode" && parse_int(value, iv) && iv >= 0 && iv <= 2) {
+            out.theme_mode = iv;
+            applied_any = true;
+        } else if (key == L"refresh_ms" && parse_int(value, iv) &&
+                   (iv == 500 || iv == 1000 || iv == 2000)) {
+            out.refresh_ms = iv;
+            applied_any = true;
+        } else if (key == L"confirm_end_task" && parse_bool(value, bv)) {
+            out.confirm_end_task = bv;
+            applied_any = true;
+        } else if (key == L"minimize_to_tray" && parse_bool(value, bv)) {
+            out.minimize_to_tray = bv;
+            applied_any = true;
+        } else if (key == L"show_tray" && parse_bool(value, bv)) {
+            out.show_tray = bv;
+            applied_any = true;
+        } else if (key == L"alerts_enabled" && parse_bool(value, bv)) {
+            out.alerts_enabled = bv;
+            applied_any = true;
+        } else if (key == L"window_w" && parse_int(value, iv) && iv >= 400 && iv <= 10000) {
+            out.window_w = iv;
+            applied_any = true;
+        } else if (key == L"window_h" && parse_int(value, iv) && iv >= 300 && iv <= 10000) {
+            out.window_h = iv;
+            applied_any = true;
+        } else if (key == L"nav_page" && parse_int(value, iv) && iv >= 0 && iv <= 64) {
+            out.nav_page = iv;
+            applied_any = true;
+        } else if (key == L"process_sort_key" && parse_int(value, iv) && iv >= 0 && iv <= 12) {
+            out.process_sort_key = iv;
+            applied_any = true;
+        } else if (key == L"process_sort_desc" && parse_bool(value, bv)) {
+            out.process_sort_desc = bv;
+            applied_any = true;
+        } else if (key == L"detail_sort_key" && parse_int(value, iv) && iv >= 0 && iv <= 12) {
+            out.detail_sort_key = iv;
+            applied_any = true;
+        } else if (key == L"detail_sort_desc" && parse_bool(value, bv)) {
+            out.detail_sort_desc = bv;
+            applied_any = true;
+        } else if (key == L"perf_show_kernel" && parse_bool(value, bv)) {
+            out.perf_show_kernel = bv;
+            applied_any = true;
+        } else if (key == L"process_col_mask" && parse_int(value, iv) && iv >= 1 && iv <= 0x7F) {
+            out.process_col_mask = static_cast<uint32_t>(iv) | 1u; // Name is always visible
+            applied_any = true;
+        } else if (key == L"process_col_widths") {
+            int widths[7] = {};
+            if (parse_int_list(value, widths, 7, 0, 4000)) {
+                for (int i = 0; i < 7; ++i)
+                    out.process_col_widths[i] = widths[i];
+                applied_any = true;
+            }
+        } else if (key == L"process_col_order") {
+            int order[7] = {};
+            if (parse_int_list(value, order, 7, 0, 6)) {
+                bool seen[7] = {};
+                bool ok = true;
+                for (int i = 0; i < 7; ++i) {
+                    if (order[i] < 0 || order[i] >= 7 || seen[order[i]]) {
+                        ok = false;
+                        break;
+                    }
+                    seen[order[i]] = true;
+                }
+                if (ok) {
+                    for (int i = 0; i < 7; ++i)
+                        out.process_col_order[i] = order[i];
+                    applied_any = true;
+                }
+            }
+        } else if (key == L"detail_col_mask" && parse_int(value, iv) && iv >= 1 && iv <= 0x1FFF) {
+            out.detail_col_mask = static_cast<uint32_t>(iv) | 1u; // Name is always visible
+            applied_any = true;
+        } else if (key == L"detail_col_widths") {
+            int widths[13] = {};
+            if (parse_int_list(value, widths, 13, 0, 4000)) {
+                for (int i = 0; i < 13; ++i)
+                    out.detail_col_widths[i] = widths[i];
+                applied_any = true;
+            }
+        } else if (key == L"detail_col_order") {
+            int order[13] = {};
+            if (parse_int_list(value, order, 13, 0, 12)) {
+                bool seen[13] = {};
+                bool ok = true;
+                for (int i = 0; i < 13; ++i) {
+                    if (order[i] < 0 || order[i] >= 13 || seen[order[i]]) {
+                        ok = false;
+                        break;
+                    }
+                    seen[order[i]] = true;
+                }
+                if (ok) {
+                    for (int i = 0; i < 13; ++i)
+                        out.detail_col_order[i] = order[i];
+                    applied_any = true;
+                }
+            }
+        }
+    }
+    return applied_any;
+}
+
+} // namespace core

@@ -1,0 +1,363 @@
+#pragma once
+
+#include <memory>
+#include <string>
+#include <vector>
+
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "../core/alerts.h"
+#include "../core/history.h"
+#include "../core/process_model.h"
+#include "../core/settings.h"
+#include "../platform/cleaner_bridge.h"
+#include "../platform/performance.h"
+#include "../platform/sampler.h"
+#include "../platform/services.h"
+#include "../platform/startup.h"
+#include "../platform/taskmgr_replace.h"
+#include "../platform/update.h"
+#include "../platform/users.h"
+#include "cleaner_view.h"
+#include "details_view.h"
+#include "dialogs.h"
+#include "gfx.h"
+#include "history_view.h"
+#include "performance_view.h"
+#include "processes_view.h"
+#include "services_view.h"
+#include "settings_view.h"
+#include "startup_view.h"
+#include "text.h"
+#include "theme.h"
+#include "tray.h"
+#include "ui_style.h"
+#include "users_view.h"
+#include "widgets.h"
+
+enum class ButtonKind { Neutral, Accent, Link, Danger, Ghost };
+
+// Service page actions passed to MainWindow::do_service_action().
+enum class ServiceAction { Start = 0, Stop = 1, Restart = 2, OpenConsole = 3 };
+
+class MainWindow {
+public:
+    // Runtime class name: distinct in DEV mode so a DEV instance can coexist
+    // with the installed app (single-instance lookup by class).
+    static const wchar_t* class_name();
+    static std::wstring window_title();
+    static constexpr UINT WM_APP_SHOW = WM_APP + 20;
+    static constexpr UINT WM_APP_QUIT = WM_APP + 21;
+    static constexpr UINT WM_APP_UPDATE = WM_APP + 22;
+
+    enum class UpdateUiState { Idle, Checking, Available, Downloading, Installing, UpToDate, Error };
+    struct UpdateMessage {
+        int kind = 0; // 1 = check finished, 2 = download/install finished
+        bool ok = false;
+        bool installing = false;
+        UpdateCheckResult info;
+        std::wstring error;
+    };
+
+    enum Page {
+        PageProcesses = 0,
+        PagePerformance,
+        PageHistory,
+        PageStartup,
+        PageUsers,
+        PageDetails,
+        PageServices,
+        PageCleaner,
+        PageSettings,
+        PageCount
+    };
+    enum FocusField { FocusNone = 0, FocusSearch };
+    enum TimerId {
+        TimerTick = 1,
+        TimerStatus = 2,
+        TimerTrayClick = 4
+    };
+    static constexpr UINT_PTR kTickMs = 250;
+
+    bool create(HINSTANCE instance, bool start_minimized, bool start_silent, std::wstring* error);
+    void destroy();
+    HWND hwnd() const { return hwnd_; }
+    void open_show(); // second-instance activation
+
+    int s(int logical) const { return MulDiv(logical, dpi_, 96); }
+    int scale(int logical) const { return s(logical); }
+
+    // Shared geometry (logical px, scaled by s()):
+    //   sidebar 204 wide; nav items start at y=84, pitch 40, height 36.
+    //   header: title (10..36) + subtitle (36..54); search + cleaner pill on
+    //   the right; content (page viewport) from y=64 to H-30; status strip 26.
+    struct Layout {
+        RECT sidebar{};
+        RECT content{};     // page viewport
+        RECT page_area{};   // alias of content
+        RECT title{};
+        RECT subtitle{};
+        RECT header{};
+        RECT search{};
+        RECT cleaner_pill{};
+        RECT footer{};      // status strip
+        bool search_visible = false;
+    };
+
+    // ---- window plumbing (main_window.cpp)
+    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+    LRESULT handle_message(UINT msg, WPARAM wparam, LPARAM lparam);
+    bool on_create(HINSTANCE instance);
+    void on_destroy();
+    void on_paint(HDC dc, const RECT* dirty = nullptr);
+    void on_size();
+    void on_dpi_changed(int new_dpi, const RECT* suggested);
+    void on_theme_changed();
+    void on_mouse_move(POINT pt);
+    bool on_setcursor(); // true when a page custom cursor (column resize) is active
+    void on_lbutton_down(POINT pt);
+    void on_lbutton_up(POINT pt);
+    void on_rbutton_up(POINT pt);
+    void on_mouse_wheel(int delta, POINT pt);
+    void on_mouse_leave();
+    void on_key_down(UINT vk);
+    void on_char(wchar_t ch);
+    void on_timer(UINT_PTR id);
+    void on_tray_event();
+    void show_tray_menu(POINT screen_pt);
+
+    void rebuild_fonts();
+    void update_icons();
+    void relayout();
+    void switch_page(int page);
+    void apply_theme_mode(int theme_mode);
+    void set_status(const std::wstring& text, bool sticky = false);
+    void load_settings();
+    void persist_settings();
+    void sample_now();
+    void publish_link_state();
+    void flush_history();
+    RECT nav_item_rect(int index) const;
+    bool page_uses_search(int page) const;
+    std::wstring cleaner_pill_label() const;
+    void draw_frame(Canvas& c);
+    void draw_sidebar(Canvas& c);
+    void draw_header(Canvas& c);
+    void draw_status_strip(Canvas& c);
+
+    // ---- generic painters used by all page views
+    void paint_btn(Canvas& c, RECT r, const std::wstring& label, ButtonKind kind, bool hovered,
+                   bool disabled = false);
+    void paint_check(Canvas& c, RECT box, bool checked, bool tri_mid = false, bool disabled = false,
+                     bool hovered = false);
+    void paint_check_row(Canvas& c, RECT row, RECT box, const std::wstring& label, bool checked,
+                         bool disabled = false);
+    int badge_width(Canvas& c, const std::wstring& text) const;
+    void paint_badge(Canvas& c, int right_x, int mid_y, const std::wstring& text, COLORREF fg, COLORREF bg,
+                     int* left_out = nullptr);
+    void paint_segmented(Canvas& c, const std::vector<RECT>& pills, const std::vector<std::wstring>& labels,
+                         int active_idx, POINT mouse_pt);
+    void paint_empty(Canvas& c, RECT area, const std::wstring& title, const std::wstring& hint);
+    void paint_stepper(Canvas& c, RECT minus_r, RECT val_r, RECT plus_r, const std::wstring& value,
+                       POINT mouse_pt, bool enabled = true);
+    void paint_card(Canvas& c, RECT r, bool hovered = false);
+    // Phase-1 placeholder: card filling the page viewport with title + hint.
+    void paint_page_stub(Canvas& c, const std::wstring& title, const std::wstring& hint);
+
+    // ---- page accessors (stable contract for every view)
+    const core::Snapshot& snapshot() const { return snapshot_; }
+    const platform::PerformanceData& perf() const { return perf_data_; }
+    const std::vector<platform::ServiceEntry>& services() const { return services_; }
+    const std::vector<StartupEntry>& startup_entries() const { return startup_; }
+    const std::vector<UserSession>& user_sessions() const { return user_sessions_; }
+    const std::vector<core::HistoryEntry>& history_entries() const { return history_; }
+    const CleanerInfo& cleaner() const { return cleaner_; }
+    const TaskMgrReplaceInfo& taskmgr_replace() const { return taskmgr_replace_; }
+    core::Settings& settings() { return settings_; }
+    const core::Settings& settings() const { return settings_; }
+    const std::wstring& search_text() const { return search_edit_.text; }
+    Theme& theme() { return theme_; }
+    const Theme& theme() const { return theme_; }
+    const UiFonts& fonts() const { return fonts_; }
+    int dpi() const { return dpi_; }
+    const Layout& layout() const { return lt_; }
+    int current_page() const { return page_; }
+    std::vector<core::Alert> active_alerts() const { return alerts_.active(); }
+    bool mouse_over(RECT r) const { return rect_contains(r, mouse_); }
+    POINT mouse_pos() const { return mouse_; }
+
+    // ---- action wrappers (confirmations via themed dialog_*; platform calls)
+    void do_end_task(uint32_t pid, const std::wstring& name, bool tree);
+    void do_efficiency(uint32_t pid, bool enable);
+    void do_suspend(uint32_t pid, bool suspend);
+    void do_priority(uint32_t pid, uint32_t cls);
+    void do_dump(uint32_t pid);
+    void do_open_location(const std::wstring& path);
+    void do_properties(const std::wstring& path);
+    void do_run_task();
+    void do_service_action(const std::wstring& name, ServiceAction act);
+    void do_startup_toggle(const StartupEntry& entry, bool enable);
+    void do_cleaner_open();
+    void do_cleaner_boost();
+    void do_cleaner_analyze();
+    void do_cleaner_show();
+    void do_taskmgr_replace(bool enable);
+    void refresh_taskmgr_replace();
+    void refresh_services();
+    void refresh_startup();
+    void refresh_users();
+    void refresh_cleaner();
+    void delete_history();
+
+    // ---- processes page (processes_view.cpp)
+    void paint_processes(Canvas& c);
+    bool mouse_processes_down(POINT pt, bool right_button);
+    bool mouse_processes_up(POINT pt);
+    bool mouse_processes_move(POINT pt);
+    bool wheel_processes(int delta, POINT pt);
+    bool key_processes_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- performance page (performance_view.cpp)
+    void paint_performance(Canvas& c);
+    bool mouse_performance_down(POINT pt, bool right_button);
+    bool mouse_performance_up(POINT pt);
+    bool mouse_performance_move(POINT pt);
+    bool wheel_performance(int delta, POINT pt);
+    bool key_performance_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- app history page (history_view.cpp)
+    void paint_history(Canvas& c);
+    bool mouse_history_down(POINT pt, bool right_button);
+    bool mouse_history_up(POINT pt);
+    bool mouse_history_move(POINT pt);
+    bool wheel_history(int delta, POINT pt);
+    bool key_history_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- startup page (startup_view.cpp)
+    void paint_startup(Canvas& c);
+    bool mouse_startup_down(POINT pt, bool right_button);
+    bool mouse_startup_up(POINT pt);
+    bool mouse_startup_move(POINT pt);
+    bool wheel_startup(int delta, POINT pt);
+    bool key_startup_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- users page (users_view.cpp)
+    void paint_users(Canvas& c);
+    bool mouse_users_down(POINT pt, bool right_button);
+    bool mouse_users_up(POINT pt);
+    bool mouse_users_move(POINT pt);
+    bool wheel_users(int delta, POINT pt);
+    bool key_users_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- details page (details_view.cpp)
+    void paint_details(Canvas& c);
+    bool mouse_details_down(POINT pt, bool right_button);
+    bool mouse_details_up(POINT pt);
+    bool mouse_details_move(POINT pt);
+    bool wheel_details(int delta, POINT pt);
+    bool key_details_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- services page (services_view.cpp)
+    void paint_services(Canvas& c);
+    bool mouse_services_down(POINT pt, bool right_button);
+    bool mouse_services_up(POINT pt);
+    bool mouse_services_move(POINT pt);
+    bool wheel_services(int delta, POINT pt);
+    bool key_services_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- cleaner page (cleaner_view.cpp)
+    void paint_cleaner(Canvas& c);
+    bool mouse_cleaner_down(POINT pt, bool right_button);
+    bool mouse_cleaner_up(POINT pt);
+    bool mouse_cleaner_move(POINT pt);
+    bool wheel_cleaner(int delta, POINT pt);
+    bool key_cleaner_down(UINT vk, bool ctrl, bool shift);
+
+    // ---- settings page (settings_view.cpp)
+    void paint_settings(Canvas& c);
+    bool mouse_settings_down(POINT pt, bool right_button);
+    bool mouse_settings_up(POINT pt);
+    bool mouse_settings_move(POINT pt);
+    bool wheel_settings(int delta, POINT pt);
+    bool key_settings_down(UINT vk, bool ctrl, bool shift);
+    void settings_update_action();
+    void settings_start_update_check();
+    void settings_start_update_install();
+    void settings_apply_update_check(bool ok, const UpdateCheckResult& info, const std::wstring& error);
+    void settings_apply_update_install(bool ok, const std::wstring& error);
+    void settings_on_update_message(std::unique_ptr<UpdateMessage> msg);
+
+private:
+    // ---- data
+    HINSTANCE instance_ = nullptr;
+    HWND hwnd_ = nullptr;
+    Tray tray_;
+    HICON icon_big_ = nullptr;
+    HICON icon_small_ = nullptr;
+    HICON icon_sidebar_ = nullptr; // exact pixel size for the sidebar wordmark
+    bool tray_added_ = false;
+    POINT tray_click_pt_{ 0, 0 };
+    DWORD last_tray_dblclick_tick_ = 0;
+    Theme theme_;
+    UiFonts fonts_;
+    int dpi_ = 96;
+    int client_w_ = 0;
+    int client_h_ = 0;
+    bool start_minimized_ = false;
+    bool silent_ = false; // --silent startup: no window, no tray until open_show
+    bool created_ = false;
+    bool closing_ = false;
+    std::wstring create_error_;
+    POINT mouse_{ -100000, -100000 };
+    bool mouse_tracking_ = false;
+    Layout lt_;
+    std::wstring status_;
+    bool status_sticky_ = false;
+    int page_ = PageProcesses;
+    int nav_hover_ = -1;
+    int focus_ = FocusNone;
+    bool caret_on_ = true;
+    TextEdit search_edit_;
+
+    // sampled state
+    core::Settings settings_;
+    platform::ProcessSampler processes_;
+    platform::PerformanceSampler perf_;
+    core::Snapshot snapshot_;
+    platform::PerformanceData perf_data_;
+    std::vector<platform::ServiceEntry> services_;
+    std::vector<StartupEntry> startup_;
+    std::vector<UserSession> user_sessions_;
+    std::vector<core::HistoryEntry> history_;
+    CleanerInfo cleaner_;
+    TaskMgrReplaceInfo taskmgr_replace_;
+    core::AlertTracker alerts_;
+    bool history_dirty_ = false;
+    bool sampled_once_ = false;
+    bool link_ready_ = false;
+    ULONGLONG last_tick_ms_ = 0;
+    ULONGLONG last_refresh_ms_ = 0;
+    ULONGLONG last_history_flush_ms_ = 0;
+    ULONGLONG last_link_publish_ms_ = 0;
+    ULONGLONG last_cleaner_refresh_ms_ = 0;
+
+    // page state (each page owns its struct in its own view header)
+    ProcessesViewState processes_view_;
+    PerformanceViewState performance_view_;
+    HistoryViewState history_view_;
+    StartupViewState startup_view_;
+    UsersViewState users_view_;
+    DetailsViewState details_view_;
+    ServicesViewState services_view_;
+    CleanerViewState cleaner_view_;
+    SettingsViewState settings_view_;
+
+    // in-app update state
+    UpdateUiState update_state_ = UpdateUiState::Idle;
+    std::wstring update_status_;
+    UpdateCheckResult update_info_;
+};

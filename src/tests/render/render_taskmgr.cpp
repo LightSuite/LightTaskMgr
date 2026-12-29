@@ -1,0 +1,2203 @@
+// Windowless PNG render + flow harness (tests executable only, built as
+// build\LightTaskMgr-render.exe by scripts\build-incremental.ps1).
+//
+// Paints the real UI code with fake in-memory state into PNG files. No window
+// is created for any screen and no real process, service, startup entry or
+// user session is enumerated: every platform call the UI makes is rewritten to
+// a hermetic fake below (dialogs, storage paths, process actions, services,
+// startup, users, cleaner bridge) and the sampler/performance data is injected
+// directly into the MainWindow. Theme is forced to light/dark explicitly so
+// renders are deterministic.
+//
+// Conventions match LightCleaner: `--render <dir> [screen|all]` (default lean
+// light-96, `all` = light/dark x 96/144), `--flows <dir> [flow|all]`, internal
+// `--render-one` per-variant self re-exec, RENDER_DONE written=<n> failures=<n>,
+// FLOWS_DONE failures=<n> steps=<n>; exit code non-zero when failures > 0.
+#define LIGHTTASKMGR_HARNESS 1
+#include <windows.h>
+#include <objbase.h>
+#include <gdiplus.h>
+
+// Dialog + clipboard implementation stays compiled under private names; the
+// harness supplies scripted dialog_message/dialog_prompt/clipboard below.
+#define dialog_message render_real_dialog_message
+#define dialog_prompt render_real_dialog_prompt
+#define clipboard_get_text render_real_clipboard_get_text
+#define clipboard_set_text render_real_clipboard_set_text
+
+// Pre-include STL headers so `#define private public` does not break them.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+// Expose private members for state assertions and fake injection (test exe only).
+#define private public
+#define protected public
+#include "../../ui/dialogs.cpp"
+#undef protected
+#undef private
+#undef dialog_message
+#undef dialog_prompt
+#undef clipboard_get_text
+#undef clipboard_set_text
+
+// Public dialog/clipboard names used by the UI translation units below.
+int dialog_message(HWND owner, const Theme& theme, int dpi, const std::wstring& title,
+                   const std::wstring& message, const std::vector<std::wstring>& buttons,
+                   int danger_button = -1, int primary_button = -1);
+bool dialog_prompt(HWND owner, const Theme& theme, int dpi, const std::wstring& title,
+                   const std::wstring& label, const std::wstring& initial, std::wstring& out,
+                   const std::wstring& ok_label = L"OK");
+std::wstring clipboard_get_text();
+void clipboard_set_text(const std::wstring& text);
+
+// Platform boundary fakes: the UI translation units below are unity-included,
+// so these macros rewrite their declarations/calls to the hermetic fakes
+// defined after the includes. The real platform stubs stay linked for TUs not
+// compiled into this file.
+#define config_path fake_config_path
+#define history_path fake_history_path
+#define captures_dir fake_captures_dir
+#define read_text_file fake_read_text_file
+#define write_text_file_atomic fake_write_text_file_atomic
+#define action_is_protected fake_action_is_protected
+#define action_terminate fake_action_terminate
+#define action_suspend fake_action_suspend
+#define action_set_priority fake_action_set_priority
+#define action_set_efficiency fake_action_set_efficiency
+#define action_create_dump fake_action_create_dump
+#define action_open_location fake_action_open_location
+#define action_open_properties fake_action_open_properties
+#define action_run_task fake_action_run_task
+#define action_analyze_wait_chain fake_action_analyze_wait_chain
+#define enumerate_services fake_enumerate_services
+#define service_start fake_service_start
+#define service_stop fake_service_stop
+#define service_restart fake_service_restart
+#define open_services_console fake_open_services_console
+#define enumerate_startup_entries fake_enumerate_startup_entries
+#define startup_set_enabled fake_startup_set_enabled
+#define startup_open_location fake_startup_open_location
+#define startup_resolve_command_path fake_startup_resolve_command_path
+#define enumerate_user_sessions fake_enumerate_user_sessions
+#define cleaner_detect fake_cleaner_detect
+#define cleaner_open fake_cleaner_open
+#define cleaner_boost fake_cleaner_boost
+#define cleaner_analyze fake_cleaner_analyze
+#define cleaner_show fake_cleaner_show
+#define taskmgr_replace_query fake_taskmgr_replace_query
+#define taskmgr_replace_enable fake_taskmgr_replace_enable
+#define taskmgr_replace_disable fake_taskmgr_replace_disable
+
+#define private public
+#define protected public
+#include "../../ui/main_window.cpp"
+#include "../../ui/processes_view.cpp"
+#include "../../ui/performance_view.cpp"
+#include "../../ui/history_view.cpp"
+#include "../../ui/startup_view.cpp"
+#include "../../ui/users_view.cpp"
+#include "../../ui/details_view.cpp"
+#include "../../ui/services_view.cpp"
+#include "../../ui/cleaner_view.cpp"
+#include "../../ui/settings_view.cpp"
+#undef protected
+#undef private
+
+#undef config_path
+#undef history_path
+#undef captures_dir
+#undef read_text_file
+#undef write_text_file_atomic
+#undef action_is_protected
+#undef action_terminate
+#undef action_suspend
+#undef action_set_priority
+#undef action_set_efficiency
+#undef action_create_dump
+#undef action_open_location
+#undef action_open_properties
+#undef action_run_task
+#undef action_analyze_wait_chain
+#undef enumerate_services
+#undef service_start
+#undef service_stop
+#undef service_restart
+#undef open_services_console
+#undef enumerate_startup_entries
+#undef startup_set_enabled
+#undef startup_open_location
+#undef startup_resolve_command_path
+#undef enumerate_user_sessions
+#undef cleaner_detect
+#undef cleaner_open
+#undef cleaner_boost
+#undef cleaner_analyze
+#undef cleaner_show
+#undef taskmgr_replace_query
+#undef taskmgr_replace_enable
+#undef taskmgr_replace_disable
+
+// Include the platform/core headers again under their real names (their
+// include guards were set above with the fakes; declarations unchanged).
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+// ------------------------------------------------- hermetic test-side fakes
+
+struct FakeDialogCall {
+    std::wstring title;
+    std::wstring message;
+    std::vector<std::wstring> buttons;
+};
+struct FakePromptAnswer {
+    bool ok = false;
+    std::wstring text;
+};
+
+struct HarnessFakes {
+    std::wstring config_text;
+    std::vector<std::wstring> written_paths;
+    int writes = 0;
+    std::vector<FakeDialogCall> dialogs;
+    std::vector<int> dialog_answers;
+    std::vector<FakePromptAnswer> prompt_answers;
+    std::wstring clipboard;
+    // platform data injected through the bridge fakes
+    CleanerInfo cleaner;
+    std::vector<platform::ServiceEntry> services;
+    std::vector<StartupEntry> startup;
+    std::vector<UserSession> users;
+    // action log
+    std::vector<std::wstring> action_log;
+    bool action_ok = true;
+    int cleaner_open_calls = 0;
+    int cleaner_boost_calls = 0;
+    int cleaner_analyze_calls = 0;
+    int cleaner_show_calls = 0;
+    int open_services_console_calls = 0;
+    TaskMgrReplaceInfo taskmgr_replace;
+    int taskmgr_replace_enable_calls = 0;
+    int taskmgr_replace_disable_calls = 0;
+    // in-app update fakes
+    std::wstring update_latest_version;
+    bool update_available = false;
+    std::wstring update_error;
+    int update_check_calls = 0;
+    int update_download_calls = 0;
+    int update_install_calls = 0;
+};
+HarnessFakes g_fx;
+
+int dialog_message(HWND owner, const Theme& theme, int dpi, const std::wstring& title,
+                   const std::wstring& message, const std::vector<std::wstring>& buttons,
+                   int danger_button, int primary_button)
+{
+    (void)owner;
+    (void)theme;
+    (void)dpi;
+    (void)danger_button;
+    (void)primary_button;
+    g_fx.dialogs.push_back(FakeDialogCall{ title, message, buttons });
+    if (!g_fx.dialog_answers.empty()) {
+        const int r = g_fx.dialog_answers.front();
+        g_fx.dialog_answers.erase(g_fx.dialog_answers.begin());
+        return r;
+    }
+    return std::max(0, static_cast<int>(buttons.size()) - 1); // Cancel (last)
+}
+
+bool dialog_prompt(HWND owner, const Theme& theme, int dpi, const std::wstring& title,
+                   const std::wstring& label, const std::wstring& initial, std::wstring& out,
+                   const std::wstring& ok_label)
+{
+    (void)owner;
+    (void)theme;
+    (void)dpi;
+    (void)label;
+    (void)ok_label;
+    g_fx.dialogs.push_back(FakeDialogCall{ title, initial, {} });
+    if (!g_fx.prompt_answers.empty()) {
+        const FakePromptAnswer a = g_fx.prompt_answers.front();
+        g_fx.prompt_answers.erase(g_fx.prompt_answers.begin());
+        if (a.ok && !a.text.empty()) {
+            out = a.text;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring clipboard_get_text() { return g_fx.clipboard; }
+void clipboard_set_text(const std::wstring& text) { g_fx.clipboard = text; }
+
+// storage fakes (captured at compile time with the injected fake paths)
+std::wstring fake_config_path() { return L"C:\\FakeUsers\\Tester\\AppData\\Roaming\\LightTaskMgr\\config.ini"; }
+std::wstring fake_history_path() { return L"C:\\FakeUsers\\Tester\\AppData\\Roaming\\LightTaskMgr\\history.ini"; }
+std::wstring fake_captures_dir() { return L"C:\\FakeUsers\\Tester\\AppData\\Roaming\\LightTaskMgr\\captures"; }
+bool fake_read_text_file(const std::wstring& path, std::wstring& out)
+{
+    (void)path;
+    out = g_fx.config_text;
+    return !g_fx.config_text.empty();
+}
+bool fake_write_text_file_atomic(const std::wstring& path, const std::wstring& text)
+{
+    g_fx.written_paths.push_back(path);
+    ++g_fx.writes;
+    if (path.find(L"config.ini") != std::wstring::npos)
+        g_fx.config_text = text;
+    return true;
+}
+
+// process action fakes
+static ActionResult fake_action(const wchar_t* label, const std::wstring& detail)
+{
+    g_fx.action_log.push_back(std::wstring(label) + L":" + detail);
+    ActionResult r;
+    r.ok = g_fx.action_ok;
+    r.message = g_fx.action_ok ? std::wstring() : std::wstring(L"fake action failed");
+    return r;
+}
+bool fake_action_is_protected(uint32_t pid, const std::wstring& name)
+{
+    (void)name;
+    return pid == 0 || pid == 4;
+}
+ActionResult fake_action_terminate(uint32_t pid, bool tree)
+{
+    return fake_action(tree ? L"terminate_tree" : L"terminate", std::to_wstring(pid));
+}
+ActionResult fake_action_suspend(uint32_t pid, bool suspend)
+{
+    return fake_action(suspend ? L"suspend" : L"resume", std::to_wstring(pid));
+}
+ActionResult fake_action_set_priority(uint32_t pid, uint32_t priority_class)
+{
+    return fake_action(L"priority", std::to_wstring(pid) + L":" + std::to_wstring(priority_class));
+}
+ActionResult fake_action_set_efficiency(uint32_t pid, bool enable)
+{
+    return fake_action(enable ? L"efficiency_on" : L"efficiency_off", std::to_wstring(pid));
+}
+ActionResult fake_action_create_dump(uint32_t pid, const std::wstring& out_path)
+{
+    return fake_action(L"dump", std::to_wstring(pid) + L":" + out_path);
+}
+ActionResult fake_action_open_location(const std::wstring& path) { return fake_action(L"open_location", path); }
+ActionResult fake_action_open_properties(const std::wstring& path) { return fake_action(L"properties", path); }
+ActionResult fake_action_run_task(const std::wstring& command, bool elevate)
+{
+    return fake_action(elevate ? L"run_task_elevated" : L"run_task", command);
+}
+ActionResult fake_action_analyze_wait_chain(uint32_t pid) { return fake_action(L"wait_chain", std::to_wstring(pid)); }
+
+// services fakes
+namespace platform {
+std::vector<ServiceEntry> fake_enumerate_services() { return g_fx.services; }
+ActionResult fake_service_start(const std::wstring& name) { return fake_action(L"service_start", name); }
+ActionResult fake_service_stop(const std::wstring& name) { return fake_action(L"service_stop", name); }
+ActionResult fake_service_restart(const std::wstring& name) { return fake_action(L"service_restart", name); }
+void fake_open_services_console()
+{
+    ++g_fx.open_services_console_calls;
+    g_fx.action_log.push_back(L"open_services_console");
+}
+} // namespace platform
+
+// startup fakes
+std::vector<StartupEntry> fake_enumerate_startup_entries() { return g_fx.startup; }
+ActionResult fake_startup_set_enabled(const StartupEntry& entry, bool enable)
+{
+    return fake_action(enable ? L"startup_enable" : L"startup_disable", entry.name);
+}
+ActionResult fake_startup_open_location(const StartupEntry& entry) { return fake_action(L"startup_location", entry.name); }
+std::wstring fake_startup_resolve_command_path(const std::wstring& command) { return command; }
+
+// users fake
+std::vector<UserSession> fake_enumerate_user_sessions(const core::Snapshot& snapshot)
+{
+    (void)snapshot;
+    return g_fx.users;
+}
+
+// cleaner bridge fakes
+CleanerInfo fake_cleaner_detect() { return g_fx.cleaner; }
+ActionResult fake_cleaner_open() { ++g_fx.cleaner_open_calls; return fake_action(L"cleaner_open", L""); }
+ActionResult fake_cleaner_boost() { ++g_fx.cleaner_boost_calls; return fake_action(L"cleaner_boost", L""); }
+ActionResult fake_cleaner_analyze() { ++g_fx.cleaner_analyze_calls; return fake_action(L"cleaner_analyze", L""); }
+ActionResult fake_cleaner_show() { ++g_fx.cleaner_show_calls; return fake_action(L"cleaner_show", L""); }
+
+// In-app update fakes (synchronous, no network/installer).
+bool harness_update_check_latest(const std::wstring& current_version, UpdateCheckResult& out)
+{
+    ++g_fx.update_check_calls;
+    g_fx.action_log.push_back(L"update_check:" + current_version);
+    out = UpdateCheckResult{};
+    out.current_version = current_version;
+    if (!g_fx.update_error.empty()) {
+        out.error = g_fx.update_error;
+        return false;
+    }
+    out.ok = true;
+    out.latest_version = g_fx.update_latest_version.empty() ? std::wstring(L"v1.1.0") : g_fx.update_latest_version;
+    out.update_available = g_fx.update_available;
+    out.asset_name = L"LightTaskMgr-" + out.latest_version + L"-win64-setup.exe";
+    out.setup_url = L"https://github.com/LightSuite/LightTaskMgr/releases/download/" + out.latest_version + L"/" +
+                    out.asset_name;
+    out.checksum_url = out.setup_url + L".sha256";
+    out.release_url = L"https://github.com/LightSuite/LightTaskMgr/releases/tag/" + out.latest_version;
+    return true;
+}
+
+bool harness_update_download_verified(const UpdateCheckResult& info, std::wstring& out_setup_path,
+                                      std::wstring& error)
+{
+    ++g_fx.update_download_calls;
+    g_fx.action_log.push_back(L"update_download:" + info.asset_name);
+    error.clear();
+    out_setup_path.clear();
+    if (!g_fx.update_error.empty()) {
+        error = g_fx.update_error;
+        return false;
+    }
+    out_setup_path = L"C:\\FakeUsers\\Tester\\AppData\\Roaming\\LightTaskMgr\\updates\\" + info.asset_name;
+    return true;
+}
+
+bool harness_update_launch_installer(const std::wstring& setup_path, std::wstring& error)
+{
+    ++g_fx.update_install_calls;
+    g_fx.action_log.push_back(L"update_install:" + setup_path);
+    error.clear();
+    if (!g_fx.update_error.empty()) {
+        error = g_fx.update_error;
+        return false;
+    }
+    return true;
+}
+
+// Windows Task Manager IFEO redirect fakes (mutable in-memory state only).
+TaskMgrReplaceInfo fake_taskmgr_replace_query(const std::wstring& our_exe)
+{
+    (void)our_exe;
+    return g_fx.taskmgr_replace;
+}
+ActionResult fake_taskmgr_replace_enable(const std::wstring& our_exe)
+{
+    ++g_fx.taskmgr_replace_enable_calls;
+    ActionResult r;
+    if (g_fx.taskmgr_replace.state == TaskMgrReplaceState::Conflict) {
+        r.message = g_fx.taskmgr_replace.detail.empty() ? L"Another app owns the Task Manager entry."
+                                                        : g_fx.taskmgr_replace.detail;
+        return r;
+    }
+    g_fx.taskmgr_replace.state = TaskMgrReplaceState::Enabled;
+    g_fx.taskmgr_replace.debugger_value = L"\"" + our_exe + L"\" --task-manager";
+    g_fx.taskmgr_replace.detail = L"Task Manager opens LightTaskMgr.";
+    r.ok = true;
+    r.message = L"Task Manager opens LightTaskMgr.";
+    return r;
+}
+ActionResult fake_taskmgr_replace_disable(const std::wstring& our_exe)
+{
+    (void)our_exe;
+    ++g_fx.taskmgr_replace_disable_calls;
+    ActionResult r;
+    g_fx.taskmgr_replace.state = TaskMgrReplaceState::Disabled;
+    g_fx.taskmgr_replace.debugger_value.clear();
+    g_fx.taskmgr_replace.detail.clear();
+    r.ok = true;
+    r.message = L"Task Manager still opens Windows Task Manager.";
+    return r;
+}
+
+// ------------------------------------------------------------- fake data
+
+namespace {
+
+int scale_px(int logical, int dpi) { return MulDiv(logical, dpi, 96); }
+
+constexpr uint64_t kMB = 1024ULL * 1024ULL;
+constexpr uint64_t kGB = 1024ULL * kMB;
+
+core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* name, const wchar_t* display,
+                            const wchar_t* path, const wchar_t* company, const wchar_t* user,
+                            uint64_t mem_mb, double cpu, uint64_t disk_bps, bool net_known,
+                            uint64_t net_bps, double gpu, uint32_t threads, uint32_t handles,
+                            uint32_t session, uint32_t priority, uint32_t flags,
+                            core::ProcessCategory cat)
+{
+    core::ProcessInfo p;
+    p.pid = pid;
+    p.ppid = ppid;
+    p.name = name;
+    p.display_name = display;
+    p.path = path;
+    p.description = display;
+    p.company = company;
+    p.user = user;
+    p.cmdline = std::wstring(L"\"") + path + L"\"";
+    p.working_set = mem_mb * kMB;
+    p.private_bytes = (mem_mb * 3 / 4) * kMB;
+    p.cpu_percent = cpu;
+    p.cpu_time_100ns = (static_cast<uint64_t>(pid) * 1234567ULL) + 42000000ULL;
+    p.disk_read_bps = disk_bps;
+    p.disk_write_bps = disk_bps / 2;
+    p.net_known = net_known;
+    p.net_sent_bps = net_bps / 4;
+    p.net_recv_bps = net_bps - net_bps / 4;
+    p.gpu_percent = gpu;
+    p.threads = threads;
+    p.handles = handles;
+    p.session = session;
+    p.priority_class = priority;
+    p.start_time_ms = 1798400000000ULL + pid * 1000ULL;
+    p.flags = flags;
+    p.category = cat;
+    return p;
+}
+
+core::AppGroup make_group(const wchar_t* name, const wchar_t* display, const wchar_t* publisher,
+                          core::ProcessCategory cat, std::vector<uint32_t> pids, uint32_t main_pid,
+                          double cpu, uint64_t mem_mb, uint64_t disk_bps, uint64_t net_bps, bool net_known,
+                          double gpu, uint32_t status_flags)
+{
+    core::AppGroup g;
+    g.name = name;
+    g.display_name = display;
+    g.publisher = publisher;
+    g.category = cat;
+    g.pids = std::move(pids);
+    g.expanded = false;
+    g.main_pid = main_pid;
+    g.status_flags = status_flags;
+    g.aggregate.cpu_percent = cpu;
+    g.aggregate.mem_bytes = mem_mb * kMB;
+    g.aggregate.disk_read_bps = disk_bps;
+    g.aggregate.disk_write_bps = disk_bps / 2;
+    g.aggregate.net_sent_bps = net_bps / 4;
+    g.aggregate.net_recv_bps = net_bps - net_bps / 4;
+    g.aggregate.gpu_percent = gpu;
+    g.aggregate.process_count = static_cast<uint32_t>(g.pids.size());
+    g.aggregate.thread_count = 20u * g.aggregate.process_count;
+    g.aggregate.handle_count = 300u * g.aggregate.process_count;
+    (void)net_known;
+    return g;
+}
+
+// Single-process group mirroring what core::rebuild_groups emits for a
+// Windows/Background process (real engine lists them individually).
+core::AppGroup make_proc_group(const core::ProcessInfo& p, const std::wstring& name)
+{
+    core::AppGroup g;
+    g.name = name;
+    g.display_name = p.display_name.empty() ? (p.name.empty() ? name : p.name) : p.display_name;
+    g.publisher = p.company;
+    g.category = p.category;
+    g.pids = { p.pid };
+    g.main_pid = p.pid;
+    g.status_flags = p.flags;
+    g.aggregate.cpu_percent = p.cpu_percent;
+    g.aggregate.mem_bytes = p.working_set;
+    g.aggregate.disk_read_bps = p.disk_read_bps;
+    g.aggregate.disk_write_bps = p.disk_write_bps;
+    g.aggregate.net_sent_bps = p.net_sent_bps;
+    g.aggregate.net_recv_bps = p.net_recv_bps;
+    g.aggregate.gpu_percent = p.gpu_percent;
+    g.aggregate.process_count = 1;
+    g.aggregate.thread_count = p.threads;
+    g.aggregate.handle_count = p.handles;
+    return g;
+}
+
+core::Snapshot make_fake_snapshot()
+{
+    using core::ProcessCategory;
+    using core::ProcessFlags;
+    core::Snapshot s;
+    s.timestamp_ms = 1798400000000ULL;
+    const wchar_t* sys = L"NT AUTHORITY\\SYSTEM";
+    const uint32_t kNormal = 0x00000020;
+    const uint32_t kBelowNormal = 0x00004000;
+
+    // Apps (user-facing, grouped)
+    s.processes.push_back(make_proc(4100, 3000, L"msedge.exe", L"Microsoft Edge",
+                                    L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 420, 6.2, 120000, true,
+                                    1800000, 3.1, 42, 2800, 1, kNormal, 0, ProcessCategory::App));
+    s.processes.push_back(make_proc(4120, 4100, L"msedge.exe", L"Microsoft Edge",
+                                    L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 180, 2.1, 40000, true,
+                                    600000, 0.9, 24, 1400, 1, kBelowNormal, ProcessFlags::Efficient,
+                                    ProcessCategory::App));
+    s.processes.push_back(make_proc(5200, 3000, L"Spotify.exe", L"Spotify",
+                                    L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe",
+                                    L"Spotify AB", L"DESKTOP-7F3K\\Daniel", 310, 3.4, 60000, true, 3000000, 1.6,
+                                    36, 1200, 1, kNormal, 0, ProcessCategory::App));
+    s.processes.push_back(make_proc(6100, 3000, L"Discord.exe", L"Discord",
+                                    L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe",
+                                    L"Discord Inc.", L"DESKTOP-7F3K\\Daniel", 280, 5.1, 90000, true, 2200000,
+                                    4.2, 31, 980, 1, kNormal, 0, ProcessCategory::App));
+    s.processes.push_back(make_proc(7000, 3000, L"LightMusic.exe", L"LightMusic",
+                                    L"C:\\Program Files\\LightMusic\\LightMusic.exe", L"LightSuite",
+                                    L"DESKTOP-7F3K\\Daniel", 120, 1.2, 20000, false, 0, 0.4, 14, 420, 1,
+                                    kNormal, 0, ProcessCategory::App));
+    s.processes.push_back(make_proc(8000, 3000, L"LightTaskMgr.exe", L"LightTaskMgr",
+                                    L"C:\\Program Files\\LightTaskMgr\\LightTaskMgr.exe", L"LightSuite",
+                                    L"DESKTOP-7F3K\\Daniel", 64, 0.6, 8000, false, 0, 0.2, 11, 380, 1,
+                                    kNormal, ProcessFlags::Elevated, ProcessCategory::App));
+    s.processes.push_back(make_proc(3000, 900, L"explorer.exe", L"Windows Explorer",
+                                    L"C:\\Windows\\explorer.exe", L"Microsoft Corporation",
+                                    L"DESKTOP-7F3K\\Daniel", 95, 0.8, 12000, false, 0, 0.5, 58, 2100, 1,
+                                    kNormal, 0, ProcessCategory::App));
+    s.processes.push_back(make_proc(9100, 3000, L"Code.exe", L"Visual Studio Code",
+                                    L"C:\\Users\\Tester\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe",
+                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 520, 2.4, 30000, false,
+                                    0, 1.8, 48, 1600, 1, kNormal, 0, ProcessCategory::App));
+
+    // Background processes
+    s.processes.push_back(make_proc(2000, 900, L"RuntimeBroker.exe", L"Runtime Broker",
+                                    L"C:\\Windows\\System32\\RuntimeBroker.exe", L"Microsoft Corporation",
+                                    L"DESKTOP-7F3K\\Daniel", 42, 0.3, 4000, false, 0, 0.1, 12, 360, 1,
+                                    kNormal, 0, ProcessCategory::Background));
+    s.processes.push_back(make_proc(2100, 900, L"SearchIndexer.exe", L"Windows Search",
+                                    L"C:\\Windows\\System32\\SearchIndexer.exe", L"Microsoft Corporation",
+                                    L"NT AUTHORITY\\SYSTEM", 88, 0.5, 20000, false, 0, 0.0, 28, 720, 0,
+                                    kBelowNormal, ProcessFlags::Efficient, ProcessCategory::Background));
+    s.processes.push_back(make_proc(2200, 3000, L"OneDrive.exe", L"Microsoft OneDrive",
+                                    L"C:\\Users\\Tester\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe",
+                                    L"Microsoft Corporation", L"DESKTOP-7F3K\\Daniel", 110, 0.4, 6000, true,
+                                    120000, 0.0, 22, 640, 1, kNormal, 0, ProcessCategory::Background));
+    s.processes.push_back(make_proc(2300, 3000, L"steam.exe", L"Steam",
+                                    L"C:\\Program Files (x86)\\Steam\\steam.exe", L"Valve Corporation",
+                                    L"DESKTOP-7F3K\\Daniel", 150, 0.2, 4000, true, 80000, 0.2, 24, 540, 1,
+                                    kNormal, ProcessFlags::Efficient, ProcessCategory::Background));
+
+    // Windows processes
+    s.processes.push_back(make_proc(4, 0, L"System", L"System", L"", L"Microsoft Corporation", sys, 0, 0.1, 0,
+                                    false, 0, 0.0, 180, 0, 0, kNormal, ProcessFlags::Protected,
+                                    ProcessCategory::Windows));
+    s.processes.push_back(make_proc(120, 4, L"Registry", L"Registry", L"", L"Microsoft Corporation", sys, 0,
+                                    0.0, 0, false, 0, 0.0, 4, 0, 0, kNormal, ProcessFlags::Protected,
+                                    ProcessCategory::Windows));
+    s.processes.push_back(make_proc(500, 4, L"wininit.exe", L"Windows Start-Up Application", L"",
+                                    L"Microsoft Corporation", sys, 4, 0.0, 0, false, 0, 0.0, 3, 180, 0,
+                                    kNormal, ProcessFlags::Protected, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(600, 500, L"csrss.exe", L"Client Server Runtime Process", L"",
+                                    L"Microsoft Corporation", sys, 8, 0.1, 0, false, 0, 0.0, 14, 460, 0,
+                                    kNormal, ProcessFlags::Protected, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(640, 500, L"services.exe", L"Services and Controller app", L"",
+                                    L"Microsoft Corporation", sys, 12, 0.0, 0, false, 0, 0.0, 9, 420, 0,
+                                    kNormal, ProcessFlags::Protected, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(700, 640, L"lsass.exe", L"Local Security Authority Process", L"",
+                                    L"Microsoft Corporation", sys, 18, 0.1, 0, false, 0, 0.0, 16, 980, 0,
+                                    kNormal, ProcessFlags::Protected, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(760, 500, L"fontdrvhost.exe", L"User-mode Font Driver Host", L"",
+                                    L"Microsoft Corporation", sys, 6, 0.0, 0, false, 0, 0.0, 5, 190, 1,
+                                    kNormal, ProcessFlags::Protected, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(900, 640, L"dwm.exe", L"Desktop Window Manager", L"",
+                                    L"Microsoft Corporation", L"Window Manager\\DWM-1", 140, 0.9, 0, false, 0,
+                                    1.1, 24, 860, 1, kNormal, ProcessFlags::Protected,
+                                    ProcessCategory::Windows));
+    s.processes.push_back(make_proc(1500, 4, L"Memory Compression", L"Memory Compression", L"",
+                                    L"Microsoft Corporation", sys, 210, 0.2, 0, false, 0, 0.0, 0, 0, 0,
+                                    kNormal, ProcessFlags::Protected, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(1000, 640, L"svchost.exe", L"Service Host: Audio Endpoint Builder", L"",
+                                    L"Microsoft Corporation", sys, 24, 0.2, 8000, false, 0, 0.0, 18, 640, 0,
+                                    kNormal, 0, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(1012, 640, L"svchost.exe", L"Service Host: Network Service", L"",
+                                    L"Microsoft Corporation", L"NT AUTHORITY\\NETWORK SERVICE", 32, 0.3, 12000,
+                                    true, 900000, 0.0, 22, 780, 0, kNormal, 0, ProcessCategory::Windows));
+    s.processes.push_back(make_proc(1024, 640, L"svchost.exe", L"Service Host: Windows Update", L"",
+                                    L"Microsoft Corporation", sys, 46, 0.7, 40000, true, 4000000, 0.0, 26, 720,
+                                    0, kNormal, 0, ProcessCategory::Windows));
+
+    // Groups (Apps + a Windows system group)
+    using core::ProcessCategory;
+    s.groups.push_back(make_group(L"msedge.exe", L"Microsoft Edge", L"Microsoft Corporation",
+                                  ProcessCategory::App, { 4100, 4120 }, 4100, 8.3, 600, 160000, 2400000, true,
+                                  4.0, 0));
+    s.groups.push_back(make_group(L"Spotify.exe", L"Spotify", L"Spotify AB", ProcessCategory::App, { 5200 },
+                                  5200, 3.4, 310, 60000, 3000000, true, 1.6, 0));
+    s.groups.push_back(make_group(L"Discord.exe", L"Discord", L"Discord Inc.", ProcessCategory::App, { 6100 },
+                                  6100, 5.1, 280, 90000, 2200000, true, 4.2, 0));
+    s.groups.push_back(make_group(L"LightMusic.exe", L"LightMusic", L"LightSuite", ProcessCategory::App,
+                                  { 7000 }, 7000, 1.2, 120, 20000, 0, false, 0.4, 0));
+    s.groups.push_back(make_group(L"LightTaskMgr.exe", L"LightTaskMgr", L"LightSuite",
+                                  ProcessCategory::App, { 8000 }, 8000, 0.6, 64, 8000, 0, false, 0.2, 0));
+    s.groups.push_back(make_group(L"explorer.exe", L"Windows Explorer", L"Microsoft Corporation",
+                                  ProcessCategory::App, { 3000 }, 3000, 0.8, 95, 12000, 0, false, 0.5, 0));
+    s.groups.push_back(make_group(L"Code.exe", L"Visual Studio Code", L"Microsoft Corporation",
+                                  ProcessCategory::App, { 9100 }, 9100, 2.4, 520, 30000, 0, false, 1.8, 0));
+    // Windows processes are listed individually (one group per process, unique
+    // keys for duplicate names), matching core::rebuild_groups.
+    std::unordered_set<std::wstring> used_win_names;
+    for (const core::ProcessInfo& p : s.processes) {
+        if (p.category != ProcessCategory::Windows)
+            continue;
+        std::wstring gname = p.name.empty() ? std::wstring(L"Unknown") : p.name;
+        if (used_win_names.count(gname) != 0)
+            gname += L" (" + std::to_wstring(p.pid) + L")";
+        used_win_names.insert(gname);
+        s.groups.push_back(make_proc_group(p, gname));
+    }
+
+    // Totals (~CPU 19%, 8.3 GB of 15.9 GB)
+    s.totals.cpu_percent = 15.0;
+    s.totals.mem_bytes = 6200ULL * kMB;
+    s.totals.mem_percent = 38.9;
+    s.totals.disk_percent = 3.2;
+    s.totals.disk_read_bps = 420000;
+    s.totals.disk_write_bps = 210000;
+    s.totals.net_percent = 0.9;
+    s.totals.net_sent_bps = 900000;
+    s.totals.net_recv_bps = 3100000;
+    s.totals.gpu_percent = 8.4;
+    s.totals.process_count = static_cast<uint32_t>(s.processes.size());
+    s.totals.thread_count = 1842;
+    s.totals.handle_count = 61230;
+    return s;
+}
+
+platform::PerformanceData make_fake_perf()
+{
+    const uint64_t GB = 1024ULL * 1024ULL * 1024ULL;
+    platform::PerformanceData p;
+    p.cpu_percent = 4.0;
+    p.cpu_speed_mhz = 4200;
+    p.cpu_model = L"AMD Ryzen 5 3600 6-Core Processor";
+    p.cpu_base_mhz = 3600;
+    p.sockets = 1;
+    p.cores = 6;
+    p.logical = 12;
+    p.l1_kb = 384;
+    p.l2_kb = 3072;
+    p.l3_kb = 32768;
+    p.virtualization = true;
+    p.virtualization_text = L"Enabled";
+    p.per_core_percent = { 9.0, 7.5, 3.0, 4.5, 2.0, 5.0, 1.5, 6.0, 3.5, 2.5, 4.0, 5.5 };
+
+    p.mem_total = static_cast<uint64_t>(15.9 * 1024.0 * kMB);
+    p.mem_used = static_cast<uint64_t>(8.5 * 1024.0 * kMB);
+    p.mem_available = static_cast<uint64_t>(7.4 * 1024.0 * kMB);
+    p.mem_committed = static_cast<uint64_t>(14.1 * 1024.0 * kMB);
+    p.mem_commit_limit = static_cast<uint64_t>(30.9 * 1024.0 * kMB);
+    p.mem_cached = static_cast<uint64_t>(3.0 * 1024.0 * kMB);
+    p.mem_hardware_reserved = static_cast<uint64_t>(74.9 * kMB);
+    p.mem_paged_pool = static_cast<uint64_t>(867.0 * kMB);
+    p.mem_nonpaged_pool = static_cast<uint64_t>(646.0 * kMB);
+    p.mem_used_percent = 53.4;
+    p.mem_speed_mhz = 3000;
+    p.mem_slots = 4;
+    p.mem_slots_used = 2;
+    p.mem_type = L"DDR4";
+    p.mem_form_factor = L"DIMM";
+
+    p.uptime_ms = ((static_cast<uint64_t>(2 * 24 + 17) * 3600ULL) + 19ULL * 60ULL + 51ULL) * 1000ULL;
+    p.process_count = 245;
+    p.thread_count = 3781;
+    p.handle_count = 138340;
+
+    auto make_disk = [&](const wchar_t* label, const wchar_t* model, const wchar_t* bus,
+                         const wchar_t* type_text, bool ssd, double active, uint64_t read_bps,
+                         uint64_t write_bps, double avg_ms, uint64_t cap_gb, bool sys_disk, bool page,
+                         double wave_amp, int wave_phase) {
+        platform::DiskPerf d;
+        d.label = label;
+        d.model = model;
+        d.bus = bus;
+        d.type_text = type_text;
+        d.is_ssd = ssd;
+        d.capacity_bytes = cap_gb * GB;
+        d.formatted_bytes = (cap_gb > 1 ? cap_gb - 1 : 1) * GB;
+        d.system_disk = sys_disk;
+        d.page_file = page;
+        d.active_percent = active;
+        d.read_bps = read_bps;
+        d.write_bps = write_bps;
+        d.avg_response_ms = avg_ms;
+        for (int i = 0; i < 60; ++i) {
+            const double t = static_cast<double>(i + wave_phase);
+            const float a = i == 0 ? static_cast<float>(active)
+                                   : static_cast<float>(std::max(0.0, active + std::abs(std::sin(t * 0.33)) * wave_amp));
+            const float r = static_cast<float>(std::max(0.0, static_cast<double>(read_bps) / (1024.0 * 1024.0) *
+                                                                (0.4 + 0.9 * std::abs(std::sin(t * 0.25)))));
+            const float w = static_cast<float>(std::max(0.0, static_cast<double>(write_bps) / (1024.0 * 1024.0) *
+                                                                (0.3 + 0.8 * std::abs(std::cos(t * 0.21)))));
+            d.active_hist[i] = i == 0 ? static_cast<float>(active) : a;
+            d.read_hist[i] = i == 0 ? static_cast<float>(static_cast<double>(read_bps) / (1024.0 * 1024.0)) : r;
+            d.write_hist[i] = i == 0 ? static_cast<float>(static_cast<double>(write_bps) / (1024.0 * 1024.0)) : w;
+        }
+        return d;
+    };
+    p.disks.push_back(make_disk(L"Disk 0 (C: D:)", L"Samsung SSD 990 PRO 2TB", L"NVMe", L"SSD (NVMe)", true,
+                                1.3, 5 * 1024 * 1024, 2 * 1024 * 1024, 0.4, 1863, true, true, 2.5, 3));
+    p.disks.push_back(make_disk(L"Disk 1 (E:)", L"TEAM T253512GB", L"SATA", L"SSD (SATA)", true,
+                                0.0, 0, 0, 0.0, 477, false, false, 0.0, 0));
+    p.disks.push_back(make_disk(L"Disk 2 (F:)", L"ST2000DM008-2FR102", L"SATA", L"HDD (SATA)", false,
+                                0.0, 0, 0, 0.0, 1863, false, false, 0.0, 1));
+
+    platform::NetPerf n0;
+    n0.name = L"Ethernet";
+    n0.description = L"Realtek(R) PCI(e) Ethernet Controller";
+    n0.connection_type = L"Ethernet";
+    n0.ipv4 = L"192.168.100.2";
+    n0.ipv6 = L"2803:9800:b1cb:7eb6:8adb:253c:6bbf:3749";
+    n0.link_bps = 1000000000ULL;
+    n0.up = true;
+    n0.sent_bps = 3000;  // 24 Kbps
+    n0.recv_bps = 6000;  // 48 Kbps
+    n0.util_percent = 0.01;
+    for (int i = 0; i < 60; ++i) {
+        const double t = static_cast<double>(i);
+        const double spike = (i == 16 || i == 9 || i == 6 || i == 3) ? 0.62 - (i % 5) * 0.08 : 0.0;
+        n0.sent_hist[i] = i == 0 ? 0.024f : static_cast<float>(std::max(0.0, spike * 0.25 + 0.02 * std::abs(std::sin(t * 0.4))));
+        n0.recv_hist[i] = i == 0 ? 0.048f : static_cast<float>(std::max(0.0, (i % 13 == 0 ? 0.35 : 0.0) +
+                                                                             0.03 + spike * 0.3 + 0.08 * std::abs(std::cos(t * 0.17))));
+    }
+    p.nets.push_back(n0);
+
+    platform::GpuPerf g0;
+    g0.name = L"AMD Radeon RX 6600 XT";
+    g0.util_percent = 19.0;
+    g0.dedicated_bytes = static_cast<uint64_t>(1.2 * 1024.0 * kMB);
+    g0.shared_bytes = static_cast<uint64_t>(0.2 * 1024.0 * kMB);
+    g0.dedicated_total_bytes = 8ULL * GB;
+    g0.shared_total_bytes = 16ULL * GB / 2;
+    g0.driver_version = L"32.0.21045.35002";
+    g0.driver_date = L"10-Dec-26";
+    g0.temperature_c = 41.0;
+    for (int i = 0; i < 60; ++i) {
+        const double t = static_cast<double>(i);
+        g0.util_hist[i] = i == 0 ? 19.0f : static_cast<float>(std::max(0.0, 15.0 + std::sin(t * 0.4) * 6.0));
+        g0.dedicated_used_hist[i] = i == 0 ? 15.0f : static_cast<float>(std::max(0.0, 15.0 + std::sin(t * 0.3) * 1.2));
+        g0.shared_used_hist[i] = i == 0 ? 2.5f : static_cast<float>(std::max(0.0, 2.5 + std::cos(t * 0.35) * 0.8));
+    }
+    auto make_engine = [&](const wchar_t* name, double pct, double amp, double phase) {
+        platform::GpuEnginePerf e;
+        e.name = name;
+        e.util_percent = pct;
+        for (int i = 0; i < 60; ++i) {
+            const double t = static_cast<double>(i);
+            e.hist[i] = i == 0 ? static_cast<float>(pct)
+                               : static_cast<float>(std::max(0.0, pct + std::sin(t * 0.38 + phase) * amp));
+        }
+        return e;
+    };
+    g0.engines.push_back(make_engine(L"3D", 19.0, 7.0, 0.0));
+    g0.engines.push_back(make_engine(L"Copy", 0.0, 0.4, 1.0));
+    g0.engines.push_back(make_engine(L"Compute", 0.0, 0.2, 2.0));
+    g0.engines.push_back(make_engine(L"Compute", 0.0, 0.2, 3.0));
+    g0.engines[2].name = L"Compute 0";
+    g0.engines[3].name = L"Compute 1";
+    p.gpus.push_back(g0);
+    p.npu_present = false;
+    p.npu_percent = 0.0;
+
+    // History rings: index 0 = newest. Plausible wave around current values.
+    for (int i = 0; i < 60; ++i) {
+        const double t = static_cast<double>(i);
+        const float wave = static_cast<float>(std::sin(t * 0.35));
+        const float cpu = static_cast<float>(std::max(2.0, 4.0 + wave * 2.0 + std::sin(t * 0.12) * 1.2));
+        p.cpu_hist[i] = i == 0 ? 4.0f : cpu;
+        p.mem_hist[i] = i == 0 ? 53.4f : static_cast<float>(53.4 - i * 0.03);
+        p.disk_hist[i] = i == 0 ? 1.3f : static_cast<float>(std::max(0.0, 1.3 + std::cos(t * 0.5) * 1.0));
+        p.net_hist[i] = i == 0 ? 0.01f : static_cast<float>(std::max(0.0, 0.01 + wave * 0.05));
+        p.gpu_hist[i] = i == 0 ? 19.0f : static_cast<float>(std::max(0.0, 15.0 + std::sin(t * 0.3) * 5.0));
+        p.npu_hist[i] = 0.0f;
+        p.disk_read_hist[i] = i == 0 ? 5.0f : static_cast<float>(std::max(0.0, 5.0 + wave * 4.0));
+        p.disk_write_hist[i] = i == 0 ? 2.0f : static_cast<float>(std::max(0.0, 2.0 + std::cos(t * 0.4) * 1.5));
+        p.net_sent_hist[i] = i == 0 ? 0.024f : static_cast<float>(std::max(0.0, 0.024 + wave * 0.05));
+        p.net_recv_hist[i] = i == 0 ? 0.048f : static_cast<float>(std::max(0.0, 0.048 + std::cos(t * 0.28) * 0.06));
+    }
+    return p;
+}
+
+} // namespace
+
+namespace platform {
+ServiceEntry make_service(const wchar_t* name, const wchar_t* display, const wchar_t* desc,
+                          uint32_t pid, ServiceState state, const wchar_t* group,
+                          const wchar_t* start_type, bool can_stop)
+{
+    ServiceEntry s;
+    s.name = name;
+    s.display_name = display;
+    s.description = desc;
+    s.pid = pid;
+    s.state = state;
+    s.group = group;
+    s.start_type = start_type;
+    s.can_stop = can_stop;
+    return s;
+}
+
+std::vector<ServiceEntry> make_fake_services()
+{
+    using S = ServiceState;
+    return {
+        make_service(L"AudioSrv", L"Audio Endpoint Builder", L"Manages audio devices and effects for Windows audio sessions.",
+                     1000, S::Running, L"AudioServiceGroup", L"Automatic", true),
+        make_service(L"BITS", L"Background Intelligent Transfer Service", L"Transfers files in the background using idle network bandwidth.",
+                     0, S::Stopped, L"NetworkService", L"Manual", false),
+        make_service(L"CryptSvc", L"Cryptographic Services", L"Provides cryptography services such as catalog signing and key management.",
+                     1000, S::Running, L"NetworkService", L"Automatic", true),
+        make_service(L"Dhcp", L"DHCP Client", L"Registers and updates IP addresses and DNS records for this computer.",
+                     1012, S::Running, L"TDI", L"Automatic", true),
+        make_service(L"Dnscache", L"DNS Client", L"Caches DNS names and registers the full computer name.",
+                     1012, S::Running, L"NetworkService", L"Automatic", true),
+        make_service(L"EventLog", L"Windows Event Log", L"Manages events and event logs from Windows and applications.",
+                     1000, S::Running, L"Event Log", L"Automatic", true),
+        make_service(L"LanmanServer", L"Server", L"Supports file, print and named-pipe sharing over the network.",
+                     1000, S::Running, L"NetworkService", L"Automatic", true),
+        make_service(L"LanmanWorkstation", L"Workstation", L"Creates and maintains client network connections to remote servers.",
+                     1012, S::Running, L"NetworkService", L"Automatic", true),
+        make_service(L"Schedule", L"Task Scheduler", L"Lets users configure and schedule automated tasks on this computer.",
+                     1000, S::Running, L"PlugPlay", L"Automatic", true),
+        make_service(L"Spooler", L"Print Spooler", L"Loads files to memory for later printing.",
+                     0, S::Stopped, L"SpoolerGroup", L"Manual", false),
+        make_service(L"Themes", L"Themes", L"Provides user experience theme management.",
+                     1000, S::Running, L"Session Manager", L"Automatic", true),
+        make_service(L"WSearch", L"Windows Search", L"Provides content indexing and property caching for files and email.",
+                     2100, S::Running, L"SearchIndexer", L"Automatic (Delayed)", true),
+        make_service(L"wuauserv", L"Windows Update", L"Enables detection and download of updates for Windows.",
+                     0, S::Stopped, L"NetworkService", L"Manual", false),
+    };
+}
+} // namespace platform
+
+namespace {
+
+StartupEntry make_startup(const wchar_t* name, const wchar_t* command, const wchar_t* publisher,
+                          const wchar_t* location, StartupSource source, StartupScope scope, bool enabled)
+{
+    StartupEntry e;
+    e.name = name;
+    e.command = command;
+    e.exe_path = L"C:\\FakePrograms\\" + std::wstring(name) + L".exe";
+    e.publisher = publisher;
+    e.location = location;
+    e.impact = L"Not measured";
+    e.source = source;
+    e.scope = scope;
+    e.enabled = enabled;
+    return e;
+}
+
+std::vector<StartupEntry> make_fake_startup()
+{
+    using SS = StartupSource;
+    using SC = StartupScope;
+    return {
+        make_startup(L"Spotify", L"\"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe\" --autostart",
+                     L"Spotify AB", L"HKCU Run", SS::RunRegistry, SC::User, true),
+        make_startup(L"Discord", L"\"C:\\Users\\Tester\\AppData\\Local\\Discord\\Update.exe\" --processStart Discord.exe",
+                     L"Discord Inc.", L"HKCU Run", SS::RunRegistry, SC::User, true),
+        make_startup(L"Steam", L"\"C:\\Program Files (x86)\\Steam\\steam.exe\" -silent",
+                     L"Valve Corporation", L"HKCU Run", SS::RunRegistry, SC::User, true),
+        make_startup(L"Microsoft OneDrive", L"\"C:\\Users\\Tester\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe\" /background",
+                     L"Microsoft Corporation", L"HKLM Run", SS::RunRegistry, SC::Machine, true),
+        make_startup(L"SecurityHealth", L"%windir%\\system32\\SecurityHealthSystray.exe",
+                     L"Microsoft Corporation", L"HKLM Run (32-bit)", SS::RunRegistry, SC::Machine, true),
+        make_startup(L"Realtek Audio Console", L"\"C:\\Program Files\\Realtek\\Audio\\RtkAudUService64.exe\" -background",
+                     L"Realtek Semiconductor", L"HKLM Run", SS::RunRegistry, SC::Machine, false),
+        make_startup(L"Teams", L"\"C:\\Users\\Tester\\AppData\\Local\\Microsoft\\Teams\\update.exe\" --processStart \"Teams.exe\"",
+                     L"Microsoft Corporation", L"Startup folder (user)", SS::StartupFolder, SC::User, true),
+        make_startup(L"LightMusic", L"\"C:\\Program Files\\LightMusic\\LightMusic.exe\" --minimized",
+                     L"LightSuite", L"Startup folder (user)", SS::StartupFolder, SC::User, false),
+    };
+}
+
+std::vector<UserSession> make_fake_users()
+{
+    UserSession a;
+    a.session_id = 1;
+    a.user = L"DESKTOP-7F3K\\Daniel";
+    a.state = L"Active";
+    a.active = true;
+    a.pids = { 4100, 4120, 5200, 6100, 7000, 8000, 3000, 9100, 2000, 2200, 2300 };
+    a.cpu_percent = 13.9;
+    a.mem_bytes = 1545ULL * kMB;
+    a.disk_read_bps = 400000;
+    a.disk_write_bps = 200000;
+    a.net_sent_bps = 900000;
+    a.net_recv_bps = 3100000;
+    a.gpu_percent = 8.4;
+    UserSession b;
+    b.session_id = 2;
+    b.user = L"DESKTOP-7F3K\\Guest";
+    b.state = L"Disconnected";
+    b.active = false;
+    b.pids = { 2100 };
+    b.cpu_percent = 0.5;
+    b.mem_bytes = 88ULL * kMB;
+    b.disk_read_bps = 20000;
+    b.disk_write_bps = 10000;
+    b.net_sent_bps = 0;
+    b.net_recv_bps = 0;
+    b.gpu_percent = 0.0;
+    return { a, b };
+}
+
+std::vector<core::HistoryEntry> make_fake_history()
+{
+    auto make = [](const wchar_t* name, uint64_t cpu_s, uint64_t disk_mb, uint64_t last_ms, uint64_t first_ms) {
+        core::HistoryEntry e;
+        e.name = name;
+        e.cpu_time_100ns = cpu_s * 10000000ULL;
+        e.disk_bytes = disk_mb * kMB;
+        e.net_bytes = 0;
+        e.last_seen_ms = last_ms;
+        e.first_seen_ms = first_ms;
+        return e;
+    };
+    const uint64_t now = 1798400000000ULL;
+    const uint64_t hour = 3600000ULL;
+    return {
+        make(L"msedge.exe", 1420, 860, now - 1000, now - 30 * hour),
+        make(L"Spotify.exe", 610, 120, now - 2000, now - 26 * hour),
+        make(L"Discord.exe", 980, 210, now - 1500, now - 28 * hour),
+        make(L"LightMusic.exe", 140, 40, now - 3000, now - 12 * hour),
+        make(L"LightTaskMgr.exe", 35, 5, now - 500, now - 12 * hour),
+        make(L"Code.exe", 720, 180, now - 4000, now - 30 * hour),
+        make(L"explorer.exe", 95, 25, now - 800, now - 30 * hour),
+        make(L"svchost.exe", 180, 60, now - 900, now - 30 * hour),
+        make(L"SearchIndexer.exe", 75, 350, now - 6000, now - 30 * hour),
+        make(L"steam.exe", 45, 90, now - 7000, now - 20 * hour),
+    };
+}
+
+CleanerInfo make_fake_cleaner()
+{
+    CleanerInfo c;
+    c.installed = true;
+    c.exe_path = L"C:\\Program Files\\LightCleaner\\LightCleaner.exe";
+    c.running = false;
+    c.link_fresh = true;
+    c.last_clean = L"1.1 GB";
+    c.status_text = L"Boost";
+    return c;
+}
+
+// ------------------------------------------------------------ case plumbing
+
+struct RenderWindow {
+    MainWindow w;
+    int dpi = 96;
+    int logical_w = 1180;
+    int logical_h = 760;
+};
+
+const struct {
+    const wchar_t* screen;
+    int page;
+} kScreens[] = {
+    { L"processes", MainWindow::PageProcesses },     { L"performance", MainWindow::PagePerformance },
+    { L"history", MainWindow::PageHistory },         { L"startup", MainWindow::PageStartup },
+    { L"users", MainWindow::PageUsers },             { L"details", MainWindow::PageDetails },
+    { L"services", MainWindow::PageServices },       { L"cleaner", MainWindow::PageCleaner },
+    { L"settings", MainWindow::PageSettings },
+    { L"perf-memory", MainWindow::PagePerformance }, { L"perf-disk", MainWindow::PagePerformance },
+    { L"perf-net", MainWindow::PagePerformance },    { L"perf-gpu", MainWindow::PagePerformance },
+};
+const int kScreenCount = static_cast<int>(sizeof(kScreens) / sizeof(kScreens[0]));
+
+int page_for_screen(const wchar_t* screen)
+{
+    for (int i = 0; i < kScreenCount; ++i)
+        if (wcscmp(kScreens[i].screen, screen) == 0)
+            return kScreens[i].page;
+    return -1;
+}
+
+void seed_fakes()
+{
+    g_fx = HarnessFakes{};
+    g_fx.cleaner = make_fake_cleaner();
+    g_fx.services = platform::make_fake_services();
+    g_fx.startup = make_fake_startup();
+    g_fx.users = make_fake_users();
+}
+
+void init_window(RenderWindow& ctx, bool dark, int dpi)
+{
+    seed_fakes();
+    MainWindow& w = ctx.w;
+    ctx.dpi = dpi;
+    w.theme_ = load_theme(dark ? 2 : 1); // forced dark/light for deterministic renders
+    w.dpi_ = dpi;
+    w.client_w_ = scale_px(ctx.logical_w, dpi);
+    w.client_h_ = scale_px(ctx.logical_h, dpi);
+    w.fonts_ = make_ui_fonts(dpi, 100);
+    w.icon_sidebar_ = create_themed_app_icon(w.theme_, w.s(24));
+    w.settings_ = core::Settings{};
+    w.settings_.theme_mode = dark ? 2 : 1;
+    w.page_ = MainWindow::PageProcesses;
+    w.focus_ = MainWindow::FocusNone;
+    w.search_edit_ = TextEdit{};
+    w.status_.clear();
+    w.status_sticky_ = false;
+    w.processes_view_ = ProcessesViewState{};
+    w.performance_view_ = PerformanceViewState{};
+    w.history_view_ = HistoryViewState{};
+    w.startup_view_ = StartupViewState{};
+    w.users_view_ = UsersViewState{};
+    w.details_view_ = DetailsViewState{};
+    w.services_view_ = ServicesViewState{};
+    w.cleaner_view_ = CleanerViewState{};
+    w.settings_view_ = SettingsViewState{};
+    w.mouse_ = POINT{ -100000, -100000 };
+    w.snapshot_ = make_fake_snapshot();
+    w.perf_data_ = make_fake_perf();
+    w.services_ = g_fx.services;
+    w.startup_ = g_fx.startup;
+    w.user_sessions_ = g_fx.users;
+    w.history_ = make_fake_history();
+    w.cleaner_ = g_fx.cleaner;
+    w.taskmgr_replace_ = g_fx.taskmgr_replace;
+    w.alerts_.reset();
+    w.relayout();
+}
+
+void apply_main_case(RenderWindow& ctx, const wchar_t* screen)
+{
+    MainWindow& w = ctx.w;
+    const int page = page_for_screen(screen);
+    if (page >= 0)
+        w.page_ = page;
+    // Performance sub-screens select a specific resource card before painting.
+    struct PerfSelect { const wchar_t* screen; int kind; int index; };
+    static const PerfSelect kPerfSel[] = {
+        { L"perf-memory", 1, 0 }, { L"perf-disk", 2, 0 }, { L"perf-net", 3, 0 }, { L"perf-gpu", 4, 0 },
+    };
+    for (const PerfSelect& ps : kPerfSel) {
+        if (wcscmp(screen, ps.screen) == 0) {
+            w.performance_view_.selected_kind = ps.kind;
+            w.performance_view_.selected_index = ps.index;
+        }
+    }
+    w.mouse_ = POINT{ -100000, -100000 };
+}
+
+// ------------------------------------------------------------------- PNG out
+
+bool write_png_bgra(const std::wstring& path, int w, int h, const uint8_t* bgra, int stride)
+{
+    if (w <= 0 || h <= 0 || !bgra || stride < w * 4)
+        return false;
+    static const bool gdi_ok = [] {
+        Gdiplus::GdiplusStartupInput input;
+        ULONG_PTR token = 0;
+        return Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok;
+    }();
+    if (!gdi_ok)
+        return false;
+    std::vector<uint8_t> argb(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* src = bgra + static_cast<size_t>(y) * stride;
+        uint8_t* dst = argb.data() + static_cast<size_t>(y) * w * 4;
+        for (int x = 0; x < w; ++x) {
+            dst[x * 4 + 0] = src[x * 4 + 0];
+            dst[x * 4 + 1] = src[x * 4 + 1];
+            dst[x * 4 + 2] = src[x * 4 + 2];
+            dst[x * 4 + 3] = 255;
+        }
+    }
+    Gdiplus::Bitmap bmp(w, h, w * 4, PixelFormat32bppARGB, argb.data());
+    if (bmp.GetLastStatus() != Gdiplus::Ok)
+        return false;
+    static const CLSID png_clsid = { 0x557cf406, 0x1a04, 0x11d3,
+                                     { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    return bmp.Save(path.c_str(), &png_clsid, nullptr) == Gdiplus::Ok;
+}
+
+struct DibDC {
+    HDC mem = nullptr;
+    HBITMAP dib = nullptr;
+    HGDIOBJ old = nullptr;
+    uint8_t* bits = nullptr;
+    int w = 0, h = 0;
+    bool create(int width, int height, COLORREF fill)
+    {
+        w = width;
+        h = height;
+        mem = CreateCompatibleDC(nullptr);
+        if (!mem)
+            return false;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&bits), nullptr, 0);
+        if (!dib || !bits)
+            return false;
+        old = SelectObject(mem, dib);
+        HBRUSH bg = CreateSolidBrush(fill);
+        RECT rc = { 0, 0, w, h };
+        FillRect(mem, &rc, bg);
+        DeleteObject(bg);
+        return true;
+    }
+    void destroy()
+    {
+        if (mem) {
+            if (old)
+                SelectObject(mem, old);
+            if (dib)
+                DeleteObject(dib);
+            DeleteDC(mem);
+        }
+        mem = nullptr;
+    }
+    uint32_t at(int x, int y) const
+    {
+        return reinterpret_cast<const uint32_t*>(bits)[static_cast<size_t>(y) * w + x];
+    }
+};
+
+bool probe_text_renders(MainWindow& w, int dpi)
+{
+    DibDC d;
+    const int pw = scale_px(360, dpi), ph = scale_px(48, dpi);
+    if (!d.create(pw, ph, w.theme_.bg))
+        return false;
+    Canvas c;
+    if (!c.begin(d.mem, pw, ph, w.theme_.bg, dpi)) {
+        d.destroy();
+        return false;
+    }
+    c.text(w.fonts_.body, L"LightTaskMgr render probe", RECT{ scale_px(4, dpi), 0, pw, ph },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, w.theme_.text);
+    c.text(w.fonts_.wordmark, L"LightTaskMgr", RECT{ scale_px(4, dpi), 0, pw, ph },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, w.theme_.text);
+    c.text(w.fonts_.title, L"Performance", RECT{ scale_px(4, dpi), 0, pw, ph },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, w.theme_.text);
+    c.end(0, 0);
+    const uint32_t bg = d.at(0, 0);
+    size_t changed = 0;
+    for (int y = 0; y < d.h; ++y)
+        for (int x = 0; x < d.w; ++x)
+            if (d.at(x, y) != bg)
+                ++changed;
+    d.destroy();
+    return changed >= 40;
+}
+
+bool check_page_title(const MainWindow& w, const DibDC& d)
+{
+    const RECT t = w.lt_.title;
+    const int x0 = std::max(0, static_cast<int>(t.left));
+    const int y0 = std::max(0, static_cast<int>(t.top));
+    const int x1 = std::min(d.w, static_cast<int>(t.right));
+    const int y1 = std::min(d.h, static_cast<int>(t.bottom));
+    if (x1 <= x0 || y1 <= y0)
+        return false;
+    const uint32_t bg = d.at(x0, y0);
+    size_t changed = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+            if (d.at(x, y) != bg)
+                ++changed;
+    return changed >= 40;
+}
+
+bool check_not_blank(const DibDC& d)
+{
+    std::vector<uint32_t> colors;
+    colors.reserve(4096);
+    const uint32_t bg = d.at(0, 0);
+    size_t changed = 0;
+    const size_t total = static_cast<size_t>(d.w) * static_cast<size_t>(d.h);
+    for (int y = 0; y < d.h; ++y)
+        for (int x = 0; x < d.w; ++x) {
+            const uint32_t c = d.at(x, y);
+            if (std::find(colors.begin(), colors.end(), c) == colors.end()) {
+                colors.push_back(c);
+                if (colors.size() > 4096)
+                    colors.reserve(1);
+            }
+            if (c != bg)
+                ++changed;
+        }
+    if (colors.size() < 16 || changed * 50 < total) {
+        std::printf("RENDER_FAIL blank/poor image colors=%zu changed=%zu/%zu\n", colors.size(), changed, total);
+        return false;
+    }
+    return true;
+}
+
+// --------------------------------------------------------------- render-one
+
+int run_one(const std::wstring& out_dir, const wchar_t* screen, int dark, int dpi)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (!text_init()) {
+        std::printf("RENDER_FAIL text_init (DirectWrite unavailable)\n");
+        return 1;
+    }
+    RenderWindow ctx;
+    init_window(ctx, dark != 0, dpi);
+    if (page_for_screen(screen) < 0) {
+        std::printf("RENDER_FAIL unknown screen %ls\n", screen);
+        std::printf("RENDER_DONE written=0 failures=1\n");
+        text_shutdown();
+        return 1;
+    }
+    if (!probe_text_renders(ctx.w, dpi)) {
+        std::printf("RENDER_FAIL text probe: no glyphs drawn (DirectWrite/font init)\n");
+        std::printf("RENDER_DONE written=0 failures=1\n");
+        text_shutdown();
+        return 1;
+    }
+    apply_main_case(ctx, screen);
+    ctx.w.relayout();
+    DibDC d;
+    if (!d.create(ctx.w.client_w_, ctx.w.client_h_, ctx.w.theme_.bg)) {
+        std::printf("RENDER_FAIL dib\n");
+        std::printf("RENDER_DONE written=0 failures=1\n");
+        text_shutdown();
+        return 1;
+    }
+    ctx.w.on_paint(d.mem);
+    if (!check_page_title(ctx.w, d)) {
+        std::printf("RENDER_FAIL page title missing %ls\n", screen);
+        d.destroy();
+        std::printf("RENDER_DONE written=0 failures=1\n");
+        text_shutdown();
+        return 1;
+    }
+    if (!check_not_blank(d)) {
+        d.destroy();
+        std::printf("RENDER_DONE written=0 failures=1\n");
+        text_shutdown();
+        return 1;
+    }
+    const wchar_t* theme_name = dark ? L"dark" : L"light";
+    const std::wstring path = out_dir + L"\\" + screen + L"_" + theme_name +
+                              (dpi == 144 ? L"-144.png" : L"-96.png");
+    const bool ok = write_png_bgra(path, d.w, d.h, d.bits, d.w * 4);
+    d.destroy();
+    if (ctx.w.icon_sidebar_)
+        DestroyIcon(ctx.w.icon_sidebar_);
+    ctx.w.icon_sidebar_ = nullptr;
+    text_shutdown();
+    std::printf(ok ? "RENDER_OK %ls\n" : "RENDER_FAIL write %ls\n", path.c_str());
+    return ok ? 0 : 1;
+}
+
+std::wstring quoted(const std::wstring& s) { return L"\"" + s + L"\""; }
+
+int spawn_one(const wchar_t* screen, int dark, int dpi, const std::wstring& out_dir)
+{
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH))
+        return 1;
+    std::wstring cmd = quoted(exe) + L" --render-one " + quoted(out_dir) + L" " + screen + L" " +
+                       std::to_wstring(dark) + L" " + std::to_wstring(dpi);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        std::printf("RENDER_FAIL spawn %ls err=%lu\n", screen, GetLastError());
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code == 0 ? 0 : 1;
+}
+
+int run_all(const std::wstring& out_dir, const wchar_t* only_screen, bool full)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    int failures = 0, written = 0;
+    // Default = one light-96 pass (fast iteration gate); `all` = full matrix.
+    const int darks = full ? 2 : 1;
+    const int dpis[2] = { 96, 144 };
+    const int n_dpi = full ? 2 : 1;
+    for (int i = 0; i < kScreenCount; ++i) {
+        if (only_screen && wcscmp(kScreens[i].screen, only_screen) != 0)
+            continue;
+        for (int dark = 0; dark < darks; ++dark)
+            for (int di = 0; di < n_dpi; ++di) {
+                if (spawn_one(kScreens[i].screen, dark, dpis[di], out_dir) == 0)
+                    ++written;
+                else
+                    ++failures;
+            }
+    }
+    std::printf("RENDER_DONE written=%d failures=%d\n", written, failures);
+    return failures == 0 ? 0 : 1;
+}
+
+// --------------------------------------------------------------- flow harness
+
+struct UxStep {
+    std::string flow;
+    int n = 0;
+    std::string name;
+    bool ok = true;
+    std::string detail;
+};
+
+struct UxCtx {
+    std::wstring out_dir;
+    int dpi = 96;
+    RenderWindow rw;
+    std::vector<UxStep> steps;
+    int failures = 0;
+    int step_no = 0;
+};
+
+POINT center_of(RECT r) { return POINT{ (r.left + r.right) / 2, (r.top + r.bottom) / 2 }; }
+
+bool ux_capture(UxCtx& ux, const std::string& flow, int n, const std::string& name)
+{
+    ux.rw.w.relayout();
+    DibDC d;
+    if (!d.create(ux.rw.w.client_w_, ux.rw.w.client_h_, ux.rw.w.theme_.bg)) {
+        std::printf("FLOW_STEP %s %02d %s FAIL dib\n", flow.c_str(), n, name.c_str());
+        ++ux.failures;
+        return false;
+    }
+    ux.rw.w.on_paint(d.mem);
+    const bool title_ok = check_page_title(ux.rw.w, d);
+    const bool blank_ok = check_not_blank(d);
+    wchar_t fname[300];
+    swprintf(fname, 300, L"%ls\\flow-%hs-%02d-%hs.png", ux.out_dir.c_str(), flow.c_str(), n, name.c_str());
+    const bool wrote = write_png_bgra(fname, d.w, d.h, d.bits, d.w * 4);
+    d.destroy();
+    if (!title_ok || !blank_ok || !wrote) {
+        std::printf("FLOW_STEP %s %02d %s FAIL capture title=%d blank=%d wrote=%d\n", flow.c_str(), n,
+                    name.c_str(), (int)title_ok, (int)blank_ok, (int)wrote);
+        ++ux.failures;
+        return false;
+    }
+    return true;
+}
+
+void ux_check(UxCtx& ux, const std::string& flow, const std::string& name, bool cond,
+              const std::string& detail)
+{
+    const int n = ++ux.step_no;
+    const bool cap = ux_capture(ux, flow, n, name);
+    const bool ok = cond && cap;
+    std::printf("FLOW_STEP %s %02d %s %s %s\n", flow.c_str(), n, name.c_str(), ok ? "PASS" : "FAIL",
+                detail.c_str());
+    UxStep st;
+    st.flow = flow;
+    st.n = n;
+    st.name = name;
+    st.ok = ok;
+    st.detail = detail;
+    ux.steps.push_back(st);
+    if (!ok)
+        ++ux.failures;
+}
+
+void ux_click(MainWindow& w, RECT r)
+{
+    const POINT pt = center_of(r);
+    w.on_mouse_move(pt);
+    w.on_lbutton_down(pt);
+    w.on_lbutton_up(pt);
+}
+
+void ux_flow_nav(UxCtx& ux)
+{
+    const std::string flow = "nav";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+    ux_check(ux, flow, "start-processes", w.page_ == MainWindow::PageProcesses, "page=processes");
+
+    for (int p = 0; p < MainWindow::PageCount; ++p) {
+        const int n = ++ux.step_no;
+        if (p != w.page_) {
+            const RECT r = w.nav_item_rect(p);
+            ux_click(w, r);
+        }
+        w.relayout();
+        char name[64];
+        static const char* kSlug[] = { "processes", "performance", "history", "startup", "users",
+                                       "details", "services", "cleaner", "settings" };
+        std::snprintf(name, sizeof(name), "nav-%s", kSlug[p]);
+        const bool on_page = w.page_ == p;
+        const bool search_ok = w.lt_.search_visible ==
+                               (p == MainWindow::PageProcesses || p == MainWindow::PageDetails ||
+                                p == MainWindow::PageServices || p == MainWindow::PageStartup);
+        const bool cap = ux_capture(ux, flow, n, name);
+        const bool ok = on_page && search_ok && cap;
+        std::printf("FLOW_STEP %s %02d %s %s page=%d search=%d\n", flow.c_str(), n, name, ok ? "PASS" : "FAIL",
+                    w.page_, (int)w.lt_.search_visible);
+        UxStep st;
+        st.flow = flow;
+        st.n = n;
+        st.name = name;
+        st.ok = ok;
+        ux.steps.push_back(st);
+        if (!ok)
+            ++ux.failures;
+    }
+
+    // Cleaner pill launches LightCleaner through the fake bridge.
+    {
+        const RECT pill = w.lt_.cleaner_pill;
+        const int before = g_fx.cleaner_open_calls;
+        ux_click(w, pill);
+        ux_check(ux, flow, "cleaner-pill-open", g_fx.cleaner_open_calls == before + 1,
+                 "cleaner_open_calls=" + std::to_string(g_fx.cleaner_open_calls));
+    }
+}
+
+void ux_click_point(MainWindow& w, POINT pt)
+{
+    w.on_mouse_move(pt);
+    w.on_lbutton_down(pt);
+    w.on_lbutton_up(pt);
+}
+
+void ux_type_search(MainWindow& w, const std::wstring& text)
+{
+    ux_click(w, w.lt_.search); // focus the search box and select all existing text
+    for (wchar_t ch : text)
+        w.on_char(ch);
+}
+
+void ux_clear_search(MainWindow& w)
+{
+    ux_click(w, w.lt_.search); // select all
+    w.on_key_down(VK_BACK);
+}
+
+int ux_find_process_row(const MainWindow& w, uint32_t pid, int kind)
+{
+    const auto& rows = w.processes_view_.rows;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].kind == kind && rows[i].pid == pid)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+POINT ux_process_row_point(const MainWindow& w, int row_index, int x_from_col_left)
+{
+    const ProcessesViewState& st = w.processes_view_;
+    const ProcessesViewState::Row& row = st.rows[static_cast<size_t>(row_index)];
+    return POINT{ st.col_rects[0].left + w.s(x_from_col_left),
+                  st.list_area.top + (row.top + row.bottom) / 2 - st.scroll };
+}
+
+void ux_flow_processes(UxCtx& ux)
+{
+    const std::string flow = "processes";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+
+    // Fixture/grouping sanity: Windows processes are individual groups (no synthetic group).
+    {
+        int win_groups = 0, svchost_groups = 0, synthetic = 0;
+        for (const core::AppGroup& g : w.snapshot_.groups) {
+            if (g.category != core::ProcessCategory::Windows)
+                continue;
+            ++win_groups;
+            if (g.name == L"Windows processes" || g.display_name == L"Windows processes")
+                ++synthetic;
+            if (g.name.rfind(L"svchost.exe", 0) == 0)
+                ++svchost_groups;
+        }
+        ux_check(ux, flow, "start-processes",
+                 w.page_ == MainWindow::PageProcesses && win_groups == 12 && synthetic == 0 &&
+                     svchost_groups == 3,
+                 "win_groups=" + std::to_string(win_groups) + " synthetic=" + std::to_string(synthetic) +
+                     " svchost=" + std::to_string(svchost_groups));
+    }
+
+    // Expand the Microsoft Edge group through its chevron hit zone.
+    {
+        const int edge_row = ux_find_process_row(w, 4100, 1);
+        if (edge_row >= 0)
+            ux_click_point(w, ux_process_row_point(w, edge_row, 10));
+        procs_build(w, w.processes_view_); // next paint would rebuild rows with the expanded child
+        const bool expanded_ok = w.processes_view_.expanded.count(4100) != 0;
+        const bool child_ok = ux_find_process_row(w, 4120, 2) >= 0;
+        ux_check(ux, flow, "expand-edge", edge_row >= 0 && expanded_ok && child_ok,
+                 "row=" + std::to_string(edge_row) + " expanded=" + std::to_string((int)expanded_ok) +
+                     " child=" + std::to_string((int)child_ok));
+    }
+
+    // CPU header: same key toggles sort direction (desc -> asc) and persists.
+    {
+        ux_click(w, w.processes_view_.col_rects[2]);
+        const bool ok = w.processes_view_.sort_key == core::ProcessSortKey::Cpu && !w.processes_view_.sort_desc &&
+                        w.settings().process_sort_key == static_cast<int>(core::ProcessSortKey::Cpu) &&
+                        w.settings().process_sort_desc == false;
+        ux_check(ux, flow, "sort-cpu-toggle", ok,
+                 "key=" + std::to_string(static_cast<int>(w.processes_view_.sort_key)) + " desc=" +
+                     std::to_string((int)w.processes_view_.sort_desc));
+    }
+
+    // Name header: switches sort key to Name (asc) and persists.
+    {
+        ux_click(w, w.processes_view_.col_rects[0]);
+        const bool ok = w.processes_view_.sort_key == core::ProcessSortKey::Name && !w.processes_view_.sort_desc &&
+                        w.settings().process_sort_key == static_cast<int>(core::ProcessSortKey::Name) &&
+                        w.settings().process_sort_desc == false;
+        ux_check(ux, flow, "sort-name", ok,
+                 "key=" + std::to_string(static_cast<int>(w.processes_view_.sort_key)) + " desc=" +
+                     std::to_string((int)w.processes_view_.sort_desc));
+    }
+
+    // Column divider drag: CPU right edge +30 px grows ONLY CPU and shifts the
+    // columns after it right by 30 (flow layout, independent widths).
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_build(w, st);
+        int di = -1;
+        for (int i = 0; i < st.divider_count; ++i)
+            if (st.divider_col[i] == 2)
+                di = i;
+        const int before_cpu = di >= 0 ? static_cast<int>(st.col_rects[2].right - st.col_rects[2].left) : 0;
+        const int before_mem = di >= 0 ? static_cast<int>(st.col_rects[3].right - st.col_rects[3].left) : 0;
+        const int before_mem_left = di >= 0 ? static_cast<int>(st.col_rects[3].left) : 0;
+        const int before_name = di >= 0 ? static_cast<int>(st.col_rects[0].right - st.col_rects[0].left) : 0;
+        bool ok = false;
+        if (di >= 0) {
+            const POINT p{ st.divider_x[di], (st.header_row.top + st.header_row.bottom) / 2 };
+            w.on_mouse_move(p);
+            const bool hover = st.cursor_sizewe && st.hover_divider == di;
+            w.on_lbutton_down(p);
+            const bool dragging = st.drag_resize && st.drag_divider == di && st.widths_custom;
+            const POINT p2{ p.x + 30, p.y };
+            w.on_mouse_move(p2);
+            const int mid_cpu = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
+            w.on_lbutton_up(p2);
+            const int after_cpu = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
+            const int after_mem = static_cast<int>(st.col_rects[3].right - st.col_rects[3].left);
+            const int after_mem_left = static_cast<int>(st.col_rects[3].left);
+            const int after_name = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+            ok = hover && dragging && !st.drag_resize && mid_cpu == before_cpu + 30 &&
+                 after_cpu == before_cpu + 30 && after_mem == before_mem &&
+                 after_mem_left == before_mem_left + 30 && after_name == before_name &&
+                 w.settings().process_col_widths[2] > 0 && w.settings().process_col_widths[3] > 0;
+            ux_check(ux, flow, "column-drag-resize", ok,
+                     "cpu=" + std::to_string(before_cpu) + "->" + std::to_string(after_cpu) + " mem=" +
+                         std::to_string(before_mem) + "->" + std::to_string(after_mem) + " hover=" +
+                         std::to_string((int)hover));
+        } else {
+            ux_check(ux, flow, "column-drag-resize", false, "divider not found");
+        }
+    }
+
+    // Double-click on the Status divider auto-fits the Status column (clamped).
+    {
+        ProcessesViewState& st = w.processes_view_;
+        int di = -1;
+        for (int i = 0; i < st.divider_count; ++i)
+            if (st.divider_col[i] == 1)
+                di = i;
+        const int before = di >= 0 ? static_cast<int>(st.col_rects[1].right - st.col_rects[1].left) : 0;
+        if (di >= 0) {
+            const POINT p{ st.divider_x[di], (st.header_row.top + st.header_row.bottom) / 2 };
+            w.on_mouse_move(p);
+            w.on_lbutton_down(p);
+            w.on_lbutton_up(p);
+            w.on_mouse_move(p);
+            w.on_lbutton_down(p);
+            w.on_lbutton_up(p);
+            const int after = static_cast<int>(st.col_rects[1].right - st.col_rects[1].left);
+            const int logical = w.settings().process_col_widths[1];
+            const bool ok = before > 0 && after != before && logical >= kProcsMinWidths[1] && logical <= 600 &&
+                            std::abs(after - w.s(logical)) <= 1 && !st.drag_resize;
+            ux_check(ux, flow, "column-autofit-dblclick", ok,
+                     "status_px=" + std::to_string(before) + "->" + std::to_string(after) + " logical=" +
+                         std::to_string(logical));
+        } else {
+            ux_check(ux, flow, "column-autofit-dblclick", false, "divider not found");
+        }
+    }
+
+    // Hide/show a column (same path as the header right-click menu), auto-fit all, reset defaults.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_toggle_column(w, st, 3); // hide Memory
+        const bool hidden = (w.settings().process_col_mask & (1u << 3)) == 0 && (st.col_mask & (1u << 3)) == 0 &&
+                            st.col_rects[3].right <= st.col_rects[3].left &&
+                            st.col_rects[2].right == st.col_rects[4].left && st.col_rects[4].left > 0;
+        procs_toggle_column(w, st, 3); // show Memory again
+        const bool shown = (w.settings().process_col_mask & (1u << 3)) != 0 && st.col_rects[3].right > st.col_rects[3].left;
+        procs_autofit_all(w, st);
+        bool fit_ok = true;
+        for (int i = 1; i < 7; ++i) {
+            if (w.settings().process_col_widths[i] < kProcsMinWidths[i] ||
+                w.settings().process_col_widths[i] > collayout::kMaxWidthLogical)
+                fit_ok = false;
+        }
+        procs_reset_columns(w, st);
+        bool reset_ok = st.col_mask == kProcsDefaultMask && w.settings().process_col_mask == kProcsDefaultMask;
+        for (int i = 0; i < 7; ++i) {
+            if (st.col_widths[i] != 0 || w.settings().process_col_widths[i] != 0)
+                reset_ok = false;
+        }
+        const int exp[6] = { 96, 64, 104, 84, 76, 58 };
+        for (int i = 1; i < 7; ++i) {
+            if (static_cast<int>(st.col_rects[i].right - st.col_rects[i].left) != w.s(exp[i - 1]))
+                reset_ok = false;
+        }
+        ux_check(ux, flow, "column-visibility-reset", hidden && shown && fit_ok && reset_ok,
+                 "hidden=" + std::to_string((int)hidden) + " shown=" + std::to_string((int)shown) +
+                     " fit=" + std::to_string((int)fit_ok) + " reset=" + std::to_string((int)reset_ok));
+    }
+
+    // Hold-and-drag a column header horizontally reorders the columns (live).
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_build(w, st);
+        const RECT cpu = st.col_rects[2];
+        const POINT p{ (cpu.left + cpu.right) / 2, (st.header_row.top + st.header_row.bottom) / 2 };
+        w.on_mouse_move(p);
+        w.on_lbutton_down(p);
+        const POINT pl{ st.col_rects[0].left + w.s(2), p.y };
+        w.on_mouse_move(pl);
+        const bool dragging = st.reorder_drag_col == 2;
+        w.on_lbutton_up(pl);
+        const bool reordered = st.col_order[0] == 2 && st.col_order[1] == 0 &&
+                               w.settings().process_col_order[0] == 2 && st.reorder_drag_col < 0;
+        procs_reset_columns(w, st);
+        const bool reset_order = st.col_order[0] == 0 && w.settings().process_col_order[0] == 0;
+        ux_check(ux, flow, "column-reorder-drag", dragging && reordered && reset_order,
+                 "drag=" + std::to_string((int)dragging) + " order0=" + std::to_string(st.col_order[0]) +
+                     " reset=" + std::to_string((int)reset_order));
+    }
+
+    // Free-text search "edge": only the Microsoft Edge group remains (+ its child row).
+    {
+        ux_type_search(w, L"edge");
+        procs_build(w, w.processes_view_);
+        const int groups = static_cast<int>(w.processes_view_.display_groups.size());
+        const bool only_edge = groups == 1 && w.processes_view_.display_groups[0].main_pid == 4100;
+        const bool child_ok = ux_find_process_row(w, 4120, 2) >= 0;
+        ux_check(ux, flow, "search-edge", w.search_text() == L"edge" && only_edge && child_ok,
+                 "groups=" + std::to_string(groups) + " text_len=" + std::to_string(w.search_text().size()));
+    }
+
+    // Numeric filter "cpu>5": fewer groups (Edge 6.2%, Discord 5.1%).
+    {
+        ux_type_search(w, L"cpu>5");
+        procs_build(w, w.processes_view_);
+        const int groups = static_cast<int>(w.processes_view_.display_groups.size());
+        bool has_discord = false, has_edge = false;
+        for (const core::AppGroup& g : w.processes_view_.display_groups) {
+            if (g.main_pid == 6100)
+                has_discord = true;
+            if (g.main_pid == 4100)
+                has_edge = true;
+        }
+        ux_check(ux, flow, "search-cpu-filter",
+                 w.search_text() == L"cpu>5" && groups == 2 && has_discord && has_edge,
+                 "groups=" + std::to_string(groups));
+    }
+
+    // Clear the search box: all groups are back.
+    {
+        ux_clear_search(w);
+        procs_build(w, w.processes_view_);
+        const int groups = static_cast<int>(w.processes_view_.display_groups.size());
+        ux_check(ux, flow, "search-clear", w.search_text().empty() && groups == 23,
+                 "groups=" + std::to_string(groups));
+    }
+
+    // Select Discord (not efficient) and toggle Efficiency mode through the confirm dialog.
+    {
+        const int row = ux_find_process_row(w, 6100, 1);
+        if (row >= 0)
+            ux_click_point(w, ux_process_row_point(w, row, 80));
+        const bool selected = w.processes_view_.selected_pid == 6100 &&
+                              w.processes_view_.selected_group == L"Discord.exe";
+        const size_t log_before = g_fx.action_log.size();
+        const size_t dlg_before = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0); // confirm "Enable"
+        ux_click(w, w.processes_view_.btn_eff);
+        const bool acted = g_fx.action_log.size() == log_before + 1 &&
+                           g_fx.action_log.back() == L"efficiency_on:6100" &&
+                           g_fx.dialogs.size() == dlg_before + 1 &&
+                           g_fx.dialogs.back().title == L"Enable efficiency mode";
+        ux_check(ux, flow, "efficiency-mode",
+                 row >= 0 && selected && acted && w.status_ == L"Efficiency mode enabled for Discord.exe.",
+                 "selected=" + std::to_string(w.processes_view_.selected_pid) + " calls=" +
+                     std::to_string(g_fx.action_log.size() - log_before));
+    }
+
+    // Select Spotify and End task through the confirm dialog.
+    {
+        const int row = ux_find_process_row(w, 5200, 1);
+        if (row >= 0)
+            ux_click_point(w, ux_process_row_point(w, row, 80));
+        const bool selected = w.processes_view_.selected_pid == 5200 &&
+                              w.processes_view_.selected_group == L"Spotify.exe";
+        const size_t log_before = g_fx.action_log.size();
+        const size_t dlg_before = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0); // confirm "End task"
+        ux_click(w, w.processes_view_.btn_end);
+        const bool acted = g_fx.action_log.size() == log_before + 1 &&
+                           g_fx.action_log.back() == L"terminate:5200" &&
+                           g_fx.dialogs.size() == dlg_before + 1 && g_fx.dialogs.back().title == L"End task";
+        ux_check(ux, flow, "end-task", row >= 0 && selected && acted && w.status_ == L"Ended Spotify.",
+                 "selected=" + std::to_string(w.processes_view_.selected_pid) + " calls=" +
+                     std::to_string(g_fx.action_log.size() - log_before));
+    }
+}
+
+void ux_flow_details(UxCtx& ux)
+{
+    const std::string flow = "details";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+    ux_click(w, w.nav_item_rect(MainWindow::PageDetails));
+    w.relayout();
+    dets_build(w, w.details_view_);
+    const int default_name_w =
+        static_cast<int>(w.details_view_.col_rects[0].right - w.details_view_.col_rects[0].left);
+    const int default_path_w =
+        static_cast<int>(w.details_view_.col_rects[12].right - w.details_view_.col_rects[12].left);
+
+    // Defaults match the v1.0.0 look: 12 dividers, fixed widths, Path fills to content_right.
+    {
+        DetailsViewState& st = w.details_view_;
+        const int content_right = st.track.left - w.s(10);
+        const bool ok = w.page_ == MainWindow::PageDetails && st.divider_count == 13 && default_name_w >= w.s(120) &&
+                        default_path_w >= w.s(80) && static_cast<int>(st.col_rects[12].right) == content_right &&
+                        static_cast<int>(st.col_rects[2].right - st.col_rects[2].left) == w.s(66) &&
+                        static_cast<int>(st.col_rects[11].right - st.col_rects[11].left) == w.s(78);
+        ux_check(ux, flow, "details-defaults", ok,
+                 "divs=" + std::to_string(st.divider_count) + " path_right=" +
+                     std::to_string(st.col_rects[12].right) + " content_right=" + std::to_string(content_right));
+    }
+
+    // Drag the PID column's right edge +20 px: only PID grows, Status keeps its
+    // width and shifts right by 20 (flow layout, independent widths).
+    {
+        DetailsViewState& st = w.details_view_;
+        int di = -1;
+        for (int i = 0; i < st.divider_count; ++i)
+            if (st.divider_col[i] == 1)
+                di = i;
+        const int before_pid = di >= 0 ? static_cast<int>(st.col_rects[1].right - st.col_rects[1].left) : 0;
+        const int before_status = di >= 0 ? static_cast<int>(st.col_rects[2].right - st.col_rects[2].left) : 0;
+        const int before_status_left = di >= 0 ? static_cast<int>(st.col_rects[2].left) : 0;
+        if (di >= 0) {
+            const POINT p{ st.divider_x[di], (st.header_row.top + st.header_row.bottom) / 2 };
+            w.on_mouse_move(p);
+            const bool hover = st.cursor_sizewe && st.hover_divider == di;
+            w.on_lbutton_down(p);
+            const POINT p2{ p.x + 20, p.y };
+            w.on_mouse_move(p2);
+            w.on_lbutton_up(p2);
+            const int after_pid = static_cast<int>(st.col_rects[1].right - st.col_rects[1].left);
+            const int after_status = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
+            const int after_status_left = static_cast<int>(st.col_rects[2].left);
+            const bool ok = hover && !st.drag_resize && after_pid == before_pid + 20 &&
+                            after_status == before_status && after_status_left == before_status_left + 20 &&
+                            st.widths_custom && w.settings().detail_col_widths[1] > 0 &&
+                            w.settings().detail_col_widths[2] > 0;
+            ux_check(ux, flow, "details-drag-resize", ok,
+                     "pid=" + std::to_string(before_pid) + "->" + std::to_string(after_pid) + " status=" +
+                         std::to_string(before_status) + "->" + std::to_string(after_status));
+        } else {
+            ux_check(ux, flow, "details-drag-resize", false, "divider not found");
+        }
+    }
+
+    // Double-click the Status column's right edge auto-fits Status; Name is untouched.
+    {
+        DetailsViewState& st = w.details_view_;
+        int di = -1;
+        for (int i = 0; i < st.divider_count; ++i)
+            if (st.divider_col[i] == 2)
+                di = i;
+        const int before_status = di >= 0 ? static_cast<int>(st.col_rects[2].right - st.col_rects[2].left) : 0;
+        const int before_name = di >= 0 ? static_cast<int>(st.col_rects[0].right - st.col_rects[0].left) : 0;
+        if (di >= 0) {
+            const POINT p{ st.divider_x[di], (st.header_row.top + st.header_row.bottom) / 2 };
+            w.on_mouse_move(p);
+            w.on_lbutton_down(p);
+            w.on_lbutton_up(p);
+            w.on_mouse_move(p);
+            w.on_lbutton_down(p);
+            w.on_lbutton_up(p);
+            const int after_status = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
+            const int after_name = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+            const int logical = w.settings().detail_col_widths[2];
+            const bool ok = before_status > 0 && after_status != before_status &&
+                            logical >= kDetsMinWidths[2] && logical <= 600 &&
+                            std::abs(after_status - w.s(logical)) <= 1 && after_name == before_name;
+            ux_check(ux, flow, "details-autofit-dblclick", ok,
+                     "status_px=" + std::to_string(before_status) + "->" + std::to_string(after_status) + " name=" +
+                         std::to_string(before_name) + "->" + std::to_string(after_name));
+        } else {
+            ux_check(ux, flow, "details-autofit-dblclick", false, "divider not found");
+        }
+    }
+
+    // Hide User (same path as the header menu), hide Path (default layout: Name fills), restore + reset defaults.
+    {
+        DetailsViewState& st = w.details_view_;
+        dets_reset_columns(w, st); // back to responsive defaults (Name/Path flexible)
+        const int content_right = st.track.left - w.s(10);
+        const int name_before = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+        dets_toggle_column(w, st, 3); // hide User
+        const bool hidden = (w.settings().detail_col_mask & (1u << 3)) == 0 && (st.col_mask & (1u << 3)) == 0 &&
+                            st.col_rects[3].right <= st.col_rects[3].left &&
+                            st.col_rects[2].right + w.s(kDetsColGap) == st.col_rects[4].left;
+        dets_toggle_column(w, st, 3); // show User again
+        const bool shown = (st.col_mask & (1u << 3)) != 0 && st.col_rects[3].right > st.col_rects[3].left;
+        dets_toggle_column(w, st, 12); // hide Path -> Name fills the freed space
+        const int name_after = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+        const bool path_hidden_ok = (st.col_mask & (1u << 12)) == 0 && static_cast<int>(st.col_rects[11].right) == content_right &&
+                                    name_after > name_before;
+        dets_toggle_column(w, st, 12);
+        dets_reset_columns(w, st);
+        const bool reset_ok = st.col_mask == kDetsDefaultMask && static_cast<int>(st.col_rects[12].right) == content_right &&
+                              static_cast<int>(st.col_rects[12].right - st.col_rects[12].left) == default_path_w &&
+                              static_cast<int>(st.col_rects[0].right - st.col_rects[0].left) == default_name_w;
+        bool zero = true;
+        for (int i = 0; i < 13; ++i) {
+            if (st.col_widths[i] != 0 || w.settings().detail_col_widths[i] != 0)
+                zero = false;
+        }
+        ux_check(ux, flow, "details-hide-path-reset", hidden && shown && path_hidden_ok && reset_ok && zero,
+                 "hidden=" + std::to_string((int)hidden) + " path_hidden=" + std::to_string((int)path_hidden_ok) +
+                     " reset=" + std::to_string((int)reset_ok) + " name=" + std::to_string(name_before) + "->" +
+                     std::to_string(name_after));
+    }
+}
+
+void ux_flow_pages(UxCtx& ux)
+{
+    const std::string flow = "pages";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+
+    // ---- App history: header sort toggle + Delete usage history (fake confirm).
+    ux_click(w, w.nav_item_rect(MainWindow::PageHistory));
+    ux_check(ux, flow, "history-page",
+             w.page_ == MainWindow::PageHistory && w.history_.size() == 10 &&
+                 w.history_view_.sort_key == core::HistorySortKey::CpuTime && w.history_view_.sort_desc,
+             "entries=" + std::to_string(w.history_.size()));
+    {
+        ux_click(w, w.history_view_.sort_cells[1]); // CPU time header
+        ux_check(ux, flow, "history-sort-toggle",
+                 w.history_view_.sort_key == core::HistorySortKey::CpuTime && !w.history_view_.sort_desc,
+                 "desc=" + std::to_string((int)w.history_view_.sort_desc));
+    }
+    {
+        const int writes0 = g_fx.writes;
+        g_fx.dialog_answers.push_back(0); // confirm "Delete history"
+        ux_click(w, w.history_view_.btn_delete);
+        const bool wrote_history = g_fx.writes == writes0 + 1 && !g_fx.written_paths.empty() &&
+                                   g_fx.written_paths.back() == fake_history_path();
+        const bool dlg_ok = !g_fx.dialogs.empty() && g_fx.dialogs.back().title == L"Delete usage history";
+        ux_check(ux, flow, "history-delete",
+                 w.history_.empty() && wrote_history && dlg_ok && w.status_ == L"Usage history deleted." &&
+                     !w.history_dirty_,
+                 "entries=" + std::to_string(w.history_.size()) + " writes=" +
+                     std::to_string(g_fx.writes - writes0));
+    }
+
+    // ---- Startup apps: select first row (Discord) and toggle Disable.
+    ux_click(w, w.nav_item_rect(MainWindow::PageStartup));
+    ux_check(ux, flow, "startup-page",
+             w.page_ == MainWindow::PageStartup && w.startup_.size() == 8 && w.startup_view_.selected == -1,
+             "entries=" + std::to_string(w.startup_.size()));
+    {
+        const RECT body = w.startup_view_.body;
+        ux_click_point(w, POINT{ body.left + w.s(160), body.top + w.s(2) + w.s(10) });
+        const bool selected = w.startup_view_.selected == 0 &&
+                              w.startup_view_.selected_key == L"Discord|reg|HKCU Run";
+        const size_t log_before = g_fx.action_log.size();
+        const size_t dlg_before = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0); // confirm "Disable"
+        ux_click(w, w.startup_view_.btn_toggle);
+        const bool acted = g_fx.action_log.size() == log_before + 1 &&
+                           g_fx.action_log.back() == L"startup_disable:Discord" &&
+                           g_fx.dialogs.size() == dlg_before + 1 &&
+                           g_fx.dialogs.back().title == L"Disable startup app";
+        ux_check(ux, flow, "startup-toggle",
+                 selected && acted && w.status_ == L"Disabled \u201CDiscord\u201D.",
+                 "selected=" + std::to_string(w.startup_view_.selected) + " calls=" +
+                     std::to_string(g_fx.action_log.size() - log_before));
+    }
+
+    // ---- Services: select first running row (AudioSrv), Stop, then Open Services.
+    ux_click(w, w.nav_item_rect(MainWindow::PageServices));
+    ux_check(ux, flow, "services-page",
+             w.page_ == MainWindow::PageServices && w.services_.size() == 13 &&
+                 w.services_view_.selected_name.empty(),
+             "entries=" + std::to_string(w.services_.size()));
+    {
+        const RECT body = w.services_view_.body;
+        ux_click_point(w, POINT{ body.left + w.s(160), body.top + w.s(2) + w.s(10) });
+        const bool selected = w.services_view_.selected == 0 && w.services_view_.selected_name == L"AudioSrv";
+        const size_t log_before = g_fx.action_log.size();
+        const size_t dlg_before = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0); // confirm "Stop"
+        ux_click(w, w.services_view_.btn_stop);
+        const bool acted = g_fx.action_log.size() == log_before + 1 &&
+                           g_fx.action_log.back() == L"service_stop:AudioSrv" &&
+                           g_fx.dialogs.size() == dlg_before + 1 && g_fx.dialogs.back().title == L"Stop service";
+        ux_check(ux, flow, "services-stop", selected && acted && w.status_ == L"Stopping service AudioSrv\u2026",
+                 "selected=" + std::to_string(w.services_view_.selected));
+    }
+    {
+        const int calls0 = g_fx.open_services_console_calls;
+        const size_t log_before = g_fx.action_log.size();
+        const size_t dlg_before = g_fx.dialogs.size();
+        ux_click(w, w.services_view_.btn_console);
+        const bool ok = g_fx.open_services_console_calls == calls0 + 1 &&
+                        g_fx.action_log.size() == log_before + 1 &&
+                        g_fx.action_log.back() == L"open_services_console" && g_fx.dialogs.size() == dlg_before;
+        ux_check(ux, flow, "services-open-console", ok,
+                 "console_calls=" + std::to_string(g_fx.open_services_console_calls));
+    }
+
+    // ---- Cleaner bridge: Boost, Analyze, Open LightCleaner via fake bridge counters.
+    ux_click(w, w.nav_item_rect(MainWindow::PageCleaner));
+    ux_check(ux, flow, "cleaner-page",
+             w.page_ == MainWindow::PageCleaner && w.cleaner_.installed && w.cleaner_.link_fresh,
+             "installed=" + std::to_string((int)w.cleaner_.installed));
+    {
+        const int calls0 = g_fx.cleaner_boost_calls;
+        const size_t log_before = g_fx.action_log.size();
+        ux_click(w, w.cleaner_view_.btn_boost);
+        const bool ok = g_fx.cleaner_boost_calls == calls0 + 1 && g_fx.action_log.size() == log_before + 1 &&
+                        g_fx.action_log.back() == L"cleaner_boost:" &&
+                        w.status_ == L"Asked LightCleaner to boost this PC\u2026";
+        ux_check(ux, flow, "cleaner-boost", ok,
+                 "boost_calls=" + std::to_string(g_fx.cleaner_boost_calls));
+    }
+    {
+        const int analyze0 = g_fx.cleaner_analyze_calls;
+        const int open0 = g_fx.cleaner_open_calls;
+        ux_click(w, w.cleaner_view_.btn_analyze);
+        const bool analyze_ok = g_fx.cleaner_analyze_calls == analyze0 + 1 &&
+                                g_fx.action_log.back() == L"cleaner_analyze:" &&
+                                w.status_ == L"Asked LightCleaner to analyze junk files\u2026";
+        ux_click(w, w.cleaner_view_.btn_open);
+        const bool open_ok = g_fx.cleaner_open_calls == open0 + 1 && g_fx.action_log.back() == L"cleaner_open:" &&
+                             w.status_ == L"Opening LightCleaner\u2026";
+        ux_check(ux, flow, "cleaner-analyze-open", analyze_ok && open_ok,
+                 "analyze_calls=" + std::to_string(g_fx.cleaner_analyze_calls) + " open_calls=" +
+                     std::to_string(g_fx.cleaner_open_calls));
+    }
+
+    // ---- Settings: theme segments, refresh interval, confirm-end-task toggle.
+    ux_click(w, w.nav_item_rect(MainWindow::PageSettings));
+    ux_check(ux, flow, "settings-page",
+             w.page_ == MainWindow::PageSettings && w.settings_.theme_mode == 1 && w.settings_.refresh_ms == 1000 &&
+                 w.settings_.confirm_end_task,
+             "theme_mode=" + std::to_string(w.settings_.theme_mode));
+    {
+        // Updates card (pinned first): check -> available -> download & install.
+        g_fx.update_latest_version = L"v1.1.0";
+        g_fx.update_available = false;
+        ux_click(w, w.settings_view_.btn_update);
+        const bool uptodate_ok = g_fx.update_check_calls == 1 &&
+                                 w.update_state_ == MainWindow::UpdateUiState::UpToDate &&
+                                 w.update_status_.find(L"up to date") != std::wstring::npos;
+        ux_check(ux, flow, "settings-update-uptodate", uptodate_ok,
+                 "checks=" + std::to_string(g_fx.update_check_calls));
+        g_fx.update_available = true;
+        ux_click(w, w.settings_view_.btn_update);
+        const bool available_ok = g_fx.update_check_calls == 2 &&
+                                  w.update_state_ == MainWindow::UpdateUiState::Available &&
+                                  w.update_status_.find(L"v1.1.0") != std::wstring::npos;
+        ux_check(ux, flow, "settings-update-available", available_ok,
+                 "checks=" + std::to_string(g_fx.update_check_calls));
+        ux_click(w, w.settings_view_.btn_update);
+        const bool install_ok = g_fx.update_download_calls == 1 && g_fx.update_install_calls == 1 &&
+                                w.update_state_ == MainWindow::UpdateUiState::Installing &&
+                                w.update_status_.find(L"Installing") != std::wstring::npos;
+        ux_check(ux, flow, "settings-update-install", install_ok,
+                 "downloads=" + std::to_string(g_fx.update_download_calls) +
+                     " installs=" + std::to_string(g_fx.update_install_calls));
+        // Reset to Idle so later settings steps/captures are unaffected.
+        w.update_state_ = MainWindow::UpdateUiState::Idle;
+        w.update_status_.clear();
+        w.update_info_ = UpdateCheckResult{};
+    }
+    {
+        ux_click(w, w.settings_view_.pills_theme[2]); // Dark
+        const bool dark_ok = w.settings_.theme_mode == 2 && w.theme_.dark;
+        ux_click(w, w.settings_view_.pills_theme[0]); // System
+        const Theme sys = load_theme(0);
+        const bool system_ok = w.settings_.theme_mode == 0 && w.theme_.dark == sys.dark && w.theme_.bg == sys.bg;
+        ux_click(w, w.settings_view_.pills_theme[1]); // Light (deterministic for later captures)
+        const bool light_ok = w.settings_.theme_mode == 1 && !w.theme_.dark &&
+                              g_fx.config_text.find(L"theme_mode=1") != std::wstring::npos;
+        ux_click(w, w.settings_view_.pills_refresh[2]); // 2 s
+        const bool refresh_ok = w.settings_.refresh_ms == 2000 &&
+                                g_fx.config_text.find(L"refresh_ms=2000") != std::wstring::npos;
+        ux_check(ux, flow, "settings-theme-refresh", dark_ok && system_ok && light_ok && refresh_ok,
+                 "dark=" + std::to_string((int)dark_ok) + " system=" + std::to_string((int)system_ok) +
+                     " light=" + std::to_string((int)light_ok) + " refresh=" + std::to_string((int)refresh_ok));
+    }
+    {
+        const int writes0 = g_fx.writes;
+        ux_click(w, w.settings_view_.toggle_rows[0]); // Confirm before ending tasks -> off
+        const bool off_ok = !w.settings_.confirm_end_task && g_fx.writes == writes0 + 1 &&
+                            g_fx.config_text.find(L"confirm_end_task=0") != std::wstring::npos;
+        ux_click(w, w.settings_view_.toggle_rows[0]); // restore on
+        const bool on_ok = w.settings_.confirm_end_task && g_fx.writes == writes0 + 2 &&
+                           g_fx.config_text.find(L"confirm_end_task=1") != std::wstring::npos;
+        ux_check(ux, flow, "settings-toggle-confirm", off_ok && on_ok,
+                 "off=" + std::to_string((int)off_ok) + " on=" + std::to_string((int)on_ok) + " writes=" +
+                     std::to_string(g_fx.writes - writes0));
+    }
+
+    // ---- Windows Task Manager checkbox (scrolled into view; fake IFEO calls).
+    {
+        w.on_mouse_wheel(-WHEEL_DELTA * 4, center_of(w.settings_view_.area));
+        ux_check(ux, flow, "settings-taskmgr-card",
+                 w.settings_view_.scroll > 0 && w.taskmgr_replace_.state == TaskMgrReplaceState::Disabled &&
+                     g_fx.taskmgr_replace_enable_calls == 0 && g_fx.taskmgr_replace_disable_calls == 0,
+                 "scroll=" + std::to_string(w.settings_view_.scroll));
+    }
+    {
+        ux_click(w, w.settings_view_.toggle_row_taskmgr);
+        const bool ok = g_fx.taskmgr_replace_enable_calls == 1 && g_fx.taskmgr_replace_disable_calls == 0 &&
+                        w.taskmgr_replace_.state == TaskMgrReplaceState::Enabled &&
+                        g_fx.taskmgr_replace.state == TaskMgrReplaceState::Enabled &&
+                        w.status_ == L"Task Manager opens LightTaskMgr.";
+        ux_check(ux, flow, "settings-taskmgr-enable", ok,
+                 "enable_calls=" + std::to_string(g_fx.taskmgr_replace_enable_calls) +
+                     " state=" + std::to_string(static_cast<int>(w.taskmgr_replace_.state)));
+    }
+    {
+        ux_click(w, w.settings_view_.toggle_row_taskmgr);
+        const bool ok = g_fx.taskmgr_replace_enable_calls == 1 && g_fx.taskmgr_replace_disable_calls == 1 &&
+                        w.taskmgr_replace_.state == TaskMgrReplaceState::Disabled &&
+                        g_fx.taskmgr_replace.state == TaskMgrReplaceState::Disabled &&
+                        w.status_ == L"Task Manager still opens Windows Task Manager.";
+        ux_check(ux, flow, "settings-taskmgr-disable", ok,
+                 "disable_calls=" + std::to_string(g_fx.taskmgr_replace_disable_calls) +
+                     " state=" + std::to_string(static_cast<int>(w.taskmgr_replace_.state)));
+    }
+}
+
+int run_ux(const std::wstring& out_dir, const std::wstring& only)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    if (!text_init()) {
+        std::printf("FLOW_FAIL text_init (DirectWrite unavailable)\n");
+        return 1;
+    }
+    auto want = [&](const char* name) {
+        return only.empty() || only == L"all" || only == std::wstring(name, name + strlen(name));
+    };
+    bool matched = false;
+    UxCtx ux;
+    ux.out_dir = out_dir;
+    // Probe the DirectWrite path once before exercising flows.
+    seed_fakes();
+    {
+        RenderWindow probe_ctx;
+        init_window(probe_ctx, false, 96);
+        if (!probe_text_renders(probe_ctx.w, 96)) {
+            std::printf("FLOW_FAIL text probe: no glyphs drawn (DirectWrite/font init)\n");
+            if (probe_ctx.w.icon_sidebar_)
+                DestroyIcon(probe_ctx.w.icon_sidebar_);
+            text_shutdown();
+            return 1;
+        }
+        if (probe_ctx.w.icon_sidebar_)
+            DestroyIcon(probe_ctx.w.icon_sidebar_);
+        probe_ctx.w.icon_sidebar_ = nullptr;
+    }
+
+    if (want("nav")) {
+        matched = true;
+        ux_flow_nav(ux);
+    }
+    if (want("processes")) {
+        matched = true;
+        ux_flow_processes(ux);
+    }
+    if (want("details")) {
+        matched = true;
+        ux_flow_details(ux);
+    }
+    if (want("pages")) {
+        matched = true;
+        ux_flow_pages(ux);
+    }
+
+    std::printf("FLOWS_NOT_COVERED real process/service/startup/user enumeration and real mutations, UAC, live HWND inputs\n");
+    std::printf("FLOWS_NOT_COVERED right-click column header popup (native TrackPopupMenu needs HWND), real mouse capture/WM_SETCURSOR sizing cursor\n");
+    std::printf("FLOWS_NOT_COVERED modal dialog HWND loop, tray flyout, LightLink publish, CSV file dialog\n");
+    std::printf("FLOWS_NOT_COVERED real HKLM IFEO Task Manager registry writes (DEV blocked; manual admin smoke)\n");
+    if (!matched) {
+        std::printf("FLOW_FAIL unknown flow name\n");
+        text_shutdown();
+        return 1;
+    }
+    if (ux.rw.w.icon_sidebar_)
+        DestroyIcon(ux.rw.w.icon_sidebar_);
+    ux.rw.w.icon_sidebar_ = nullptr;
+    text_shutdown();
+    std::printf("FLOWS_DONE failures=%d steps=%d\n", ux.failures, static_cast<int>(ux.steps.size()));
+    return ux.failures == 0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    auto wide = [](const char* s) {
+        std::wstring r;
+        for (const char* p = s; *p; ++p)
+            r.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+        return r;
+    };
+    if (argc >= 6 && std::string(argv[1]) == "--render-one") {
+        return run_one(wide(argv[2]), wide(argv[3]).c_str(), std::atoi(argv[4]), std::atoi(argv[5]));
+    }
+    if (argc >= 3 && std::string(argv[1]) == "--render") {
+        const std::wstring dir = wide(argv[2]);
+        std::wstring only = argc >= 4 ? wide(argv[3]) : std::wstring();
+        bool full = false;
+        if (only == L"all") {
+            only.clear();
+            full = true;
+        }
+        return run_all(dir, only.empty() ? nullptr : only.c_str(), full);
+    }
+    if (argc >= 3 && (std::string(argv[1]) == "--flows" || std::string(argv[1]) == "--ux")) {
+        const std::wstring dir = wide(argv[2]);
+        const std::wstring only = argc >= 4 ? wide(argv[3]) : std::wstring();
+        return run_ux(dir, only);
+    }
+    std::printf("usage: LightTaskMgr-render.exe --render <out_dir> [screen|all]\n");
+    std::printf("       LightTaskMgr-render.exe --flows <out_dir> [flow|all]\n");
+    return 1;
+}

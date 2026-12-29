@@ -1,0 +1,1543 @@
+#include "main_window.h"
+
+#include <memory>
+
+#include <algorithm>
+#include <cwchar>
+
+#include <windowsx.h>
+
+#include "../app_version.h"
+#include "../platform/lightlink.h"
+#include "../platform/process_actions.h"
+#include "../platform/storage.h"
+#include "../platform/taskmgr_replace.h"
+#include "../platform/util.h"
+#include "app_icon.h"
+#include "themed_menu.h"
+
+namespace {
+
+const int kNavCount = MainWindow::PageCount;
+const wchar_t* kNavLabels[] = { L"Processes", L"Performance", L"App history", L"Startup apps",
+                                L"Users", L"Details", L"Services", L"Cleaner", L"Settings" };
+const wchar_t* kNavGlyphs[] = { L"\uE8FD", L"\uE9D9", L"\uE81C", L"\uE7E8",
+                                L"\uE77B", L"\uE71D", L"\uE90F", L"\uE74D", L"\uE713" };
+const wchar_t* kPageTitles[] = { L"Processes", L"Performance", L"App history", L"Startup apps",
+                                 L"Users", L"Details", L"Services", L"Cleaner", L"Settings" };
+const wchar_t* kPageSubtitles[] = {
+    L"Running apps, background processes and Windows processes",
+    L"CPU, memory, disk, network and GPU over the last 60 seconds",
+    L"Usage recorded by LightTaskMgr while it runs (not Windows SRUM data)",
+    L"Programs that start with Windows \u00B7 startup impact is not measured",
+    L"Signed-in sessions and their resource usage",
+    L"All processes with PID, status, user, priority and path",
+    L"Windows services managed through the Service Control Manager",
+    L"LightCleaner integration for cleanup, boost and analysis",
+    L"Appearance, refresh, tray and safety options"
+};
+
+constexpr int kSidebarWidth = 204;
+constexpr int kNavTop = 84;
+constexpr int kNavPitch = 40;
+constexpr int kNavHeight = 36;
+
+uint64_t now_unix_ms_epoch()
+{
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    const unsigned long long epoch = 116444736000000000ULL;
+    if (uli.QuadPart < epoch)
+        return 0;
+    return static_cast<uint64_t>((uli.QuadPart - epoch) / 10000ULL);
+}
+
+std::wstring priority_label(uint32_t cls)
+{
+    switch (cls) {
+    case 0x00000040: return L"Normal";
+    case 0x00004000: return L"Below normal";
+    case 0x00000080: return L"High";
+    case 0x00000020: return L"Above normal";
+    case 0x00000020 | 0x00000040: return L"Above normal";
+    case 0x00000020 | 0x00004000: return L"Below normal";
+    default: return L"priority " + std::to_wstring(cls);
+    }
+}
+
+std::wstring sanitize_file_token(const std::wstring& text)
+{
+    std::wstring out;
+    for (wchar_t ch : text) {
+        bool ok = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
+                  (ch >= L'0' && ch <= L'9') || ch == L'-' || ch == L'_';
+        out.push_back(ok ? ch : L'_');
+    }
+    if (out.empty())
+        out = L"process";
+    return out;
+}
+
+} // namespace
+
+const wchar_t* MainWindow::class_name()
+{
+    return ltm_runtime_window_class(L"LightTaskMgr.MainWindow");
+}
+
+std::wstring MainWindow::window_title()
+{
+    return ltm_app_title(ltm_dev_mode());
+}
+
+RECT MainWindow::nav_item_rect(int index) const
+{
+    return RECT{ s(12), s(kNavTop) + index * s(kNavPitch), s(kSidebarWidth) - s(12),
+                 s(kNavTop) + index * s(kNavPitch) + s(kNavHeight) };
+}
+
+bool MainWindow::page_uses_search(int page) const
+{
+    return page == PageProcesses || page == PageDetails || page == PageServices || page == PageStartup;
+}
+
+std::wstring MainWindow::cleaner_pill_label() const
+{
+    std::wstring state = cleaner_.status_text;
+    if (state.empty())
+        state = cleaner_.installed ? L"Open" : L"Not installed";
+    return L"LightCleaner \u00B7 " + state;
+}
+
+bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_silent, std::wstring* error)
+{
+    instance_ = instance;
+    start_minimized_ = start_minimized;
+    silent_ = start_silent;
+
+    load_settings();
+    theme_ = load_theme(settings_.theme_mode);
+
+    HDC screen = GetDC(nullptr);
+    dpi_ = GetDeviceCaps(screen, LOGPIXELSX);
+    ReleaseDC(nullptr, screen);
+    if (dpi_ < 96)
+        dpi_ = 96;
+    rebuild_fonts();
+    icon_small_ = create_themed_app_icon(theme_, GetSystemMetrics(SM_CXSMICON));
+    icon_big_ = create_themed_app_icon(theme_, GetSystemMetrics(SM_CXICON));
+    icon_sidebar_ = create_themed_app_icon(theme_, s(24));
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = instance;
+    wc.hIcon = icon_big_;
+    wc.hIconSm = icon_small_;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = class_name();
+    RegisterClassExW(&wc);
+
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const int want_w = settings_.window_w > 0 ? settings_.window_w : 1180;
+    const int want_h = settings_.window_h > 0 ? settings_.window_h : 760;
+    int w = s(want_w), h = s(want_h);
+    if (w > work.right - work.left)
+        w = work.right - work.left;
+    if (h > work.bottom - work.top)
+        h = work.bottom - work.top;
+    int x = work.left + ((work.right - work.left) - w) / 2;
+    int y = work.top + ((work.bottom - work.top) - h) / 2;
+
+    std::wstring title = window_title();
+    hwnd_ = CreateWindowExW(0, class_name(), title.c_str(), WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr,
+                            instance, this);
+    if (!hwnd_) {
+        if (error)
+            *error = create_error_.empty() ? L"Could not create the main window." : create_error_;
+        return false;
+    }
+    if (!start_minimized_ && !silent_) {
+        ShowWindow(hwnd_, SW_SHOW);
+        UpdateWindow(hwnd_);
+    }
+    // Allow an unelevated launcher/second instance to wake or quit this
+    // elevated instance (--quit and the single-instance show path).
+    ChangeWindowMessageFilterEx(hwnd_, WM_APP_SHOW, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd_, WM_APP_QUIT, MSGFLT_ALLOW, nullptr);
+    return true;
+}
+
+void MainWindow::destroy()
+{
+    if (hwnd_) {
+        DestroyWindow(hwnd_);
+        hwnd_ = nullptr;
+    }
+}
+
+void MainWindow::open_show()
+{
+    if (!hwnd_)
+        return;
+    if (silent_) {
+        silent_ = false;
+        if (!tray_added_ && settings_.show_tray)
+            tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+    }
+    if (IsIconic(hwnd_))
+        ShowWindow(hwnd_, SW_RESTORE);
+    else
+        ShowWindow(hwnd_, SW_SHOW);
+    SetForegroundWindow(hwnd_);
+}
+
+LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    MainWindow* self = reinterpret_cast<MainWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        CREATESTRUCTW* cs = reinterpret_cast<CREATESTRUCTW*>(lparam);
+        self = static_cast<MainWindow*>(cs->lpCreateParams);
+        self->hwnd_ = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if (!self)
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    return self->handle_message(msg, wparam, lparam);
+}
+
+LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    switch (msg) {
+    case WM_CREATE:
+        return on_create(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd_, GWLP_HINSTANCE))) ? 0 : -1;
+    case WM_DESTROY:
+        on_destroy();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd_, &ps);
+        on_paint(dc, &ps.rcPaint);
+        EndPaint(hwnd_, &ps);
+        return 0;
+    }
+    case WM_SIZE:
+        client_w_ = LOWORD(lparam);
+        client_h_ = HIWORD(lparam);
+        on_size();
+        return 0;
+    case WM_DPICHANGED: {
+        int nd = HIWORD(wparam);
+        const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
+        on_dpi_changed(nd, suggested);
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+        mmi->ptMinTrackSize.x = s(980);
+        mmi->ptMinTrackSize.y = s(620);
+        return 0;
+    }
+    case WM_SETTINGCHANGE:
+        if (lparam && wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"ImmersiveColorSet") == 0) {
+            if (settings_.theme_mode == 0)
+                on_theme_changed();
+        }
+        return 0;
+    case WM_MEASUREITEM:
+    case WM_DRAWITEM:
+        if (themed_menu_handle_message(hwnd_, msg, wparam, lparam, theme_, fonts_, dpi_))
+            return TRUE;
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lparam) == HTCLIENT && on_setcursor())
+            return TRUE;
+        break;
+    case WM_MOUSEMOVE: {
+        POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+        if (!mouse_tracking_) {
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+            TrackMouseEvent(&tme);
+            mouse_tracking_ = true;
+        }
+        on_mouse_move(pt);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        mouse_tracking_ = false;
+        on_mouse_leave();
+        return 0;
+    case WM_LBUTTONDOWN: {
+        POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+        SetCapture(hwnd_);
+        on_lbutton_down(pt);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+        if (GetCapture() == hwnd_)
+            ReleaseCapture();
+        on_lbutton_up(pt);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+        on_rbutton_up(pt);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+        ScreenToClient(hwnd_, &pt);
+        on_mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), pt);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        on_key_down(static_cast<UINT>(wparam));
+        return 0;
+    case WM_CHAR:
+        on_char(static_cast<wchar_t>(wparam));
+        return 0;
+    case WM_TIMER:
+        on_timer(static_cast<UINT_PTR>(wparam));
+        return 0;
+    case WM_TRAYICON: {
+        const UINT ev = LOWORD(lparam);
+        if (ev == WM_LBUTTONUP) {
+            if (GetTickCount() - last_tray_dblclick_tick_ > static_cast<DWORD>(GetDoubleClickTime())) {
+                GetCursorPos(&tray_click_pt_);
+                SetTimer(hwnd_, TimerTrayClick, static_cast<UINT>(GetDoubleClickTime()), nullptr);
+            }
+        } else if (ev == WM_LBUTTONDBLCLK) {
+            KillTimer(hwnd_, TimerTrayClick);
+            last_tray_dblclick_tick_ = GetTickCount();
+            open_show();
+        } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+            KillTimer(hwnd_, TimerTrayClick);
+            POINT pt{};
+            GetCursorPos(&pt);
+            show_tray_menu(pt);
+        }
+        return 0;
+    }
+    case WM_APP_SHOW:
+        open_show();
+        return 0;
+    case WM_APP_QUIT:
+        closing_ = true;
+        DestroyWindow(hwnd_);
+        return 0;
+    case WM_APP_UPDATE: {
+        std::unique_ptr<UpdateMessage> msg(reinterpret_cast<UpdateMessage*>(lparam));
+        settings_on_update_message(std::move(msg));
+        return 0;
+    }
+    case WM_CLOSE:
+        if (settings_.minimize_to_tray && tray_added_ && !closing_) {
+            ShowWindow(hwnd_, SW_HIDE);
+            return 0;
+        }
+        DestroyWindow(hwnd_);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd_, msg, wparam, lparam);
+}
+
+bool MainWindow::on_create(HINSTANCE instance)
+{
+    instance_ = instance;
+    page_ = settings_.nav_page;
+    if (page_ < 0 || page_ >= PageCount)
+        page_ = PageProcesses;
+
+    rebuild_fonts();
+    sample_now();
+    refresh_services();
+    refresh_startup();
+    refresh_users();
+    refresh_cleaner();
+    refresh_taskmgr_replace();
+    {
+        std::wstring text;
+        if (read_text_file(history_path(), text))
+            history_ = core::history_parse(text);
+    }
+
+    if (!silent_ && settings_.show_tray)
+        tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+    apply_window_theme(hwnd_, theme_);
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    client_w_ = rc.right - rc.left;
+    client_h_ = rc.bottom - rc.top;
+    relayout();
+
+    link_ready_ = false;
+    if (!ltm_dev_mode()) {
+        link_ready_ = lightlink_init(kLinkKeyTaskMgr) != 0;
+        if (link_ready_)
+            publish_link_state();
+    }
+    const ULONGLONG now = GetTickCount64();
+    last_tick_ms_ = now;
+    last_refresh_ms_ = now;
+    last_history_flush_ms_ = now;
+    last_link_publish_ms_ = now;
+    last_cleaner_refresh_ms_ = now;
+    SetTimer(hwnd_, TimerTick, kTickMs, nullptr);
+    created_ = true;
+    return true;
+}
+
+void MainWindow::on_destroy()
+{
+    closing_ = true;
+    KillTimer(hwnd_, TimerTick);
+    KillTimer(hwnd_, TimerStatus);
+    KillTimer(hwnd_, TimerTrayClick);
+    if (history_dirty_)
+        flush_history();
+    if (tray_added_) {
+        tray_.remove();
+        tray_added_ = false;
+    }
+    if (icon_big_) {
+        DestroyIcon(icon_big_);
+        icon_big_ = nullptr;
+    }
+    if (icon_small_) {
+        DestroyIcon(icon_small_);
+        icon_small_ = nullptr;
+    }
+    if (icon_sidebar_) {
+        DestroyIcon(icon_sidebar_);
+        icon_sidebar_ = nullptr;
+    }
+    PostQuitMessage(0);
+}
+
+void MainWindow::rebuild_fonts()
+{
+    fonts_ = make_ui_fonts(dpi_, 100);
+}
+
+void MainWindow::update_icons()
+{
+    HICON nb = create_themed_app_icon(theme_, GetSystemMetrics(SM_CXICON));
+    HICON ns = create_themed_app_icon(theme_, GetSystemMetrics(SM_CXSMICON));
+    if (nb) {
+        if (icon_big_)
+            DestroyIcon(icon_big_);
+        icon_big_ = nb;
+    }
+    if (ns) {
+        if (icon_small_)
+            DestroyIcon(icon_small_);
+        icon_small_ = ns;
+    }
+    if (HICON nb_side = create_themed_app_icon(theme_, s(24))) {
+        if (icon_sidebar_)
+            DestroyIcon(icon_sidebar_);
+        icon_sidebar_ = nb_side;
+    }
+    if (hwnd_) {
+        SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(icon_big_));
+        SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(icon_small_));
+        SetClassLongPtrW(hwnd_, GCLP_HICON, reinterpret_cast<LONG_PTR>(icon_big_));
+        SetClassLongPtrW(hwnd_, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(icon_small_));
+    }
+    if (tray_added_ && icon_big_)
+        tray_.update_icon(icon_big_);
+}
+
+void MainWindow::on_size()
+{
+    if (client_w_ <= 0 || client_h_ <= 0)
+        return;
+    relayout();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_dpi_changed(int new_dpi, const RECT* suggested)
+{
+    if (new_dpi >= 96)
+        dpi_ = new_dpi;
+    rebuild_fonts();
+    update_icons();
+    if (suggested)
+        SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT rc{};
+    GetClientRect(hwnd_, &rc);
+    client_w_ = rc.right - rc.left;
+    client_h_ = rc.bottom - rc.top;
+    relayout();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    UpdateWindow(hwnd_);
+}
+
+void MainWindow::on_theme_changed()
+{
+    theme_ = load_theme(settings_.theme_mode);
+    update_icons();
+    apply_window_theme(hwnd_, theme_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::relayout()
+{
+    const int W = client_w_, H = client_h_;
+    lt_ = Layout{};
+    lt_.sidebar = RECT{ 0, 0, s(kSidebarWidth), H };
+    const int cx0 = s(kSidebarWidth) + s(16);
+    const int cx1 = W - s(16);
+    lt_.header = RECT{ cx0, 0, cx1, s(60) };
+    lt_.title = RECT{ cx0, s(10), cx1, s(36) };
+    lt_.subtitle = RECT{ cx0, s(36), cx1, s(54) };
+
+    // LightCleaner pill sits on the right of the header; the search box is
+    // placed to its left when the current page supports searching.
+    const std::wstring pill_label = cleaner_pill_label();
+    const int pill_text_w = static_cast<int>(text_measure(fonts_.small_strong, pill_label).cx);
+    const int pill_w = std::min(s(260), std::max(s(110), pill_text_w + s(34)));
+    const int pill_h = s(28), pill_y = s(12);
+    lt_.cleaner_pill = RECT{ cx1 - pill_w, pill_y, cx1, pill_y + pill_h };
+
+    lt_.search_visible = page_uses_search(page_);
+    if (lt_.search_visible) {
+        const int avail = cx1 - cx0 - pill_w - s(16);
+        const int sw = std::min(s(260), std::max(s(120), avail));
+        lt_.search = RECT{ lt_.cleaner_pill.left - s(10) - sw, s(11), lt_.cleaner_pill.left - s(10),
+                           s(11) + s(30) };
+    } else {
+        lt_.search = RECT{};
+    }
+    const int hdr_right = std::max(cx0 + s(120),
+                                   static_cast<int>(lt_.search_visible ? lt_.search.left : lt_.cleaner_pill.left) - s(12));
+    lt_.title.right = hdr_right;
+    lt_.subtitle.right = hdr_right;
+
+    lt_.content = RECT{ cx0, s(64), cx1, std::max(s(64), H - s(30)) };
+    lt_.page_area = lt_.content;
+    lt_.footer = RECT{ s(kSidebarWidth), std::max(0, H - s(26)), W, H };
+}
+
+void MainWindow::switch_page(int page)
+{
+    if (page < 0 || page >= PageCount || page == page_)
+        return;
+    page_ = page;
+    focus_ = FocusNone;
+    search_edit_.active = false;
+    settings_.nav_page = page;
+    persist_settings();
+    if (page == PageServices)
+        refresh_services();
+    else if (page == PageStartup)
+        refresh_startup();
+    else if (page == PageUsers)
+        refresh_users();
+    else if (page == PageCleaner)
+        refresh_cleaner();
+    else if (page == PageSettings)
+        refresh_taskmgr_replace();
+    relayout();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::apply_theme_mode(int theme_mode)
+{
+    if (theme_mode < 0 || theme_mode > 2)
+        theme_mode = 0;
+    settings_.theme_mode = theme_mode;
+    theme_ = load_theme(theme_mode);
+    if (hwnd_) {
+        update_icons();
+        apply_window_theme(hwnd_, theme_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    persist_settings();
+}
+
+void MainWindow::set_status(const std::wstring& text, bool sticky)
+{
+    status_ = text;
+    status_sticky_ = sticky;
+    if (hwnd_) {
+        KillTimer(hwnd_, TimerStatus);
+        if (!sticky && !text.empty())
+            SetTimer(hwnd_, TimerStatus, 5000, nullptr);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::load_settings()
+{
+    settings_ = core::Settings{};
+    std::wstring text;
+    if (read_text_file(config_path(), text))
+        settings_parse(text, settings_);
+    if (settings_.refresh_ms != 500 && settings_.refresh_ms != 1000 && settings_.refresh_ms != 2000)
+        settings_.refresh_ms = 1000;
+    if (settings_.theme_mode < 0 || settings_.theme_mode > 2)
+        settings_.theme_mode = 0;
+    if (settings_.window_w < 900 || settings_.window_w > 6000)
+        settings_.window_w = 1180;
+    if (settings_.window_h < 600 || settings_.window_h > 4000)
+        settings_.window_h = 760;
+    if (settings_.nav_page < 0 || settings_.nav_page >= PageCount)
+        settings_.nav_page = PageProcesses;
+}
+
+void MainWindow::persist_settings()
+{
+    settings_.nav_page = page_;
+    write_text_file_atomic(config_path(), settings_serialize(settings_));
+}
+
+void MainWindow::flush_history()
+{
+    if (write_text_file_atomic(history_path(), core::history_serialize(history_)))
+        history_dirty_ = false;
+}
+
+void MainWindow::sample_now()
+{
+    snapshot_ = processes_.sample();
+    perf_data_ = perf_.sample();
+    const uint64_t now_ms = now_unix_ms_epoch();
+    core::history_merge(history_, snapshot_, now_ms);
+    history_dirty_ = true;
+    if (settings_.alerts_enabled)
+        alerts_.tick(snapshot_, now_ms);
+    else
+        alerts_.reset();
+    sampled_once_ = true;
+}
+
+void MainWindow::publish_link_state()
+{
+    if (!link_ready_ || ltm_dev_mode())
+        return;
+    platform::TaskMgrLinkSummary sum;
+    sum.cpu_percent = perf_data_.cpu_percent;
+    sum.mem_percent = perf_data_.mem_used_percent;
+    sum.uptime_ms = perf_data_.uptime_ms;
+    sum.process_count = static_cast<uint32_t>(snapshot_.processes.size());
+    double best = -1.0;
+    for (const core::ProcessInfo& p : snapshot_.processes) {
+        if (p.cpu_percent > best) {
+            best = p.cpu_percent;
+            sum.top_process = p.display_name.empty() ? p.name : p.display_name;
+            sum.top_process_cpu = p.cpu_percent;
+        }
+    }
+    platform::publish_taskmgr_state(sum);
+}
+
+bool MainWindow::on_setcursor()
+{
+    bool sizewe = false;
+    switch (page_) {
+    case PageProcesses: sizewe = processes_view_.drag_resize || processes_view_.cursor_sizewe; break;
+    case PageDetails: sizewe = details_view_.drag_resize || details_view_.cursor_sizewe; break;
+    default: break;
+    }
+    if (!sizewe)
+        return false;
+    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+    return true;
+}
+
+void MainWindow::on_mouse_move(POINT pt)
+{
+    mouse_ = pt;
+    switch (page_) {
+    case PageProcesses: mouse_processes_move(pt); break;
+    case PagePerformance: mouse_performance_move(pt); break;
+    case PageHistory: mouse_history_move(pt); break;
+    case PageStartup: mouse_startup_move(pt); break;
+    case PageUsers: mouse_users_move(pt); break;
+    case PageDetails: mouse_details_move(pt); break;
+    case PageServices: mouse_services_move(pt); break;
+    case PageCleaner: mouse_cleaner_move(pt); break;
+    case PageSettings: mouse_settings_move(pt); break;
+    default: break;
+    }
+    if (hwnd_) {
+        on_setcursor();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::on_lbutton_down(POINT pt)
+{
+    mouse_ = pt;
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+    // Sidebar navigation.
+    if (rect_contains(lt_.sidebar, pt)) {
+        for (int i = 0; i < kNavCount; ++i) {
+            if (rect_contains(nav_item_rect(i), pt)) {
+                switch_page(i);
+                return;
+            }
+        }
+        return;
+    }
+
+    // Header: search box and LightCleaner pill.
+    if (lt_.search_visible && rect_contains(lt_.search, pt)) {
+        focus_ = FocusSearch;
+        search_edit_.active = true;
+        search_edit_.select_all_text();
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (rect_contains(lt_.cleaner_pill, pt)) {
+        if (cleaner_.installed)
+            do_cleaner_open();
+        else
+            set_status(L"LightCleaner is not installed.");
+        return;
+    }
+
+    switch (page_) {
+    case PageProcesses: mouse_processes_down(pt, false); break;
+    case PagePerformance: mouse_performance_down(pt, false); break;
+    case PageHistory: mouse_history_down(pt, false); break;
+    case PageStartup: mouse_startup_down(pt, false); break;
+    case PageUsers: mouse_users_down(pt, false); break;
+    case PageDetails: mouse_details_down(pt, false); break;
+    case PageServices: mouse_services_down(pt, false); break;
+    case PageCleaner: mouse_cleaner_down(pt, false); break;
+    case PageSettings: mouse_settings_down(pt, false); break;
+    default: break;
+    }
+    (void)ctrl;
+    (void)shift;
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_lbutton_up(POINT pt)
+{
+    mouse_ = pt;
+    switch (page_) {
+    case PageProcesses: mouse_processes_up(pt); break;
+    case PagePerformance: mouse_performance_up(pt); break;
+    case PageHistory: mouse_history_up(pt); break;
+    case PageStartup: mouse_startup_up(pt); break;
+    case PageUsers: mouse_users_up(pt); break;
+    case PageDetails: mouse_details_up(pt); break;
+    case PageServices: mouse_services_up(pt); break;
+    case PageCleaner: mouse_cleaner_up(pt); break;
+    case PageSettings: mouse_settings_up(pt); break;
+    default: break;
+    }
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_rbutton_up(POINT pt)
+{
+    mouse_ = pt;
+    switch (page_) {
+    case PageProcesses: mouse_processes_down(pt, true); break;
+    case PagePerformance: mouse_performance_down(pt, true); break;
+    case PageHistory: mouse_history_down(pt, true); break;
+    case PageStartup: mouse_startup_down(pt, true); break;
+    case PageUsers: mouse_users_down(pt, true); break;
+    case PageDetails: mouse_details_down(pt, true); break;
+    case PageServices: mouse_services_down(pt, true); break;
+    case PageCleaner: mouse_cleaner_down(pt, true); break;
+    case PageSettings: mouse_settings_down(pt, true); break;
+    default: break;
+    }
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_mouse_wheel(int delta, POINT pt)
+{
+    if (delta / WHEEL_DELTA == 0)
+        return;
+    bool handled = false;
+    switch (page_) {
+    case PageProcesses: handled = wheel_processes(delta, pt); break;
+    case PagePerformance: handled = wheel_performance(delta, pt); break;
+    case PageHistory: handled = wheel_history(delta, pt); break;
+    case PageStartup: handled = wheel_startup(delta, pt); break;
+    case PageUsers: handled = wheel_users(delta, pt); break;
+    case PageDetails: handled = wheel_details(delta, pt); break;
+    case PageServices: handled = wheel_services(delta, pt); break;
+    case PageCleaner: handled = wheel_cleaner(delta, pt); break;
+    case PageSettings: handled = wheel_settings(delta, pt); break;
+    default: break;
+    }
+    if (handled && hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_mouse_leave()
+{
+    mouse_ = POINT{ -100000, -100000 };
+    processes_view_.hover_divider = -1;
+    processes_view_.cursor_sizewe = false;
+    details_view_.hover_divider = -1;
+    details_view_.cursor_sizewe = false;
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_key_down(UINT vk)
+{
+    const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+    if (vk == VK_ESCAPE && focus_ == FocusSearch) {
+        focus_ = FocusNone;
+        search_edit_.active = false;
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if ((vk == 'F' || vk == 'f') && ctrl && page_uses_search(page_)) {
+        focus_ = FocusSearch;
+        search_edit_.active = true;
+        search_edit_.select_all_text();
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
+    if (focus_ == FocusSearch && search_edit_.active) {
+        if (ctrl && (vk == 'V' || vk == 'v')) {
+            std::wstring clip = clipboard_get_text();
+            std::wstring single;
+            for (wchar_t ch : clip) {
+                if (ch == L'\r' || ch == L'\n')
+                    continue;
+                single.push_back(ch);
+            }
+            search_edit_.insert(single);
+            if (hwnd_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (ctrl && (vk == 'C' || vk == 'c')) {
+            if (search_edit_.has_selection()) {
+                size_t lo = std::min(search_edit_.caret, search_edit_.anchor);
+                size_t hi = std::max(search_edit_.caret, search_edit_.anchor);
+                clipboard_set_text(search_edit_.text.substr(lo, hi - lo));
+            }
+            return;
+        }
+        if (vk == VK_RETURN) {
+            bool handled = false;
+            switch (page_) {
+            case PageProcesses: handled = key_processes_down(vk, ctrl, shift); break;
+            case PageDetails: handled = key_details_down(vk, ctrl, shift); break;
+            case PageServices: handled = key_services_down(vk, ctrl, shift); break;
+            case PageStartup: handled = key_startup_down(vk, ctrl, shift); break;
+            default: break;
+            }
+            if (handled && hwnd_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (search_edit_.handle_key(vk, ctrl, shift)) {
+            if (hwnd_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+    }
+
+    bool handled = false;
+    switch (page_) {
+    case PageProcesses: handled = key_processes_down(vk, ctrl, shift); break;
+    case PagePerformance: handled = key_performance_down(vk, ctrl, shift); break;
+    case PageHistory: handled = key_history_down(vk, ctrl, shift); break;
+    case PageStartup: handled = key_startup_down(vk, ctrl, shift); break;
+    case PageUsers: handled = key_users_down(vk, ctrl, shift); break;
+    case PageDetails: handled = key_details_down(vk, ctrl, shift); break;
+    case PageServices: handled = key_services_down(vk, ctrl, shift); break;
+    case PageCleaner: handled = key_cleaner_down(vk, ctrl, shift); break;
+    case PageSettings: handled = key_settings_down(vk, ctrl, shift); break;
+    default: break;
+    }
+    if (handled && hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_char(wchar_t ch)
+{
+    if (ch < 0x20 && ch != L'\t')
+        return;
+    if (focus_ == FocusSearch && search_edit_.active) {
+        search_edit_.handle_char(ch, 256);
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::on_timer(UINT_PTR id)
+{
+    if (id == TimerStatus) {
+        if (!status_sticky_ && !status_.empty()) {
+            status_.clear();
+            if (hwnd_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+    if (id == TimerTrayClick) {
+        KillTimer(hwnd_, TimerTrayClick);
+        if (GetTickCount() - last_tray_dblclick_tick_ > static_cast<DWORD>(GetDoubleClickTime())) {
+            last_tray_dblclick_tick_ = GetTickCount();
+            if (IsIconic(hwnd_))
+                ShowWindow(hwnd_, SW_RESTORE);
+            else if (!IsWindowVisible(hwnd_))
+                open_show();
+            else
+                ShowWindow(hwnd_, SW_SHOW);
+            SetForegroundWindow(hwnd_);
+        }
+        return;
+    }
+    if (id != TimerTick)
+        return;
+    const ULONGLONG now = GetTickCount64();
+    last_tick_ms_ = now;
+    const ULONGLONG refresh = static_cast<ULONGLONG>(std::max(250, settings_.refresh_ms));
+    if (!sampled_once_ || now - last_refresh_ms_ >= refresh) {
+        sample_now();
+        last_refresh_ms_ = now;
+    }
+    if (now - last_cleaner_refresh_ms_ >= 5000) {
+        refresh_cleaner();
+        last_cleaner_refresh_ms_ = now;
+    }
+    if (now - last_link_publish_ms_ >= 2000) {
+        publish_link_state();
+        last_link_publish_ms_ = now;
+    }
+    if (now - last_history_flush_ms_ >= 60000) {
+        if (history_dirty_)
+            flush_history();
+        last_history_flush_ms_ = now;
+    }
+    caret_on_ = !caret_on_;
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::on_tray_event()
+{
+}
+
+void MainWindow::show_tray_menu(POINT screen_pt)
+{
+    std::vector<ThemedMenuSpec> specs;
+    specs.emplace_back(L"Open LightTaskMgr", 1);
+    specs.emplace_back(L"", 0, true);
+    specs.emplace_back(L"Exit", 2);
+    const int id = show_themed_menu(hwnd_, theme_, fonts_, dpi_, screen_pt, specs);
+    if (id == 1) {
+        open_show();
+    } else if (id == 2) {
+        closing_ = true;
+        DestroyWindow(hwnd_);
+    }
+}
+
+void MainWindow::on_paint(HDC dc, const RECT* dirty)
+{
+    if (client_w_ <= 0 || client_h_ <= 0)
+        return;
+    Canvas c;
+    (void)dirty;
+    if (!c.begin(dc, client_w_, client_h_, theme_.bg, dpi_, 0, 0))
+        return;
+    draw_frame(c);
+    switch (page_) {
+    case PageProcesses: paint_processes(c); break;
+    case PagePerformance: paint_performance(c); break;
+    case PageHistory: paint_history(c); break;
+    case PageStartup: paint_startup(c); break;
+    case PageUsers: paint_users(c); break;
+    case PageDetails: paint_details(c); break;
+    case PageServices: paint_services(c); break;
+    case PageCleaner: paint_cleaner(c); break;
+    case PageSettings: paint_settings(c); break;
+    default: break;
+    }
+    c.end(0, 0);
+}
+
+void MainWindow::draw_frame(Canvas& c)
+{
+    draw_sidebar(c);
+    draw_header(c);
+
+    // 1px divider between sidebar and content.
+    const int sx = lt_.sidebar.right - 1;
+    c.fill_rect(sx, 0, sx + 1, client_h_, theme_.border);
+    draw_status_strip(c);
+}
+
+void MainWindow::draw_sidebar(Canvas& c)
+{
+    const int right = lt_.sidebar.right - s(12);
+    if (icon_sidebar_)
+        DrawIconEx(c.dc(), s(20) - c.origin_x(), s(18) - c.origin_y(), icon_sidebar_, s(24), s(24), 0, nullptr, DI_NORMAL);
+    c.text(fonts_.wordmark, L"LightTaskMgr", RECT{ s(52), s(15), lt_.sidebar.right - s(8), s(45) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text);
+    c.text(fonts_.section, L"MONITOR", RECT{ s(20), s(58), right, s(72) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.text2);
+
+    for (int i = 0; i < kNavCount; ++i) {
+        const RECT r = nav_item_rect(i);
+        const bool selected = (page_ == i);
+        const bool hover = rect_contains(r, mouse_);
+        if (selected) {
+            c.round_fill(r.left, r.top, r.right, r.bottom, s(7), style_selected_side(theme_));
+            c.round_fill(r.left, r.top + s(8), r.left + s(3), r.bottom - s(8), s(1), theme_.accent);
+        } else if (hover) {
+            c.round_fill(r.left, r.top, r.right, r.bottom, s(7), style_hover_fill(theme_));
+        }
+        const COLORREF fg = selected ? theme_.text : (hover ? theme_.text : theme_.text2);
+        c.text(fonts_.icons, kNavGlyphs[i], RECT{ r.left + s(12), r.top, r.left + s(36), r.bottom },
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, selected ? theme_.accent : fg);
+        c.text(selected ? fonts_.body_strong : fonts_.body, kNavLabels[i],
+               RECT{ r.left + s(44), r.top, r.right - s(6), r.bottom },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg);
+    }
+
+    c.text(fonts_.small, L"v" LIGHTTASKMGR_VERSION_WIDE,
+           RECT{ s(20), lt_.sidebar.bottom - s(34), right, lt_.sidebar.bottom - s(16) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, theme_.text2);
+}
+
+void MainWindow::draw_header(Canvas& c)
+{
+    c.text(fonts_.title, kPageTitles[page_], lt_.title,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text);
+    c.text(fonts_.small, kPageSubtitles[page_], lt_.subtitle,
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text2);
+
+    if (lt_.search_visible) {
+        draw_text_edit(c, fonts_.body, search_edit_, lt_.search, theme_.text, theme_.text2,
+                       L"Search name, PID, cpu>20, mem>500 \u2026", focus_ == FocusSearch,
+                       theme_.control, focus_ == FocusSearch ? theme_.accent : theme_.border, theme_.accent);
+    }
+
+    // LightCleaner pill (accent chip; disabled look when not installed).
+    const RECT r = lt_.cleaner_pill;
+    const bool installed = cleaner_.installed;
+    const bool hover = installed && rect_contains(r, mouse_);
+    const COLORREF bg = installed ? (hover ? style_chip_hover(theme_) : style_chip_bg(theme_))
+                                 : style_hover_fill(theme_);
+    const COLORREF edge = installed ? blend_color(theme_.accent, theme_.bg, 0.55) : theme_.border;
+    const COLORREF fg = installed ? theme_.text : style_disabled(theme_);
+    c.boxed(r.left, r.top, r.right, r.bottom, (r.bottom - r.top) / 2, bg, edge);
+    const int text_left = r.left + (installed ? s(24) : s(12));
+    if (installed)
+        c.fill_circle(r.left + s(13), (r.top + r.bottom) / 2, s(3), theme_.accent);
+    c.text(fonts_.small_strong, cleaner_pill_label(),
+           RECT{ text_left, r.top, r.right - s(10), r.bottom },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg);
+}
+
+void MainWindow::draw_status_strip(Canvas& c)
+{
+    const RECT& f = lt_.footer;
+    if (f.bottom <= f.top)
+        return;
+    c.fill_rect(f.left, f.top, f.right, f.top + 1, theme_.border);
+    if (status_.empty())
+        return;
+    c.text(fonts_.small, status_, RECT{ f.left + s(16), f.top + 1, f.right - s(16), f.bottom },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text2);
+}
+
+// ---------------------------------------------------------------- painters
+
+void MainWindow::paint_btn(Canvas& c, RECT r, const std::wstring& label, ButtonKind kind, bool hovered,
+                           bool disabled)
+{
+    if (disabled)
+        hovered = false;
+    COLORREF fill = theme_.control, edge = theme_.border, fg = theme_.text;
+    switch (kind) {
+    case ButtonKind::Accent:
+        fill = hovered ? style_accent_hover(theme_) : theme_.accent;
+        edge = fill;
+        fg = theme_.on_accent;
+        break;
+    case ButtonKind::Neutral:
+        fill = hovered ? theme_.hover : theme_.control;
+        edge = theme_.border;
+        fg = theme_.text;
+        break;
+    case ButtonKind::Danger:
+        fill = hovered ? blend_color(theme_.bad, theme_.text, 0.12) : theme_.bad;
+        edge = fill;
+        fg = theme_.dark ? RGB(0, 0, 0) : RGB(255, 255, 255);
+        break;
+    case ButtonKind::Link:
+        if (hovered)
+            c.round_fill(r.left, r.top, r.right, r.bottom, s(6), style_hover_fill(theme_));
+        c.text(fonts_.button, label, inset_rect(r, s(6), 0),
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+               disabled ? style_disabled(theme_) : theme_.accent);
+        return;
+    case ButtonKind::Ghost:
+        fill = hovered ? style_hover_fill(theme_) : theme_.bg;
+        edge = hovered ? theme_.border : theme_.bg;
+        fg = theme_.text2;
+        break;
+    }
+    if (disabled) {
+        fill = theme_.control;
+        edge = theme_.border;
+        fg = style_disabled(theme_);
+    }
+    c.boxed(r.left, r.top, r.right, r.bottom, s(6), fill, edge);
+    c.text(fonts_.button, label, inset_rect(r, s(6), 0),
+           DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg);
+}
+
+void MainWindow::paint_check(Canvas& c, RECT box, bool checked, bool tri_mid, bool disabled, bool hovered)
+{
+    const int rad = s(4);
+    COLORREF bg = theme_.bg, edge = blend_color(theme_.bg, theme_.text2, 0.65);
+    if (checked || tri_mid) {
+        bg = theme_.accent;
+        edge = theme_.accent;
+    }
+    if (hovered && !disabled && !checked && !tri_mid)
+        edge = theme_.accent;
+    if (disabled) {
+        bg = theme_.control;
+        edge = theme_.border;
+    }
+    c.boxed(box.left, box.top, box.right, box.bottom, rad, bg, edge);
+    int cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
+    if (disabled)
+        return;
+    if (checked) {
+        c.text(fonts_.icons_small, L"\uE73E", box, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+               theme_.on_accent);
+    } else if (tri_mid) {
+        int h = std::max(2, s(2)), w = std::max(6, static_cast<int>(box.right - box.left) / 2 - s(1));
+        c.fill_rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, theme_.on_accent);
+    }
+}
+
+void MainWindow::paint_check_row(Canvas& c, RECT row, RECT box, const std::wstring& label, bool checked,
+                                 bool disabled)
+{
+    bool hovered = rect_contains(row, mouse_);
+    paint_check(c, box, checked, false, disabled, hovered);
+    c.text(fonts_.body, label, RECT{ box.right + s(10), row.top, row.right, row.bottom },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+           disabled ? style_disabled(theme_) : theme_.text);
+}
+
+int MainWindow::badge_width(Canvas& c, const std::wstring& text) const
+{
+    const SIZE ts = c.text_size(fonts_.small_strong, text);
+    return static_cast<int>(ts.cx) + s(16);
+}
+
+void MainWindow::paint_badge(Canvas& c, int right_x, int mid_y, const std::wstring& text, COLORREF fg, COLORREF bg,
+                             int* left_out)
+{
+    const int w = badge_width(c, text);
+    const int h = s(20);
+    RECT r{ right_x - w, mid_y - h / 2, right_x, mid_y + h / 2 };
+    const COLORREF edge = blend_color(bg, fg, theme_.dark ? 0.30 : 0.20);
+    c.boxed(r.left, r.top, r.right, r.bottom, s(4), bg, edge);
+    c.text(fonts_.small_strong, text, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, fg);
+    if (left_out)
+        *left_out = r.left;
+}
+
+void MainWindow::paint_segmented(Canvas& c, const std::vector<RECT>& pills, const std::vector<std::wstring>& labels,
+                                 int active_idx, POINT mouse_pt)
+{
+    for (size_t i = 0; i < pills.size() && i < labels.size(); ++i) {
+        RECT r = pills[i];
+        bool active = static_cast<int>(i) == active_idx;
+        bool hover = rect_contains(r, mouse_pt);
+        COLORREF fill = active ? theme_.accent : (hover ? style_hover_fill(theme_) : theme_.bg);
+        COLORREF edge = active ? theme_.accent : theme_.border;
+        COLORREF fg = active ? theme_.on_accent : (hover ? theme_.text : theme_.text2);
+        c.boxed(r.left, r.top, r.right, r.bottom, s(6), fill, edge);
+        c.text(active ? fonts_.small_strong : fonts_.small, labels[i], inset_rect(r, s(4), 0),
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg);
+    }
+}
+
+void MainWindow::paint_empty(Canvas& c, RECT area, const std::wstring& title, const std::wstring& hint)
+{
+    int cy = (area.top + area.bottom) / 2;
+    RECT tr{ area.left + s(24), cy - s(26), area.right - s(24), cy - s(2) };
+    c.text(fonts_.body_strong, title, tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+           theme_.text2);
+    RECT hr{ area.left + s(24), cy, area.right - s(24), cy + s(22) };
+    c.text(fonts_.small, hint, hr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+           style_disabled(theme_));
+}
+
+void MainWindow::paint_stepper(Canvas& c, RECT minus_r, RECT val_r, RECT plus_r, const std::wstring& value,
+                               POINT mouse_pt, bool enabled)
+{
+    auto draw_step = [&](RECT r, const wchar_t* glyph) {
+        bool hover = enabled && rect_contains(r, mouse_pt);
+        COLORREF fill = hover ? theme_.hover : theme_.control;
+        COLORREF edge = theme_.border;
+        c.boxed(r.left, r.top, r.right, r.bottom, s(5), fill, edge);
+        c.text(fonts_.icons_small, glyph, r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+               enabled ? theme_.text : style_disabled(theme_));
+    };
+    draw_step(minus_r, L"\uE738"); // Remove (minus)
+    draw_step(plus_r, L"\uE710");  // Add (plus)
+    c.text(fonts_.body_strong, value, val_r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+           enabled ? theme_.text : style_disabled(theme_));
+}
+
+void MainWindow::paint_card(Canvas& c, RECT r, bool hovered)
+{
+    c.boxed(r.left, r.top, r.right, r.bottom, s(8), hovered ? style_hover_card(theme_) : theme_.card,
+            theme_.border);
+}
+
+void MainWindow::paint_page_stub(Canvas& c, const std::wstring& title, const std::wstring& hint)
+{
+    RECT area = lt_.content;
+    if (area.right <= area.left || area.bottom <= area.top)
+        return;
+    paint_card(c, area);
+    c.text(fonts_.title, title,
+           RECT{ area.left + s(18), area.top + s(14), area.right - s(18), area.top + s(44) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text);
+    c.text(fonts_.small, hint,
+           RECT{ area.left + s(18), area.top + s(46), area.right - s(18), area.top + s(68) },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, theme_.text2);
+    paint_empty(c, RECT{ area.left, area.top + s(76), area.right, area.bottom }, L"Page placeholder",
+                L"The full page lands in the next build phase.");
+}
+
+// ------------------------------------------------------------- actions
+
+void MainWindow::do_end_task(uint32_t pid, const std::wstring& name, bool tree)
+{
+    if (pid == 0 || action_is_protected(pid, name)) {
+        set_status(L"This is a protected system process and cannot be ended.");
+        return;
+    }
+    const std::wstring shown = name.empty() ? (L"PID " + std::to_wstring(pid)) : name;
+    const std::wstring title = tree ? L"End process tree" : L"End task";
+    const std::wstring message =
+        tree ? (L"End \u201C" + shown + L"\u201D and all of its child processes?\n\nUnsaved data in these processes will be lost.")
+             : (L"End \u201C" + shown + L"\u201D?\n\nUnsaved data in this app will be lost.");
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                 { tree ? L"End tree" : L"End task", L"Cancel" }, 0, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = action_terminate(pid, tree);
+    if (!res.ok) {
+        set_status(res.message.empty() ? L"Could not end the task." : res.message);
+        return;
+    }
+    set_status(tree ? (L"Ended process tree of " + shown + L".") : (L"Ended " + shown + L"."));
+    if (hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_efficiency(uint32_t pid, bool enable)
+{
+    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
+    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
+    const std::wstring title = enable ? L"Enable efficiency mode" : L"Disable efficiency mode";
+    const std::wstring message =
+        enable ? (L"Put \u201C" + shown + L"\u201D into efficiency mode?\n\nWindows lowers its priority and throttles background CPU usage.")
+               : (L"Take \u201C" + shown + L"\u201D out of efficiency mode?\n\nIt will run at normal priority again.");
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                 { enable ? L"Enable" : L"Disable", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = action_set_efficiency(pid, enable);
+    set_status(res.ok ? (enable ? (L"Efficiency mode enabled for " + shown + L".")
+                                : (L"Efficiency mode disabled for " + shown + L"."))
+                      : (res.message.empty() ? L"Could not change efficiency mode." : res.message));
+    if (res.ok && hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_suspend(uint32_t pid, bool suspend)
+{
+    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
+    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
+    const std::wstring title = suspend ? L"Suspend process" : L"Resume process";
+    const std::wstring message = suspend
+        ? (L"Suspend \u201C" + shown + L"\u201D?\n\nIts threads stop running until you resume it.")
+        : (L"Resume \u201C" + shown + L"\u201D?\n\nIts threads continue running.");
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                 { suspend ? L"Suspend" : L"Resume", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = action_suspend(pid, suspend);
+    set_status(res.ok ? (suspend ? (L"Suspended " + shown + L".") : (L"Resumed " + shown + L"."))
+                      : (res.message.empty() ? L"Could not change the process state." : res.message));
+    if (res.ok && hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_priority(uint32_t pid, uint32_t cls)
+{
+    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
+    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
+    const std::wstring label = priority_label(cls);
+    const std::wstring message = L"Set the priority of \u201C" + shown + L"\u201D to " + label + L"?";
+    const int r = dialog_message(hwnd_, theme_, dpi_, L"Set priority", message,
+                                 { L"Change priority", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = action_set_priority(pid, cls);
+    set_status(res.ok ? (L"Priority of " + shown + L" set to " + label + L".")
+                      : (res.message.empty() ? L"Could not change the priority." : res.message));
+    if (res.ok && hwnd_)
+        sample_now();
+}
+
+void MainWindow::do_dump(uint32_t pid)
+{
+    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
+    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
+    if (pid == 0 || action_is_protected(pid, shown)) {
+        set_status(L"This is a protected system process and cannot be dumped.");
+        return;
+    }
+    const std::wstring file = captures_dir() + L"\\" + sanitize_file_token(shown) + L"_" +
+                              std::to_wstring(pid) + L".dmp";
+    const std::wstring message = L"Create a memory dump of \u201C" + shown + L"\u201D?\n\nIt will be saved to:\n" + file;
+    const int r = dialog_message(hwnd_, theme_, dpi_, L"Create dump file", message,
+                                 { L"Create dump", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = action_create_dump(pid, file);
+    set_status(res.ok ? (L"Dump created: " + file)
+                      : (res.message.empty() ? L"Could not create the dump file." : res.message));
+}
+
+void MainWindow::do_open_location(const std::wstring& path)
+{
+    if (path.empty()) {
+        set_status(L"This process has no accessible file path.");
+        return;
+    }
+    const ActionResult res = action_open_location(path);
+    if (!res.ok)
+        set_status(res.message.empty() ? L"Could not open the file location." : res.message);
+}
+
+void MainWindow::do_properties(const std::wstring& path)
+{
+    if (path.empty()) {
+        set_status(L"This process has no accessible file path.");
+        return;
+    }
+    const ActionResult res = action_open_properties(path);
+    if (!res.ok)
+        set_status(res.message.empty() ? L"Could not open the file properties." : res.message);
+}
+
+void MainWindow::do_run_task()
+{
+    std::wstring command;
+    if (!dialog_prompt(hwnd_, theme_, dpi_, L"Run new task",
+                       L"Program or command to run (for example cmd.exe or notepad):", L"", command, L"Run"))
+        return;
+    // Trim leading/trailing whitespace before validating.
+    size_t b = command.find_first_not_of(L" \t\r\n");
+    size_t e = command.find_last_not_of(L" \t\r\n");
+    if (b == std::wstring::npos) {
+        set_status(L"No command entered.");
+        return;
+    }
+    command = command.substr(b, e - b + 1);
+    const ActionResult res = action_run_task(command, true);
+    set_status(res.ok ? (L"Started: " + command)
+                      : (res.message.empty() ? L"Could not start the task." : res.message));
+}
+
+void MainWindow::do_service_action(const std::wstring& name, ServiceAction act)
+{
+    if (act == ServiceAction::OpenConsole) {
+        platform::open_services_console();
+        return;
+    }
+    if (name.empty())
+        return;
+    if (act == ServiceAction::Start) {
+        const ActionResult res = platform::service_start(name);
+        set_status(res.ok ? (L"Starting service " + name + L"\u2026")
+                          : (res.message.empty() ? L"Could not start the service." : res.message));
+        refresh_services();
+        return;
+    }
+    const bool restart = act == ServiceAction::Restart;
+    const std::wstring title = restart ? L"Restart service" : L"Stop service";
+    const std::wstring message = restart
+        ? (L"Restart service \u201C" + name + L"\u201D?\n\nAnything depending on it may stop working until it starts again.")
+        : (L"Stop service \u201C" + name + L"\u201D?\n\nAnything depending on it may stop working.");
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                 { restart ? L"Restart" : L"Stop", L"Cancel" }, 0, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = restart ? platform::service_restart(name) : platform::service_stop(name);
+    set_status(res.ok ? ((restart ? L"Restarting service " : L"Stopping service ") + name + L"\u2026")
+                      : (res.message.empty() ? L"The service action failed." : res.message));
+    refresh_services();
+}
+
+void MainWindow::do_startup_toggle(const StartupEntry& entry, bool enable)
+{
+    const std::wstring shown = entry.name.empty() ? L"this item" : (L"\u201C" + entry.name + L"\u201D");
+    const std::wstring title = enable ? L"Enable startup app" : L"Disable startup app";
+    const std::wstring message = enable
+        ? (L"Enable " + shown + L" to start automatically when you sign in?")
+        : (L"Disable " + shown + L" from starting automatically when you sign in?");
+    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                 { enable ? L"Enable" : L"Disable", L"Cancel" }, -1, 1);
+    if (r != 0)
+        return;
+    const ActionResult res = startup_set_enabled(entry, enable);
+    set_status(res.ok ? ((enable ? L"Enabled " : L"Disabled ") + shown + L".")
+                      : (res.message.empty() ? L"Could not change the startup entry." : res.message));
+    refresh_startup();
+}
+
+void MainWindow::do_cleaner_open()
+{
+    const ActionResult res = cleaner_open();
+    set_status(res.ok ? L"Opening LightCleaner\u2026"
+                      : (res.message.empty() ? L"Could not open LightCleaner." : res.message));
+    refresh_cleaner();
+}
+
+void MainWindow::do_cleaner_boost()
+{
+    const ActionResult res = cleaner_boost();
+    set_status(res.ok ? L"Asked LightCleaner to boost this PC\u2026"
+                      : (res.message.empty() ? L"Could not reach LightCleaner." : res.message));
+    refresh_cleaner();
+}
+
+void MainWindow::do_cleaner_analyze()
+{
+    const ActionResult res = cleaner_analyze();
+    set_status(res.ok ? L"Asked LightCleaner to analyze junk files\u2026"
+                      : (res.message.empty() ? L"Could not reach LightCleaner." : res.message));
+    refresh_cleaner();
+}
+
+void MainWindow::do_cleaner_show()
+{
+    const ActionResult res = cleaner_show();
+    set_status(res.ok ? L"Opening LightCleaner\u2026"
+                      : (res.message.empty() ? L"Could not reach LightCleaner." : res.message));
+    refresh_cleaner();
+}
+
+void MainWindow::do_taskmgr_replace(bool enable)
+{
+    const std::wstring self = exe_path();
+    const TaskMgrReplaceInfo before = taskmgr_replace_query(self);
+    if (before.state == TaskMgrReplaceState::Conflict) {
+        const std::wstring detail =
+            before.detail.empty() ? L"Another app currently owns the Task Manager entry." : before.detail;
+        set_status(detail);
+        dialog_message(hwnd_, theme_, dpi_, L"Task Manager entry in use", detail, { L"OK" }, 0, 0);
+        refresh_taskmgr_replace();
+        return;
+    }
+    if (before.state == TaskMgrReplaceState::Error) {
+        const std::wstring detail =
+            before.detail.empty() ? L"Could not read the Task Manager entry." : before.detail;
+        set_status(detail);
+        dialog_message(hwnd_, theme_, dpi_, L"Task Manager entry", detail, { L"OK" }, 0, 0);
+        refresh_taskmgr_replace();
+        return;
+    }
+    const ActionResult res = enable ? taskmgr_replace_enable(self) : taskmgr_replace_disable(self);
+    if (res.ok) {
+        if (enable && res.message == L"already enabled")
+            set_status(L"Task Manager already opens LightTaskMgr.");
+        else
+            set_status(res.message.empty() ? (enable ? L"Task Manager opens LightTaskMgr."
+                                                     : L"Task Manager still opens Windows Task Manager.")
+                                           : res.message);
+    } else {
+        set_status(res.message.empty() ? L"Could not change the Task Manager entry." : res.message);
+    }
+    refresh_taskmgr_replace();
+}
+
+void MainWindow::refresh_taskmgr_replace()
+{
+    taskmgr_replace_ = taskmgr_replace_query(exe_path());
+}
+
+void MainWindow::refresh_services()
+{
+    services_ = platform::enumerate_services();
+}
+
+void MainWindow::refresh_startup()
+{
+    startup_ = enumerate_startup_entries();
+}
+
+void MainWindow::refresh_users()
+{
+    user_sessions_ = enumerate_user_sessions(snapshot_);
+}
+
+void MainWindow::refresh_cleaner()
+{
+    const std::wstring before = cleaner_pill_label();
+    cleaner_ = cleaner_detect();
+    if (cleaner_pill_label() != before && hwnd_)
+        relayout();
+}
+
+void MainWindow::delete_history()
+{
+    const std::wstring message =
+        L"Delete all usage history recorded by LightTaskMgr?\n\n"
+        L"This only clears the usage stats LightTaskMgr saved on this PC and cannot be undone.";
+    const int r = dialog_message(hwnd_, theme_, dpi_, L"Delete usage history", message,
+                                 { L"Delete history", L"Cancel" }, 0, 1);
+    if (r != 0)
+        return;
+    history_.clear();
+    history_dirty_ = true;
+    flush_history();
+    set_status(L"Usage history deleted.");
+}
