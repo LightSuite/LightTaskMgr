@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // Performance page data: current values, static labels and 60-sample history.
@@ -122,6 +123,9 @@ struct PerformanceData {
     std::vector<GpuPerf> gpus;
     bool npu_present = false;
     double npu_percent = 0.0;
+    // Per-process GPU% summed across engines (PID -> 0..100), from the same
+    // GPU Engine PDH sample as gpus. Empty until the first GPU sample lands.
+    std::unordered_map<uint32_t, double> gpu_by_pid;
 
     // 60-sample history rings (index 0 = newest, index 59 = oldest; 0..100 %).
     static constexpr int kMaxCoreHistory = 64;
@@ -137,6 +141,9 @@ struct PerformanceData {
     float net_sent_hist[60] = {};   // Mbps
     float net_recv_hist[60] = {};   // Mbps
 };
+
+// Total physical RAM in bytes (cheap; no PDH/counter work).
+uint64_t physical_memory_total_bytes();
 
 // Samples system performance for the Performance page (implemented by engine).
 class PerformanceSampler {

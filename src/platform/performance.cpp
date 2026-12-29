@@ -1204,9 +1204,19 @@ struct PerformanceSampler::Impl {
                 read_counter_array(npu_engine, npu_items);
         }
 
-        // Per adapter LUID -> per engine-type summed utilization.
+        // Per adapter LUID -> per engine-type summed utilization, and the
+        // per-process GPU% map (PID summed across engines, clamped to 100).
         std::unordered_map<uint64_t, std::map<std::wstring, double>> engines_by_luid;
+        std::unordered_map<uint32_t, double> gpu_by_pid;
         for (const auto& item : engine_items) {
+            const std::wstring low = lower_copy(item.first);
+            const size_t pid_pos = low.find(L"pid_");
+            if (pid_pos != std::wstring::npos) {
+                wchar_t* end = nullptr;
+                const unsigned long pid = std::wcstoul(low.c_str() + pid_pos + 4, &end, 10);
+                if (pid != 0)
+                    gpu_by_pid[static_cast<uint32_t>(pid)] += item.second;
+            }
             uint64_t key = 0;
             if (!parse_luid_key(item.first, key))
                 continue;
@@ -1215,6 +1225,9 @@ struct PerformanceSampler::Impl {
                 etype = L"3D";
             engines_by_luid[key][etype] += item.second;
         }
+        for (auto& kv : gpu_by_pid)
+            kv.second = std::max(0.0, std::min(100.0, kv.second));
+        data.gpu_by_pid = std::move(gpu_by_pid);
         std::unordered_map<uint64_t, double> util_by_luid;
         for (auto& kv : engines_by_luid) {
             double best = 0.0;
@@ -1444,11 +1457,18 @@ struct PerformanceSampler::Impl {
 PerformanceSampler::PerformanceSampler()
     : impl_(std::make_unique<Impl>())
 {
-    // Prime baselines so the first explicit sample reports real deltas.
-    impl_->sample_once();
+    // Construction stays cheap (no PDH/wildcard initialization); the first
+    // sample() primes the baselines and later samples report real deltas.
 }
 
 PerformanceSampler::~PerformanceSampler() = default;
+
+uint64_t physical_memory_total_bytes()
+{
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    return GlobalMemoryStatusEx(&mem) ? static_cast<uint64_t>(mem.ullTotalPhys) : 0;
+}
 
 const PerformanceData& PerformanceSampler::sample()
 {

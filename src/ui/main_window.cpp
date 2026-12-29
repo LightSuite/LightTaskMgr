@@ -152,6 +152,8 @@ std::wstring MainWindow::cleaner_pill_state() const
 
 std::wstring MainWindow::cleaner_pill_label() const
 {
+    if (!cleaner_known_)
+        return L"LightCleaner";
     return L"LightCleaner \u00B7 " + cleaner_pill_state();
 }
 
@@ -167,6 +169,7 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
     instance_ = instance;
     start_minimized_ = start_minimized;
     silent_ = start_silent;
+    cleaner_known_ = false; // header pill appears once deferred init reads LightCleaner state
 
     load_settings();
     theme_ = load_theme(settings_.theme_mode);
@@ -273,6 +276,43 @@ void MainWindow::open_show()
     else
         ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
+    sync_presence();
+    if (deferred_done_ && hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::sync_presence()
+{
+    const bool vis = interactive_visible();
+    if (vis == present_)
+        return;
+    present_ = vis;
+    if (!deferred_done_)
+        return;
+    if (vis) {
+        // Coming back from the tray/minimized state: restore fresh data right
+        // away instead of waiting for the next background tick.
+        refresh_cleaner();
+        sample_now();
+        last_refresh_ms_ = GetTickCount64();
+        last_cleaner_refresh_ms_ = last_refresh_ms_;
+        warm_sample_pending_ = false;
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+    } else {
+        // Parked in tray or minimized: release touched pages and stop graphs.
+        trim_working_set();
+    }
+    update_perf_activity();
+}
+
+void MainWindow::trim_working_set()
+{
+    // Called only when the app is parked in the tray (hide-to-tray or
+    // --minimized start): releases touched pages so idle tray memory is small;
+    // Windows pages them back in on the next show.
+    HANDLE proc = GetCurrentProcess();
+    SetProcessWorkingSetSize(proc, static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 
 LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -327,6 +367,8 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
                 }
             }
         }
+        if (created_)
+            sync_presence();
         return 0;
     }
     case WM_MOVE:
@@ -463,6 +505,18 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
             InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
+    case WM_APP_DEFERRED_INIT:
+        if (!deferred_done_)
+            run_deferred_init();
+        return 0;
+    case WM_APP_PERF:
+        apply_perf_result();
+        return 0;
+    case WM_APP_SYSINFO: {
+        std::unique_ptr<SysInfoMessage> msg(reinterpret_cast<SysInfoMessage*>(lparam));
+        apply_sysinfo_message(std::move(msg));
+        return 0;
+    }
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wparam);
         wchar_t buf[1024] = {};
@@ -478,6 +532,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         save_window_placement(true);
         if (settings_.minimize_to_tray && tray_added_ && !closing_) {
             ShowWindow(hwnd_, SW_HIDE);
+            sync_presence();
             return 0;
         }
         DestroyWindow(hwnd_);
@@ -495,22 +550,10 @@ bool MainWindow::on_create(HINSTANCE instance)
     if (page_ < 0 || page_ >= PageCount)
         page_ = PageProcesses;
 
-    rebuild_fonts();
-    platform::icon_store_start(hwnd_);
-    sample_now();
-    refresh_services();
-    refresh_startup();
-    refresh_users();
-    refresh_cleaner();
-    refresh_taskmgr_replace();
-    {
-        std::wstring text;
-        if (read_text_file(history_path(), text))
-            history_ = core::history_parse(text);
-    }
-
-    if (!silent_ && settings_.show_tray)
-        tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+    // Only what the first frame needs runs before ShowWindow: window chrome
+    // and layout (the shell/header/sidebar paint immediately). Tray icon,
+    // LightCleaner pill state, history, first process sample, LightLink and
+    // worker startup run from WM_APP_DEFERRED_INIT right after first paint.
     DragAcceptFiles(hwnd_, TRUE);
     apply_window_theme(hwnd_, theme_);
     RECT rc{};
@@ -519,12 +562,6 @@ bool MainWindow::on_create(HINSTANCE instance)
     client_h_ = rc.bottom - rc.top;
     relayout();
 
-    link_ready_ = false;
-    if (!ltm_dev_mode()) {
-        link_ready_ = lightlink_init(kLinkKeyTaskMgr) != 0;
-        if (link_ready_)
-            publish_link_state();
-    }
     const ULONGLONG now = GetTickCount64();
     last_tick_ms_ = now;
     last_refresh_ms_ = now;
@@ -533,7 +570,355 @@ bool MainWindow::on_create(HINSTANCE instance)
     last_cleaner_refresh_ms_ = now;
     SetTimer(hwnd_, TimerTick, kTickMs, nullptr);
     created_ = true;
+    PostMessageW(hwnd_, WM_APP_DEFERRED_INIT, 0, 0);
     return true;
+}
+
+bool MainWindow::interactive_visible() const
+{
+    return hwnd_ && IsWindowVisible(hwnd_) && !IsIconic(hwnd_);
+}
+
+void MainWindow::run_deferred_init()
+{
+    if (deferred_done_)
+        return;
+    deferred_done_ = true;
+    if (!hwnd_)
+        return;
+    platform::icon_store_start(hwnd_);
+    if (!silent_ && settings_.show_tray && !tray_added_)
+        tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+    refresh_cleaner(); // header pill state (pill drawn once known)
+    // Only load what the initial page displays; other pages refresh on enter.
+    if (page_ == PageSettings)
+        refresh_taskmgr_replace();
+    if (page_ == PageUsers)
+        refresh_users();
+    if (page_ == PageServices)
+        refresh_services();
+    if (page_ == PageStartup)
+        refresh_startup();
+    {
+        std::wstring text;
+        if (read_text_file(history_path(), text))
+            history_ = core::history_parse(text);
+    }
+    if (perf_data_.mem_total == 0)
+        perf_data_.mem_total = platform::physical_memory_total_bytes();
+    sample_now(); // first process snapshot (no PDH/GPU wait), shows the list now
+    const bool vis = interactive_visible();
+    warm_sample_pending_ = vis; // follow up in ~250 ms for real CPU deltas
+
+    link_ready_ = false;
+    if (!ltm_dev_mode()) {
+        link_ready_ = lightlink_init(kLinkKeyTaskMgr) != 0;
+        if (link_ready_)
+            publish_link_state();
+    }
+    const ULONGLONG now = GetTickCount64();
+    last_refresh_ms_ = now;
+    last_history_flush_ms_ = now;
+    last_link_publish_ms_ = now;
+    last_cleaner_refresh_ms_ = now;
+    present_ = vis;
+    if (vis) {
+        update_perf_activity();
+    } else if (!silent_) {
+        trim_working_set(); // started minimized: park light in the tray
+    }
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::start_perf_worker()
+{
+    if (perf_thread_.joinable())
+        return;
+    perf_stop_.store(false);
+    perf_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!perf_wake_event_)
+        return;
+    perf_active_.store(false);
+    perf_force_.store(false);
+    perf_interval_ms_.store(std::max(250, settings_.refresh_ms));
+    perf_thread_ = std::thread(&MainWindow::perf_worker_main, this);
+}
+
+void MainWindow::stop_perf_worker()
+{
+    if (perf_thread_.joinable()) {
+        perf_stop_.store(true);
+        if (perf_wake_event_)
+            SetEvent(perf_wake_event_);
+        perf_thread_.join();
+    }
+    if (perf_wake_event_) {
+        CloseHandle(perf_wake_event_);
+        perf_wake_event_ = nullptr;
+    }
+}
+
+void MainWindow::request_perf_refresh()
+{
+    if (!perf_thread_.joinable())
+        start_perf_worker();
+    if (!perf_thread_.joinable())
+        return;
+    perf_active_.store(true);
+    perf_force_.store(true);
+    if (perf_wake_event_)
+        SetEvent(perf_wake_event_);
+}
+
+void MainWindow::park_perf()
+{
+    perf_active_.store(false);
+    if (perf_wake_event_)
+        SetEvent(perf_wake_event_);
+}
+
+void MainWindow::update_perf_activity()
+{
+    if (!deferred_done_)
+        return;
+    // Perf/GPU counters run only while something visible consumes them:
+    // Performance graphs, the GPU column on process/detail/user lists, or the
+    // tray quick panel. Hidden/minimized windows and passive pages park the
+    // worker so it costs no CPU or PDH polling.
+    const bool want = quick_panel_open_ ||
+                      (interactive_visible() &&
+                       (page_ == PagePerformance || page_ == PageProcesses ||
+                        page_ == PageDetails || page_ == PageUsers));
+    if (want)
+        request_perf_refresh();
+    else
+        park_perf();
+}
+
+void MainWindow::perf_worker_main()
+{
+    // Worker-owned PerformanceSampler: the first PDH call initializes the
+    // performance counter subsystem (~300 ms one-time) off the UI thread.
+    platform::PerformanceSampler sampler;
+    bool need_prime = true;
+    while (!perf_stop_.load()) {
+        if (!perf_active_.load()) {
+            need_prime = true;
+            WaitForSingleObject(perf_wake_event_, INFINITE);
+            continue;
+        }
+        perf_force_.store(false);
+        if (need_prime) {
+            // Prime rate baselines and discard so the first delivered sample
+            // carries real CPU/GPU/disk/network deltas (never placeholder 0s).
+            sampler.sample();
+            need_prime = false;
+            const ULONGLONG prime_start = GetTickCount64();
+            while (!perf_stop_.load() && perf_active_.load()) {
+                const ULONGLONG elapsed = GetTickCount64() - prime_start;
+                if (elapsed >= 250)
+                    break;
+                WaitForSingleObject(perf_wake_event_, static_cast<DWORD>(250 - elapsed));
+            }
+            perf_force_.store(false);
+            continue;
+        }
+        const int interval = std::max(250, perf_interval_ms_.load());
+        const platform::PerformanceData& data = sampler.sample();
+        {
+            std::lock_guard<std::mutex> lk(perf_mutex_);
+            if (!perf_pending_)
+                perf_pending_ = std::make_unique<platform::PerformanceData>();
+            *perf_pending_ = data;
+            perf_pending_dirty_ = true;
+        }
+        if (perf_stop_.load())
+            break;
+        if (hwnd_)
+            PostMessageW(hwnd_, WM_APP_PERF, 0, 0);
+        const ULONGLONG start = GetTickCount64();
+        for (;;) {
+            if (perf_stop_.load() || !perf_active_.load() || perf_force_.load())
+                break;
+            if (std::max(250, perf_interval_ms_.load()) != interval)
+                break;
+            const ULONGLONG elapsed = GetTickCount64() - start;
+            if (elapsed >= static_cast<ULONGLONG>(interval))
+                break;
+            WaitForSingleObject(perf_wake_event_,
+                                static_cast<DWORD>(static_cast<ULONGLONG>(interval) - elapsed));
+        }
+    }
+}
+
+void MainWindow::apply_perf_result()
+{
+    bool first = false;
+    bool got_gpu = false;
+    {
+        std::lock_guard<std::mutex> lk(perf_mutex_);
+        if (!perf_pending_ || !perf_pending_dirty_)
+            return;
+        perf_pending_dirty_ = false;
+        perf_data_ = *perf_pending_;
+        first = !perf_ready_;
+        perf_ready_ = true;
+        last_perf_apply_ms_ = GetTickCount64();
+        processes_.set_gpu_percent(perf_data_.gpu_by_pid);
+        if (!gpu_map_applied_ && !perf_data_.gpu_by_pid.empty()) {
+            gpu_map_applied_ = true;
+            got_gpu = true;
+        }
+    }
+    const bool shown = interactive_visible();
+    if (shown && got_gpu) {
+        // Per-process GPU% just became available: refresh the list right away.
+        sample_now();
+        last_refresh_ms_ = GetTickCount64();
+        warm_sample_pending_ = false;
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    if (hwnd_ && shown && (first || page_ == PagePerformance))
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::start_sysinfo_worker()
+{
+    if (sysinfo_thread_.joinable())
+        return;
+    sysinfo_stop_.store(false);
+    sysinfo_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!sysinfo_wake_event_)
+        return;
+    sysinfo_thread_ = std::thread(&MainWindow::sysinfo_worker_main, this);
+}
+
+void MainWindow::stop_sysinfo_worker()
+{
+    if (sysinfo_thread_.joinable()) {
+        sysinfo_stop_.store(true);
+        if (sysinfo_wake_event_)
+            SetEvent(sysinfo_wake_event_);
+        sysinfo_thread_.join();
+    }
+    if (sysinfo_wake_event_) {
+        CloseHandle(sysinfo_wake_event_);
+        sysinfo_wake_event_ = nullptr;
+    }
+}
+
+void MainWindow::sysinfo_worker_main()
+{
+    for (;;) {
+        if (sysinfo_stop_.load())
+            break;
+        WaitForSingleObject(sysinfo_wake_event_, INFINITE);
+        if (sysinfo_stop_.load())
+            break;
+        bool want_services = false, want_startup = false;
+        uint64_t services_seq = 0, startup_seq = 0;
+        {
+            std::lock_guard<std::mutex> lk(sysinfo_mutex_);
+            want_services = sysinfo_req_services_;
+            want_startup = sysinfo_req_startup_;
+            services_seq = sysinfo_req_services_seq_;
+            startup_seq = sysinfo_req_startup_seq_;
+            sysinfo_req_services_ = false;
+            sysinfo_req_startup_ = false;
+        }
+        if (!want_services && !want_startup)
+            continue;
+        auto msg = std::make_unique<SysInfoMessage>();
+        msg->services_seq = services_seq;
+        msg->startup_seq = startup_seq;
+        if (want_services) {
+            msg->services = platform::enumerate_services();
+            msg->has_services = true;
+        }
+        if (sysinfo_stop_.load())
+            break;
+        if (want_startup) {
+            msg->startup = enumerate_startup_entries();
+            msg->has_startup = true;
+        }
+        if (sysinfo_stop_.load())
+            break;
+        if (hwnd_) {
+            if (!PostMessageW(hwnd_, WM_APP_SYSINFO, 0, reinterpret_cast<LPARAM>(msg.get())))
+                continue;
+            msg.release();
+        }
+    }
+}
+
+void MainWindow::request_services_refresh()
+{
+    // Harness/windowless or no window: enumerate synchronously.
+    if (!hwnd_) {
+        services_ = platform::enumerate_services();
+        services_loaded_ = true;
+        return;
+    }
+    if (!sysinfo_thread_.joinable())
+        start_sysinfo_worker();
+    if (!sysinfo_thread_.joinable()) {
+        services_ = platform::enumerate_services();
+        services_loaded_ = true;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(sysinfo_mutex_);
+        sysinfo_req_services_ = true;
+        sysinfo_req_services_seq_ = ++services_seq_;
+    }
+    if (sysinfo_wake_event_)
+        SetEvent(sysinfo_wake_event_);
+}
+
+void MainWindow::request_startup_refresh()
+{
+    if (!hwnd_) {
+        startup_ = enumerate_startup_entries();
+        startup_loaded_ = true;
+        return;
+    }
+    if (!sysinfo_thread_.joinable())
+        start_sysinfo_worker();
+    if (!sysinfo_thread_.joinable()) {
+        startup_ = enumerate_startup_entries();
+        startup_loaded_ = true;
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(sysinfo_mutex_);
+        sysinfo_req_startup_ = true;
+        sysinfo_req_startup_seq_ = ++startup_seq_;
+    }
+    if (sysinfo_wake_event_)
+        SetEvent(sysinfo_wake_event_);
+}
+
+void MainWindow::apply_sysinfo_message(std::unique_ptr<SysInfoMessage> msg)
+{
+    if (!msg)
+        return;
+    bool services_applied = false, startup_applied = false;
+    if (msg->has_services && msg->services_seq == services_seq_) {
+        services_ = std::move(msg->services);
+        services_loaded_ = true;
+        services_applied = true;
+    }
+    if (msg->has_startup && msg->startup_seq == startup_seq_) {
+        startup_ = std::move(msg->startup);
+        startup_loaded_ = true;
+        startup_applied = true;
+    }
+    if (hwnd_ && interactive_visible()) {
+        if ((services_applied && page_ == PageServices) || (startup_applied && page_ == PageStartup))
+            InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void MainWindow::update_normal_rect()
@@ -577,6 +962,8 @@ void MainWindow::save_window_placement(bool persist)
 void MainWindow::on_destroy()
 {
     closing_ = true;
+    stop_perf_worker();
+    stop_sysinfo_worker();
     save_window_placement(true);
     platform::icon_store_stop();
     KillTimer(hwnd_, TimerTick);
@@ -738,6 +1125,7 @@ void MainWindow::switch_page(int page)
         refresh_cleaner();
     else if (page == PageSettings)
         refresh_taskmgr_replace();
+    update_perf_activity();
     relayout();
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -815,8 +1203,19 @@ void MainWindow::flush_history()
 
 void MainWindow::sample_now()
 {
-    snapshot_ = processes_.sample();
-    perf_data_ = perf_.sample();
+    snapshot_ = processes_.take();
+    // While perf/GPU sampling is parked (passive pages, tray, minimized), keep
+    // the summary values fresh from the process snapshot for ProBalance,
+    // LightLink and the quick panel; graphs/detail stay at their last sample.
+    if (!perf_active_.load() || !perf_ready_) {
+        perf_data_.cpu_percent = snapshot_.totals.cpu_percent;
+        perf_data_.mem_used_percent = snapshot_.totals.mem_percent;
+        if (perf_data_.mem_total > 0)
+            perf_data_.mem_used = static_cast<uint64_t>(
+                static_cast<double>(perf_data_.mem_total) * snapshot_.totals.mem_percent / 100.0);
+        perf_data_.uptime_ms = GetTickCount64();
+        perf_data_.process_count = snapshot_.totals.process_count;
+    }
     const uint64_t now_ms = now_unix_ms_epoch();
     core::history_merge(history_, snapshot_, now_ms);
     history_dirty_ = true;
@@ -833,9 +1232,9 @@ void MainWindow::publish_link_state()
     if (!link_ready_ || ltm_dev_mode())
         return;
     platform::TaskMgrLinkSummary sum;
-    sum.cpu_percent = perf_data_.cpu_percent;
-    sum.mem_percent = perf_data_.mem_used_percent;
-    sum.uptime_ms = perf_data_.uptime_ms;
+    sum.cpu_percent = snapshot_.totals.cpu_percent;
+    sum.mem_percent = snapshot_.totals.mem_percent;
+    sum.uptime_ms = GetTickCount64();
     sum.process_count = static_cast<uint32_t>(snapshot_.processes.size());
     double best = -1.0;
     for (const core::ProcessInfo& p : snapshot_.processes) {
@@ -1149,14 +1548,31 @@ void MainWindow::on_timer(UINT_PTR id)
         return;
     const ULONGLONG now = GetTickCount64();
     last_tick_ms_ = now;
+    const bool shown = interactive_visible();
+    const bool quick = quick_panel_open_;
     const ULONGLONG refresh = static_cast<ULONGLONG>(std::max(250, settings_.refresh_ms));
-    if (!sampled_once_ || now - last_refresh_ms_ >= refresh) {
+    perf_interval_ms_.store(std::max(250, settings_.refresh_ms));
+    // Hidden/minimized: lower cadence, still fresh enough for alerts,
+    // ProBalance/watchdogs (CPU deltas) and LightLink (<4 s publish).
+    const ULONGLONG sample_every = (shown || quick) ? refresh : std::max<ULONGLONG>(2000, refresh);
+    bool repaint = false;
+    if (!sampled_once_ || now - last_refresh_ms_ >= sample_every) {
         sample_now();
         last_refresh_ms_ = now;
+        warm_sample_pending_ = false;
+        repaint = true;
+    } else if (warm_sample_pending_ && now - last_refresh_ms_ >= 250) {
+        sample_now();
+        last_refresh_ms_ = now;
+        warm_sample_pending_ = false;
+        publish_link_state(); // first publish with real CPU/memory deltas
+        last_link_publish_ms_ = now;
+        repaint = true;
     }
-    if (now - last_cleaner_refresh_ms_ >= 2000) {
+    if ((shown || quick) && now - last_cleaner_refresh_ms_ >= 2000) {
         refresh_cleaner();
         last_cleaner_refresh_ms_ = now;
+        repaint = true;
     }
     if (now - last_link_publish_ms_ >= 2000) {
         publish_link_state();
@@ -1167,8 +1583,7 @@ void MainWindow::on_timer(UINT_PTR id)
             flush_history();
         last_history_flush_ms_ = now;
     }
-    caret_on_ = !caret_on_;
-    if (hwnd_)
+    if (hwnd_ && (shown || quick) && repaint)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -1238,6 +1653,7 @@ void MainWindow::show_tray_quick_panel()
     cb.refresh = [this]() {
         sample_now();
         refresh_cleaner();
+        request_perf_refresh();
     };
     cb.boost_cleaner = [this]() {
         const ActionResult r = cleaner_boost();
@@ -1247,7 +1663,14 @@ void MainWindow::show_tray_quick_panel()
     };
     cb.open_cleaner = [this]() { do_cleaner_open(); };
     cb.open_main = [this]() { open_show(); };
+    // The flyout consumes perf/memory graphs while open: wake the perf worker
+    // and refresh cleaner state before the first paint.
+    quick_panel_open_ = true;
+    refresh_cleaner();
+    request_perf_refresh();
     show_quick_panel(hwnd_, icon_big_, theme_, fonts_, dpi_, cb);
+    quick_panel_open_ = false;
+    update_perf_activity();
 }
 
 void MainWindow::on_paint(HDC dc, const RECT* dirty)
@@ -1336,6 +1759,9 @@ void MainWindow::draw_header(Canvas& c)
 
     // LightCleaner pill (accent chip; busy state shows a sync glyph and is
     // disabled until LightCleaner reports idle again; disabled when missing).
+    // Not drawn until deferred init has read LightCleaner's real state.
+    if (!cleaner_known_)
+        return;
     const RECT r = lt_.cleaner_pill;
     const bool installed = cleaner_.installed;
     const bool busy = cleaner_pill_busy();
@@ -1822,12 +2248,23 @@ void MainWindow::refresh_taskmgr_replace()
 
 void MainWindow::refresh_services()
 {
+    // Live window: enumerate off the UI thread; harness (no window): sync.
+    if (hwnd_) {
+        request_services_refresh();
+        return;
+    }
     services_ = platform::enumerate_services();
+    services_loaded_ = true;
 }
 
 void MainWindow::refresh_startup()
 {
+    if (hwnd_) {
+        request_startup_refresh();
+        return;
+    }
     startup_ = enumerate_startup_entries();
+    startup_loaded_ = true;
 }
 
 void MainWindow::refresh_users()
@@ -1839,6 +2276,7 @@ void MainWindow::refresh_cleaner()
 {
     const std::wstring before = cleaner_pill_label();
     cleaner_ = cleaner_detect();
+    cleaner_known_ = true;
     if (boost_pending_) {
         const ULONGLONG now = GetTickCount64();
         if (!cleaner_.installed || !cleaner_.running || !cleaner_.link_fresh) {

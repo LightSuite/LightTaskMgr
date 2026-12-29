@@ -55,6 +55,9 @@ fakes only (no real processes/services/startup/registry/users).
 - Flows: `build\LightTaskMgr-render.exe --flows build\qa\flows [flow|all]` with flows
   `nav` (16 steps), `processes` (16 steps), `details` (4 steps), `quick` (3 steps), `pages`
   (22 steps), `features` (39 steps); full pass expects `FLOWS_DONE failures=0 steps=100`.
+- PNGs inspected in v1.2.1 (startup/footprint pass): `processes_light-96.png`,
+  `performance_light-96.png`, `quick_light-96.png`, `settings_light-96.png` re-rendered and
+  compared with v1.2.0 captures (no visual drift; version footer 1.2.1).
 - PNGs inspected in v1.2.0: `performance_light-96.png` (820 default shows Ethernet + GPU 0
   with bottom margin), `perf-percore_light-96.png`, `perf-single-core_light-96.png`,
   `processes-tree_light-96.png`, `users_light-96.png` + `flow-features-92-users-hover.png`
@@ -72,6 +75,10 @@ fakes only (no real processes/services/startup/registry/users).
 
 ## Out of automated scope (not covered / manual DEV)
 
+- Live startup latency/footprint and deferred-init lifecycle (shell-first paint, parked perf
+  worker on passive pages, async services/startup enumeration, tray hide trim/restore, quick
+  panel open with main hidden): verified manually with the DEV startup probe + live window
+  smoke on v1.2.1; windowless flows only cover the shared page/quick-panel handlers.
 - Real process/service/startup/user enumeration and real mutations (kill/suspend/priority/
   efficiency/dump, real SCM start/stop/restart, real StartupApproved writes).
 - Real LightCleaner launch/LightLink commands and real LightLink state publishing.

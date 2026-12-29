@@ -14,9 +14,6 @@
 #include <winver.h>
 #include <winternl.h>
 
-#include <pdh.h>
-#include <pdhmsg.h>
-
 namespace platform {
 namespace {
 
@@ -223,46 +220,6 @@ BOOL CALLBACK enum_window_proc(HWND hwnd, LPARAM lparam)
     return TRUE;
 }
 
-std::unordered_map<uint32_t, double> read_gpu_percent_map(PDH_HQUERY query, PDH_HCOUNTER counter)
-{
-    std::unordered_map<uint32_t, double> result;
-    if (!query || !counter)
-        return result;
-    DWORD buf_size = 0;
-    DWORD item_count = 0;
-    constexpr PDH_STATUS kMoreData = static_cast<PDH_STATUS>(0x800007D2u);
-    PDH_STATUS st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &buf_size, &item_count,
-                                                 nullptr);
-    if (st != kMoreData || buf_size == 0 || item_count == 0) {
-        // Some systems return PDH_CSTATUS_VALID_DATA with no items; nothing to add.
-        return result;
-    }
-    std::vector<BYTE> buf(buf_size);
-    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
-    st = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &buf_size, &item_count, items);
-    if (st != ERROR_SUCCESS)
-        return result;
-    for (DWORD i = 0; i < item_count; ++i) {
-        const PDH_FMT_COUNTERVALUE_ITEM_W& item = items[i];
-        if (item.FmtValue.CStatus != 0 && item.FmtValue.CStatus != 1)
-            continue;
-        if (!item.szName)
-            continue;
-        const std::wstring name = lower_copy(item.szName);
-        const size_t p = name.find(L"pid_");
-        if (p == std::wstring::npos)
-            continue;
-        wchar_t* end = nullptr;
-        const unsigned long pid = std::wcstoul(name.c_str() + p + 4, &end, 10);
-        if (pid == 0)
-            continue;
-        result[static_cast<uint32_t>(pid)] += item.FmtValue.doubleValue;
-    }
-    for (auto& kv : result)
-        kv.second = std::max(0.0, std::min(100.0, kv.second));
-    return result;
-}
-
 } // namespace
 
 struct ProcessSampler::Impl {
@@ -301,16 +258,8 @@ struct ProcessSampler::Impl {
     std::unordered_map<std::wstring, VersionMeta> version_cache;
     std::unordered_map<std::wstring, std::wstring> sid_cache;
 
-    PDH_HQUERY gpu_query = nullptr;
-    PDH_HCOUNTER gpu_counter = nullptr;
-    bool gpu_init_tried = false;
-    bool gpu_ok = false;
-
-    ~Impl()
-    {
-        if (gpu_query)
-            PdhCloseQuery(gpu_query);
-    }
+    // Per-process GPU% supplied by the asynchronous performance sampler.
+    std::unordered_map<uint32_t, double> gpu_percent;
 
     void reset_baselines()
     {
@@ -319,27 +268,6 @@ struct ProcessSampler::Impl {
         idle_prev_valid = false;
         idle_prev_cpu = 0;
         prev_wall_ms = 0;
-    }
-
-    void init_gpu_query()
-    {
-        if (gpu_init_tried)
-            return;
-        gpu_init_tried = true;
-        if (PdhOpenQueryW(nullptr, 0, &gpu_query) != ERROR_SUCCESS || !gpu_query) {
-            gpu_query = nullptr;
-            return;
-        }
-        if (PdhAddEnglishCounterW(gpu_query, L"\\GPU Engine(*)\\Utilization Percentage", 0,
-                                  &gpu_counter) != ERROR_SUCCESS ||
-            !gpu_counter) {
-            PdhCloseQuery(gpu_query);
-            gpu_query = nullptr;
-            gpu_counter = nullptr;
-            return;
-        }
-        PdhCollectQueryData(gpu_query);
-        gpu_ok = true;
     }
 
     std::wstring resolve_user(const std::wstring& sid_str, PSID sid)
@@ -442,14 +370,7 @@ struct ProcessSampler::Impl {
         WindowEnumCtx wctx;
         wctx.out = &windows;
         EnumWindows(enum_window_proc, reinterpret_cast<LPARAM>(&wctx));
-
-        // ---- GPU % via PDH ----
-        init_gpu_query();
-        std::unordered_map<uint32_t, double> gpu_map;
-        if (gpu_ok && gpu_query && gpu_counter) {
-            if (PdhCollectQueryData(gpu_query) == ERROR_SUCCESS)
-                gpu_map = read_gpu_percent_map(gpu_query, gpu_counter);
-        }
+        const std::unordered_map<uint32_t, double>& gpu_map = gpu_percent;
 
         std::vector<core::ProcessInfo> processes;
         std::unordered_map<uint32_t, CpuBase> next_cpu;
@@ -659,8 +580,6 @@ ProcessSampler::ProcessSampler()
     impl_->logical_cpus = static_cast<int>(si.dwNumberOfProcessors);
     if (impl_->logical_cpus <= 0)
         impl_->logical_cpus = 1;
-    // Prime rate baselines so the first explicit sample has real CPU deltas.
-    impl_->sample_once();
 }
 
 ProcessSampler::~ProcessSampler() = default;
@@ -669,6 +588,17 @@ const core::Snapshot& ProcessSampler::sample()
 {
     impl_->sample_once();
     return impl_->snapshot;
+}
+
+core::Snapshot ProcessSampler::take()
+{
+    impl_->sample_once();
+    return std::move(impl_->snapshot);
+}
+
+void ProcessSampler::set_gpu_percent(const std::unordered_map<uint32_t, double>& map)
+{
+    impl_->gpu_percent = map;
 }
 
 void ProcessSampler::reset()

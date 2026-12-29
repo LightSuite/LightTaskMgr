@@ -187,7 +187,10 @@ void MainWindow::paint_startup(Canvas& c)
     c.fill_rect(card.left + 1, st.header.bottom, card.right - 1, st.header.bottom + 1, th.border);
 
     if (n == 0) {
-        if (has_all)
+        if (startup_.empty() && !startup_loaded_)
+            paint_empty(c, RECT{ st.body.left, st.body.top, tx1 + s(12), st.body.bottom },
+                        L"Loading startup apps\u2026", L"Reading sign-in entries.");
+        else if (has_all)
             paint_empty(c, RECT{ st.body.left, st.body.top, tx1 + s(12), st.body.bottom },
                         L"No matching startup apps", L"No startup app matches the current search.");
         else

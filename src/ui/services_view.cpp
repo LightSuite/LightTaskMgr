@@ -215,7 +215,10 @@ void MainWindow::paint_services(Canvas& c)
     c.fill_rect(card.left + 1, st.header.bottom, card.right - 1, st.header.bottom + 1, th.border);
 
     if (n == 0) {
-        if (has_all)
+        if (services_.empty() && !services_loaded_)
+            paint_empty(c, RECT{ st.body.left, st.body.top, tx1 + s(12), st.body.bottom }, L"Loading services\u2026",
+                        L"Reading services from the Service Control Manager.");
+        else if (has_all)
             paint_empty(c, RECT{ st.body.left, st.body.top, tx1 + s(12), st.body.bottom }, L"No matching services",
                         L"No service matches the current search.");
         else

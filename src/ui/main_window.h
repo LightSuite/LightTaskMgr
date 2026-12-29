@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define WIN32_LEAN_AND_MEAN
@@ -66,9 +68,20 @@ public:
     static constexpr UINT WM_APP_UPDATE = WM_APP + 22;
     static constexpr UINT WM_APP_FINDER = WM_APP + 23;
     static constexpr UINT WM_APP_ICONS = platform::kProcessIconReadyMessage;
+    static constexpr UINT WM_APP_DEFERRED_INIT = WM_APP + 25;
+    static constexpr UINT WM_APP_PERF = WM_APP + 26;
+    static constexpr UINT WM_APP_SYSINFO = WM_APP + 27;
 
     struct FinderMessage {
         FileLockScanResult result;
+    };
+    struct SysInfoMessage {
+        uint64_t services_seq = 0;
+        uint64_t startup_seq = 0;
+        bool has_services = false;
+        bool has_startup = false;
+        std::vector<platform::ServiceEntry> services;
+        std::vector<StartupEntry> startup;
     };
 
     enum class UpdateUiState { Idle, Checking, Available, Downloading, Installing, UpToDate, Error };
@@ -161,6 +174,27 @@ public:
     void sample_now();
     void publish_link_state();
     void flush_history();
+    // Deferred startup work (runs after the window is shown and first painted).
+    void run_deferred_init();
+    bool interactive_visible() const;
+    void sync_presence();
+    // Asynchronous performance sampling (worker thread owns PDH/GPU counters),
+    // active only while a page or the quick panel actually displays perf data.
+    void start_perf_worker();
+    void stop_perf_worker();
+    void perf_worker_main();
+    void apply_perf_result();
+    void request_perf_refresh();
+    void park_perf();
+    void update_perf_activity();
+    // Asynchronous services/startup enumeration (worker thread keeps the UI free).
+    void start_sysinfo_worker();
+    void stop_sysinfo_worker();
+    void sysinfo_worker_main();
+    void request_services_refresh();
+    void request_startup_refresh();
+    void apply_sysinfo_message(std::unique_ptr<SysInfoMessage> msg);
+    void trim_working_set();
     RECT nav_item_rect(int index) const;
     bool page_uses_search(int page) const;
     std::wstring cleaner_pill_label() const;
@@ -398,15 +432,42 @@ private:
     int page_ = PageProcesses;
     int nav_hover_ = -1;
     int focus_ = FocusNone;
-    bool caret_on_ = true;
     TextEdit search_edit_;
 
     // sampled state
     core::Settings settings_;
     platform::ProcessSampler processes_;
-    platform::PerformanceSampler perf_;
     core::Snapshot snapshot_;
     platform::PerformanceData perf_data_;
+    bool perf_ready_ = false;
+    ULONGLONG last_perf_apply_ms_ = 0;
+    bool gpu_map_applied_ = false;
+    std::thread perf_thread_;
+    HANDLE perf_wake_event_ = nullptr;
+    std::atomic<bool> perf_stop_{ false };
+    std::atomic<bool> perf_active_{ false };
+    std::atomic<bool> perf_force_{ false };
+    std::atomic<int> perf_interval_ms_{ 1000 };
+    std::mutex perf_mutex_;
+    std::unique_ptr<platform::PerformanceData> perf_pending_;
+    bool perf_pending_dirty_ = false;
+    std::thread sysinfo_thread_;
+    HANDLE sysinfo_wake_event_ = nullptr;
+    std::atomic<bool> sysinfo_stop_{ false };
+    std::mutex sysinfo_mutex_;
+    bool sysinfo_req_services_ = false;
+    bool sysinfo_req_startup_ = false;
+    uint64_t sysinfo_req_services_seq_ = 0;
+    uint64_t sysinfo_req_startup_seq_ = 0;
+    uint64_t services_seq_ = 0;
+    uint64_t startup_seq_ = 0;
+    bool services_loaded_ = false;
+    bool startup_loaded_ = false;
+    bool quick_panel_open_ = false;
+    bool deferred_done_ = false;
+    bool present_ = false;
+    bool cleaner_known_ = true;
+    bool warm_sample_pending_ = false;
     std::vector<platform::ServiceEntry> services_;
     std::vector<StartupEntry> startup_;
     std::vector<UserSession> user_sessions_;

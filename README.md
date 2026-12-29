@@ -70,6 +70,10 @@ update check.
   Data; the Updates card (GitHub release → setup + `.sha256` → unattended install) sits just above
   About at the bottom. Setup also installs Start Menu shortcuts **LightTaskMgr (ON)** and
   **LightTaskMgr (OFF)**; the same toggles are available as `--taskmgr-on` / `--taskmgr-off`.
+- **Fast startup & lean footprint** — the shell, header and sidebar paint immediately while the
+  process list, LightCleaner pill and background workers fill in asynchronously; performance/GPU
+  sampling runs only while visible pages or the tray quick panel consume it, and working set is
+  trimmed while parked in the tray.
 - **Honest metrics** — unavailable values render `—`/`Not measured`; no fabricated data.
 
 ## Download

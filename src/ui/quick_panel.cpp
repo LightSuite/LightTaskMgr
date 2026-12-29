@@ -438,7 +438,9 @@ void quick_panel_paint(Canvas& c, const Theme& theme, const UiFonts& fonts, HICO
     // CPU row + sparkline.
     c.text(fonts.small, L"CPU", RECT{ lop.cpu_label.left, lop.cpu_label.top, lop.cpu_label.left + qs(90, dpi), lop.cpu_label.bottom },
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text2);
-    const std::wstring cpu_val = core::format_cpu_percent(data.cpu_percent) + L" \u00B7 " + core::format_freq_mhz(data.cpu_speed_mhz);
+    std::wstring cpu_val = core::format_cpu_percent(data.cpu_percent);
+    if (data.cpu_speed_mhz > 0)
+        cpu_val += L" \u00B7 " + core::format_freq_mhz(data.cpu_speed_mhz);
     c.text(fonts.body_strong, cpu_val, RECT{ lop.cpu_label.left + qs(90, dpi), lop.cpu_label.top, lop.cpu_label.right, lop.cpu_label.bottom },
            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
     qp_draw_spark(c, th, lop.cpu_graph, data.cpu_hist, 100.0, th.accent, inner_bg, dpi);
@@ -607,7 +609,7 @@ void show_quick_panel(HWND owner, HICON icon, const Theme& theme, const UiFonts&
     SetFocus(hwnd);
     SetCapture(hwnd);
     st.armed = true;
-    SetTimer(hwnd, 1, 500, nullptr);
+    SetTimer(hwnd, 1, 250, nullptr);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
 
