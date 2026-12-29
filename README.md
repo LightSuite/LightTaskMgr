@@ -36,34 +36,29 @@ Windows 11 Task Manager, rebuilt native for the Light family.
 <p align="center">
   <img src="docs/screenshots/demo.gif" alt="Navigating LightTaskMgr: Processes, Performance, App history, Startup apps, Users, Details, Services, Cleaner and Settings" width="900">
 </p>
+<p align="center"><sub>Harness-rendered UI walkthrough with sample data (no real machine processes).</sub></p>
 
 ## Screenshots
 
+The hero image above is the real installed app with Processes filtered by `light` while the
+Light family is running.
+
+**Hardware graphs**
+
 <p align="center">
-  <img src="docs/screenshots/processes.png" alt="Processes page with groups and heatmapped resource columns" width="900">
+  <img src="docs/screenshots/hw-cpu.png" alt="CPU performance graph and stats" width="440">
+  <img src="docs/screenshots/hw-memory.png" alt="Memory usage, composition and SMBIOS stats" width="440">
 </p>
 <p align="center">
-  <img src="docs/screenshots/performance.png" alt="Performance page with CPU graphs and stats" width="900">
-  <img src="docs/screenshots/settings.png" alt="Settings page with the Updates card pinned first" width="900">
+  <img src="docs/screenshots/hw-disk.png" alt="Disk active time and transfer rate graphs" width="440">
+  <img src="docs/screenshots/perf-gpu.png" alt="GPU engines, memory graphs and driver info (sample data)" width="440">
 </p>
+
+**LightCleaner integration and tray quick panel** (sample data)
+
 <p align="center">
-  <img src="docs/screenshots/details.png" alt="Details page" width="900">
-  <img src="docs/screenshots/history.png" alt="App history page" width="900">
-</p>
-<p align="center">
-  <img src="docs/screenshots/startup.png" alt="Startup apps page" width="900">
-  <img src="docs/screenshots/services.png" alt="Services page" width="900">
-  <img src="docs/screenshots/users.png" alt="Users page" width="900">
-  <img src="docs/screenshots/cleaner.png" alt="LightCleaner integration page" width="900">
-</p>
-<p align="center">
-  <img src="docs/screenshots/perf-memory.png" alt="Memory detail" width="440">
-  <img src="docs/screenshots/perf-disk.png" alt="Disk detail" width="440">
-  <img src="docs/screenshots/perf-net.png" alt="Network detail" width="440">
-  <img src="docs/screenshots/perf-gpu.png" alt="GPU detail" width="440">
-</p>
-<p align="center">
-  <img src="docs/screenshots/quick.png" alt="Tray quick panel with live CPU and Memory sparklines, top process and LightCleaner actions" width="340">
+  <img src="docs/screenshots/cleaner.png" alt="LightCleaner integration page" width="440">
+  <img src="docs/screenshots/quick.png" alt="Tray quick panel with live CPU and Memory sparklines" width="230">
 </p>
 
 ## Features

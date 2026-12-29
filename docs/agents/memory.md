@@ -2,6 +2,8 @@
 
 Newest first, one line per task: `date | intent | summary | commit`.
 
+- 2026-12-28 | README cleanup | trimmed README gallery from ~30 images to: hero (real app, Processes filtered `light`, all Light apps running), `demo.gif` rebuilt from harness renders only (fake data, no real processes/IPs), 3 real hardware graph captures (CPU/Memory/Disk), fake GPU/Cleaner/quick-panel renders; removed real Ethernet capture (IPs) and unused docs screenshots; pushed | pending
+
 - 2026-12-28 | LightTaskMgr v1.1.3 | Task Manager value parity: process Memory = private working set (`WorkingSetPrivateSize`, fallback total WS) so values match Windows TM; CPU list columns use TM style ("0%", "0.1%" below 1%, integer otherwise); Disk list columns always MB/s (0.1 MB/s minimum, like TM); applied to Processes/Details/Users/quick panel; hero+demo.gif re-captured from live v1.1.3; 360 tests, 52 flows, 14 renders, release v1.1.3 | pending
 
 - 2026-12-28 | LightTaskMgr docs/marketing | audit: no hardcoded user/machine paths in shipped code (env/known folders only); sanitized render fixtures (`DESKTOP-LIGHT\Alex`); real README hero capture (all Light apps running, Processes filtered by `light`) + `docs/screenshots/demo.gif` (9-page navigation, 15.4 s) generated from live installed v1.1.2; refreshed docs screenshots (fixture render); pushed | pending
