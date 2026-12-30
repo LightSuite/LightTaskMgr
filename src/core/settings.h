@@ -16,6 +16,12 @@ namespace core {
 constexpr int kDefaultWindowW = 1180;
 constexpr int kDefaultWindowH = 820;
 
+// ProBalance contention threshold range/step shared by settings parsing, the
+// Settings stepper and the automation clamp (copy says 30-99%).
+constexpr int kProbalanceThresholdMin = 30;
+constexpr int kProbalanceThresholdMax = 99;
+constexpr int kProbalanceThresholdStep = 5;
+
 struct Settings {
     int theme_mode = 0; // 0 system, 1 light, 2 dark
     int refresh_ms = 1000; // 500 / 1000 / 2000
@@ -34,6 +40,7 @@ struct Settings {
     // Table state (persisted additively).
     int process_sort_key = 1; // core::ProcessSortKey value
     bool process_sort_desc = true;
+    bool process_sort_explicit = false; // user changed process sort (disables legacy migration)
     int detail_sort_key = 0;
     bool detail_sort_desc = false;
     bool perf_show_kernel = false;

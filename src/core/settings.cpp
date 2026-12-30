@@ -124,6 +124,7 @@ std::wstring settings_serialize(const Settings& settings)
     out += L"nav_page=" + std::to_wstring(settings.nav_page) + L"\r\n";
     out += L"process_sort_key=" + std::to_wstring(settings.process_sort_key) + L"\r\n";
     out += std::wstring(L"process_sort_desc=") + (settings.process_sort_desc ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"process_sort_explicit=") + (settings.process_sort_explicit ? L"1" : L"0") + L"\r\n";
     out += L"detail_sort_key=" + std::to_wstring(settings.detail_sort_key) + L"\r\n";
     out += std::wstring(L"detail_sort_desc=") + (settings.detail_sort_desc ? L"1" : L"0") + L"\r\n";
     out += std::wstring(L"perf_show_kernel=") + (settings.perf_show_kernel ? L"1" : L"0") + L"\r\n";
@@ -218,6 +219,9 @@ bool settings_parse(const std::wstring& text, Settings& out)
         } else if (key == L"process_sort_desc" && parse_bool(value, bv)) {
             out.process_sort_desc = bv;
             applied_any = true;
+        } else if (key == L"process_sort_explicit" && parse_bool(value, bv)) {
+            out.process_sort_explicit = bv;
+            applied_any = true;
         } else if (key == L"detail_sort_key" && parse_int(value, iv) && iv >= 0 && iv <= 12) {
             out.detail_sort_key = iv;
             applied_any = true;
@@ -301,7 +305,8 @@ bool settings_parse(const std::wstring& text, Settings& out)
         } else if (key == L"probalance_enabled" && parse_bool(value, bv)) {
             out.probalance_enabled = bv;
             applied_any = true;
-        } else if (key == L"probalance_threshold" && parse_int(value, iv) && iv >= 30 && iv <= 99) {
+        } else if (key == L"probalance_threshold" && parse_int(value, iv) &&
+                   iv >= kProbalanceThresholdMin && iv <= kProbalanceThresholdMax) {
             out.probalance_threshold = iv;
             applied_any = true;
         } else if (key == L"rules") {

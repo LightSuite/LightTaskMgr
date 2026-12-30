@@ -177,6 +177,8 @@ public:
     void sample_now();
     void publish_link_state();
     void flush_history();
+    void sync_tray_visibility();
+    void clear_search_filter();
     // Deferred startup work (runs after the window is shown and first painted).
     void run_deferred_init();
     bool interactive_visible() const;
@@ -261,6 +263,22 @@ public:
     POINT mouse_pos() const { return mouse_; }
 
     // ---- action wrappers (confirmations via themed dialog_*; platform calls)
+    // Identity-aware variants carry pid + creation time so reused PIDs and
+    // modal message-loop refreshes can never redirect an action.
+    void do_end_task_id(core::ProcessIdentity target, const std::wstring& name, bool tree);
+    void do_efficiency_id(core::ProcessIdentity target, bool enable);
+    void do_suspend_id(core::ProcessIdentity target, bool suspend);
+    void do_priority_id(core::ProcessIdentity target, uint32_t cls);
+    void do_end_many_ids(const std::vector<core::ProcessIdentity>& ids, bool tree,
+                         const std::wstring& group_label = L"");
+    void do_efficiency_many_ids(const std::vector<core::ProcessIdentity>& ids, bool enable);
+    void do_suspend_many_ids(const std::vector<core::ProcessIdentity>& ids, bool suspend);
+    void do_priority_many_ids(const std::vector<core::ProcessIdentity>& ids, uint32_t cls);
+    void do_restart_process_id(core::ProcessIdentity target, const std::wstring& name, const std::wstring& path);
+    void do_bring_to_front_id(core::ProcessIdentity target);
+    void do_add_rule_for_process_id(core::ProcessIdentity target);
+    void do_dump_id(core::ProcessIdentity target);
+    // Legacy pid-only wrappers (resolve identity from the current snapshot).
     void do_end_task(uint32_t pid, const std::wstring& name, bool tree);
     void do_efficiency(uint32_t pid, bool enable);
     void do_suspend(uint32_t pid, bool suspend);

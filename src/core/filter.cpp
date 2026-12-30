@@ -183,10 +183,31 @@ bool matches_text(const ProcessFilter& f, const std::wstring& name, const std::w
     if (f.text.empty())
         return true;
     const std::wstring needle = to_lower(f.text);
+    const std::wstring pid_text = std::to_wstring(pid);
     if (contains_ci(name, needle) || contains_ci(display, needle) || contains_ci(company, needle) ||
-        contains_ci(path, needle))
+        contains_ci(path, needle) || contains_ci(pid_text, needle))
         return true;
-    return contains_ci(std::to_wstring(pid), needle);
+    // Multi-word plain query ("pc manager"): require every word to appear in
+    // any searchable field so spaced names match compound names/paths too.
+    size_t i = 0;
+    bool have_word = false;
+    while (i < needle.size()) {
+        while (i < needle.size() && std::iswspace(needle[i]))
+            ++i;
+        size_t j = i;
+        while (j < needle.size() && !std::iswspace(needle[j]))
+            ++j;
+        if (j > i) {
+            have_word = true;
+            const std::wstring word = needle.substr(i, j - i);
+            if (!contains_ci(name, word) && !contains_ci(display, word) &&
+                !contains_ci(company, word) && !contains_ci(path, word) &&
+                !contains_ci(pid_text, word))
+                return false;
+        }
+        i = j;
+    }
+    return have_word;
 }
 
 bool matches_plain(const ProcessFilter& f, const std::wstring& haystack)

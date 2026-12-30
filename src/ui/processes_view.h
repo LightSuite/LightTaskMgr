@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -52,6 +53,7 @@ struct ProcessesViewState {
     int hover_divider = -1; // index into divider_* (-1 none)
     bool cursor_sizewe = false;
     bool drag_resize = false;
+    bool drag_moved = false;
     int drag_divider = -1;
     int drag_start_x = 0;
     int drag_base_col_px[7] = {};
@@ -84,13 +86,22 @@ struct ProcessesViewState {
     // ---- tree view + multi-selection (additive)
     bool tree_mode = false;
     std::unordered_set<uint32_t> tree_expanded;
+    // Transient filter-only tree expansion (never persisted) so typing a
+    // filter cannot mutate or grow the saved expansion set.
+    std::unordered_set<uint32_t> tree_filter_expanded;
+    std::unordered_set<uint32_t> tree_filter_collapsed;
     uint64_t expand_version = 0; // bumped on any expand/collapse change
     uint64_t tree_set_version = 0; // bumped on tree expanded/default changes
     bool tree_expand_initialized = false;
     std::unordered_set<uint32_t> selected_pids;
+    std::unordered_map<uint32_t, uint64_t> selected_starts; // pid -> identity start_time_ms
     int sel_anchor_row = -1;
     RECT toggle_list{};
     RECT toggle_tree{};
+    RECT toggle_expand_all{};
+    bool all_expanded = false;
+    int expandable_count = 0;
+    int expanded_count = 0;
     RECT notice_rect{};
     RECT notice_exclude{};
     // Cached model (rows/display_groups/tree) rebuilt once per snapshot/filter/sort/expand.

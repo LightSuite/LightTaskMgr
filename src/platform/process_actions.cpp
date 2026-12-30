@@ -64,9 +64,8 @@ bool is_protected_name(const std::wstring& raw_name)
     return false;
 }
 
-std::wstring query_process_name(uint32_t pid)
+std::wstring process_name_from_handle(HANDLE h)
 {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h)
         return std::wstring();
     wchar_t buf[1024] = {};
@@ -78,11 +77,65 @@ std::wstring query_process_name(uint32_t pid)
         if (slash != std::wstring::npos)
             result = result.substr(slash + 1);
     }
+    return result;
+}
+
+std::wstring query_process_name(uint32_t pid)
+{
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h)
+        return std::wstring();
+    const std::wstring result = process_name_from_handle(h);
     CloseHandle(h);
     return result;
 }
 
-bool mutation_guard(uint32_t pid, ActionResult& out)
+uint64_t process_creation_time_ms(HANDLE h)
+{
+    if (!h)
+        return 0;
+    FILETIME create{}, exit{}, kernel{}, user{};
+    if (!GetProcessTimes(h, &create, &exit, &kernel, &user))
+        return 0;
+    ULARGE_INTEGER li{};
+    li.LowPart = create.dwLowDateTime;
+    li.HighPart = create.dwHighDateTime;
+    const uint64_t epoch = 116444736000000000ULL; // 1970-01-01 in FILETIME ticks
+    if (li.QuadPart < epoch)
+        return 0;
+    return (li.QuadPart - epoch) / 10000ULL;
+}
+
+bool check_handle_identity(HANDLE h, uint64_t expected_start_ms, ActionResult& out)
+{
+    if (expected_start_ms == 0)
+        return true;
+    const uint64_t actual = process_creation_time_ms(h);
+    if (actual == 0 || actual != expected_start_ms) {
+        out = { false, L"Process exited or changed." };
+        return false;
+    }
+    return true;
+}
+
+HANDLE open_checked(uint32_t pid, DWORD access, uint64_t expected_start_ms, ActionResult& out)
+{
+    HANDLE h = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        if (expected_start_ms != 0)
+            out = { false, L"Process exited or changed." };
+        else
+            out = { false, L"Could not open process: " + format_win_error(GetLastError()) };
+        return nullptr;
+    }
+    if (!check_handle_identity(h, expected_start_ms, out)) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    return h;
+}
+
+bool mutation_guard(uint32_t pid, uint64_t expected_start_ms, ActionResult& out)
 {
     if (ltm_dev_mode()) {
         out = { false, kDevBlocked };
@@ -92,12 +145,23 @@ bool mutation_guard(uint32_t pid, ActionResult& out)
         out = { false, L"Protected system process" };
         return false;
     }
-    const std::wstring name = query_process_name(pid);
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        if (expected_start_ms != 0) {
+            out = { false, L"Process exited or changed." };
+            return false;
+        }
+        return true;
+    }
+    const std::wstring name = process_name_from_handle(h);
     if (!name.empty() && is_protected_name(name)) {
+        CloseHandle(h);
         out = { false, L"Protected system process" };
         return false;
     }
-    return true;
+    const bool identity_ok = check_handle_identity(h, expected_start_ms, out);
+    CloseHandle(h);
+    return identity_ok;
 }
 
 ActionResult ok_msg(const std::wstring& message)
@@ -248,17 +312,17 @@ bool action_is_protected(uint32_t pid, const std::wstring& name)
     return is_protected_name(name);
 }
 
-ActionResult action_terminate(uint32_t pid, bool tree)
+ActionResult action_terminate(uint32_t pid, bool tree, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
 
     if (!tree) {
-        HANDLE h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        HANDLE h = open_checked(pid, PROCESS_TERMINATE, expected_start_ms, fail);
         if (!h)
-            return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
-        const std::wstring name = query_process_name(pid);
+            return fail;
+        const std::wstring name = process_name_from_handle(h);
         const BOOL ok = TerminateProcess(h, 1);
         const DWORD err = ok ? 0 : GetLastError();
         CloseHandle(h);
@@ -268,6 +332,11 @@ ActionResult action_terminate(uint32_t pid, bool tree)
         return ok_msg(L"Ended " + label + L" (PID " + std::to_wstring(pid) + L")");
     }
 
+    // Open and identity-check the root before walking children so a reused PID
+    // is rejected even if the process exits while the tree is collected.
+    HANDLE root = open_checked(pid, PROCESS_TERMINATE, expected_start_ms, fail);
+    if (!root)
+        return fail;
     const std::vector<uint32_t> descendants = collect_descendants(pid);
     uint32_t ended = 0;
     uint32_t failed = 0;
@@ -291,12 +360,9 @@ ActionResult action_terminate(uint32_t pid, bool tree)
         }
         CloseHandle(h);
     }
-    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-    if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
-    const BOOL ok = TerminateProcess(h, 1);
+    const BOOL ok = TerminateProcess(root, 1);
     const DWORD err = ok ? 0 : GetLastError();
-    CloseHandle(h);
+    CloseHandle(root);
     if (!ok)
         return err_msg(L"Could not end process: " + format_win_error(err));
     ++ended;
@@ -306,14 +372,14 @@ ActionResult action_terminate(uint32_t pid, bool tree)
     return ok_msg(msg);
 }
 
-ActionResult action_suspend(uint32_t pid, bool suspend)
+ActionResult action_suspend(uint32_t pid, bool suspend, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
-    HANDLE h = OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE h = open_checked(pid, PROCESS_SUSPEND_RESUME, expected_start_ms, fail);
     if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+        return fail;
     const NTSTATUS status = suspend ? NtSuspendProcess(h) : NtResumeProcess(h);
     CloseHandle(h);
     if (status < 0)
@@ -327,10 +393,10 @@ ActionResult action_suspend(uint32_t pid, bool suspend)
                   std::to_wstring(pid));
 }
 
-ActionResult action_set_priority(uint32_t pid, uint32_t priority_class)
+ActionResult action_set_priority(uint32_t pid, uint32_t priority_class, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
     switch (priority_class) {
     case IDLE_PRIORITY_CLASS:
@@ -343,9 +409,9 @@ ActionResult action_set_priority(uint32_t pid, uint32_t priority_class)
     default:
         return err_msg(L"Unsupported priority class");
     }
-    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pid);
+    HANDLE h = open_checked(pid, PROCESS_SET_INFORMATION, expected_start_ms, fail);
     if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+        return fail;
     const BOOL ok = SetPriorityClass(h, priority_class);
     const DWORD err = ok ? 0 : GetLastError();
     CloseHandle(h);
@@ -364,14 +430,14 @@ ActionResult action_set_priority(uint32_t pid, uint32_t priority_class)
     return ok_msg(std::wstring(L"Priority set to ") + label);
 }
 
-ActionResult action_set_efficiency(uint32_t pid, bool enable)
+ActionResult action_set_efficiency(uint32_t pid, bool enable, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
-    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE h = open_checked(pid, PROCESS_SET_INFORMATION, expected_start_ms, fail);
     if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+        return fail;
     PROCESS_POWER_THROTTLING_STATE pt{};
     pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
     pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
@@ -389,10 +455,10 @@ ActionResult action_set_efficiency(uint32_t pid, bool enable)
     return ok_msg(enable ? L"Efficiency mode enabled" : L"Efficiency mode disabled");
 }
 
-ActionResult action_create_dump(uint32_t pid, const std::wstring& out_path)
+ActionResult action_create_dump(uint32_t pid, const std::wstring& out_path, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
 
     std::wstring target = trim_copy(out_path);
@@ -403,9 +469,9 @@ ActionResult action_create_dump(uint32_t pid, const std::wstring& out_path)
         target = dir + L"\\" + default_dump_name(query_process_name(pid), pid);
     }
 
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    HANDLE h = open_checked(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, expected_start_ms, fail);
     if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+        return fail;
     HANDLE file = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
@@ -507,10 +573,17 @@ ActionResult action_run_task(const std::wstring& command, bool elevate)
     return ok_msg(L"Started: " + cmd);
 }
 
-ActionResult action_analyze_wait_chain(uint32_t pid)
+ActionResult action_analyze_wait_chain(uint32_t pid, uint64_t expected_start_ms)
 {
     if (pid == 0)
         return err_msg(L"No process selected");
+    if (expected_start_ms != 0) {
+        ActionResult fail;
+        HANDLE h = open_checked(pid, 0, expected_start_ms, fail);
+        if (!h)
+            return fail;
+        CloseHandle(h);
+    }
 
     // Collect thread ids of the target process.
     std::vector<DWORD> tids;
@@ -592,18 +665,18 @@ ActionResult action_analyze_wait_chain(uint32_t pid)
     return ok_msg(msg);
 }
 
-ActionResult action_restart_process(uint32_t pid, const std::wstring& path)
+ActionResult action_restart_process(uint32_t pid, const std::wstring& path, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
     const std::wstring exe = trim_copy(path);
     if (exe.empty())
         return err_msg(L"This process has no accessible executable path to restart.");
-    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE h = open_checked(pid, PROCESS_TERMINATE | SYNCHRONIZE, expected_start_ms, fail);
     if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
-    const std::wstring name = query_process_name(pid);
+        return fail;
+    const std::wstring name = process_name_from_handle(h);
     TerminateProcess(h, 1);
     WaitForSingleObject(h, 2000);
     const DWORD term_err = GetLastError();
@@ -632,10 +705,17 @@ ActionResult action_restart_process(uint32_t pid, const std::wstring& path)
     return ok_msg(L"Restarted " + label);
 }
 
-ActionResult action_bring_to_front(uint32_t pid)
+ActionResult action_bring_to_front(uint32_t pid, uint64_t expected_start_ms)
 {
     if (pid == 0)
         return err_msg(L"No process selected");
+    if (expected_start_ms != 0) {
+        ActionResult fail;
+        HANDLE h = open_checked(pid, 0, expected_start_ms, fail);
+        if (!h)
+            return fail;
+        CloseHandle(h);
+    }
     struct FindData {
         DWORD pid = 0;
         HWND best = nullptr;
@@ -675,16 +755,16 @@ ActionResult action_bring_to_front(uint32_t pid)
     return ok_msg(L"Brought the window of PID " + std::to_wstring(pid) + L" to the front.");
 }
 
-ActionResult action_set_affinity(uint32_t pid, uint64_t affinity_mask)
+ActionResult action_set_affinity(uint32_t pid, uint64_t affinity_mask, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
     if (affinity_mask == 0)
         return err_msg(L"CPU affinity mask cannot be empty");
-    HANDLE h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    HANDLE h = open_checked(pid, PROCESS_SET_INFORMATION, expected_start_ms, fail);
     if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+        return fail;
     const BOOL ok = SetProcessAffinityMask(h, static_cast<DWORD_PTR>(affinity_mask));
     const DWORD err = ok ? 0 : GetLastError();
     CloseHandle(h);
@@ -693,14 +773,14 @@ ActionResult action_set_affinity(uint32_t pid, uint64_t affinity_mask)
     return ok_msg(L"CPU affinity updated");
 }
 
-ActionResult action_smart_trim(uint32_t pid)
+ActionResult action_smart_trim(uint32_t pid, uint64_t expected_start_ms)
 {
     ActionResult fail;
-    if (!mutation_guard(pid, fail))
+    if (!mutation_guard(pid, expected_start_ms, fail))
         return fail;
-    HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+    HANDLE h = open_checked(pid, PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, expected_start_ms, fail);
     if (!h)
-        return err_msg(L"Could not open process: " + format_win_error(GetLastError()));
+        return fail;
     const BOOL ok = EmptyWorkingSet(h);
     const DWORD err = ok ? 0 : GetLastError();
     CloseHandle(h);

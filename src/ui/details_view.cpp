@@ -50,11 +50,13 @@ const uint32_t kDetsDefaultMask = 0x1FFFu;
 struct DetsSel {
     bool valid = false;
     uint32_t pid = 0;
+    uint64_t start_time_ms = 0;
     std::wstring name;
     std::wstring path;
     bool is_protected = false;
     bool suspended = false;
     bool efficient = false;
+    core::ProcessIdentity identity() const { return core::ProcessIdentity{ pid, start_time_ms }; }
 };
 
 struct DetsCell {
@@ -359,6 +361,31 @@ void dets_build(MainWindow& w, DetailsViewState& st)
         st.rows.push_back(r);
         ry += row_h;
     }
+    // Reconcile selection against this snapshot + filtered items: drop exited
+    // PIDs, reused PIDs (different start time) and hidden/filtered targets.
+    if (st.selected_pid != 0) {
+        const core::ProcessInfo* p = core::find_process(w.snapshot(), st.selected_pid);
+        bool keep = p != nullptr;
+        if (keep) {
+            if (st.selected_start_ms == 0)
+                st.selected_start_ms = p->start_time_ms;
+            else if (st.selected_start_ms != p->start_time_ms)
+                keep = false;
+        }
+        if (keep) {
+            keep = false;
+            for (const DetailsViewState::Row& r : st.rows) {
+                if (r.pid == st.selected_pid) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if (!keep) {
+            st.selected_pid = 0;
+            st.selected_start_ms = 0;
+        }
+    }
     st.content_h = ry;
     st.visible_h = std::max(0, static_cast<int>(st.list_area.bottom - st.list_area.top));
     const int max_off = scroll_max(st.content_h, st.visible_h);
@@ -498,14 +525,27 @@ void dets_ensure_visible(DetailsViewState& st, int row_index)
         st.scroll = max_off;
 }
 
+void dets_select_row(MainWindow& w, DetailsViewState& st, int row_index)
+{
+    if (row_index < 0 || row_index >= static_cast<int>(st.rows.size()))
+        return;
+    const uint32_t pid = st.rows[static_cast<size_t>(row_index)].pid;
+    const core::ProcessInfo* p = core::find_process(w.snapshot(), pid);
+    st.selected_pid = p ? pid : 0;
+    st.selected_start_ms = p ? p->start_time_ms : 0;
+}
+
 DetsSel dets_resolve_selection(MainWindow& w, const DetailsViewState& st)
 {
     DetsSel out;
     const core::ProcessInfo* p = st.selected_pid != 0 ? core::find_process(w.snapshot(), st.selected_pid) : nullptr;
     if (!p)
         return out;
+    if (st.selected_start_ms != 0 && st.selected_start_ms != p->start_time_ms)
+        return out;
     out.valid = true;
     out.pid = p->pid;
+    out.start_time_ms = p->start_time_ms;
     out.name = p->display_name.empty() ? p->name : p->display_name;
     out.path = p->path;
     out.is_protected = core::is_protected_process(*p);
@@ -579,37 +619,41 @@ void dets_handle_action(MainWindow& w, DetailsViewState& st, int cmd, const Dets
     switch (cmd) {
     case 1:
         if (sel.valid)
-            w.do_suspend(sel.pid, !sel.suspended);
+            w.do_suspend_id(sel.identity(), !sel.suspended);
         break;
     case 21:
         if (sel.valid)
-            w.do_priority(sel.pid, 0x20);
+            w.do_priority_id(sel.identity(), 0x20);
         break;
     case 22:
         if (sel.valid)
-            w.do_priority(sel.pid, 0x4000);
+            w.do_priority_id(sel.identity(), 0x4000);
         break;
     case 23:
         if (sel.valid)
-            w.do_priority(sel.pid, 0x80);
+            w.do_priority_id(sel.identity(), 0x80);
         break;
     case 3:
         if (sel.valid)
-            w.do_end_task(sel.pid, sel.name, true);
+            w.do_end_task_id(sel.identity(), sel.name, true);
         break;
     case 4:
         if (sel.valid)
-            w.do_dump(sel.pid);
+            w.do_dump_id(sel.identity());
         break;
     case 5:
         if (sel.valid) {
-            const ActionResult res = action_analyze_wait_chain(sel.pid);
-            if (!res.message.empty())
-                w.set_status(res.message);
-            else if (res.ok)
-                w.set_status(L"Wait chain analysis completed for " + sel.name + L".");
-            else
-                w.set_status(L"Could not analyze the wait chain.");
+            if (!core::find_process_identity(w.snapshot(), sel.identity())) {
+                w.set_status(L"The process exited or changed before the action could run.");
+            } else {
+                const ActionResult res = action_analyze_wait_chain(sel.pid, sel.start_time_ms);
+                if (!res.message.empty())
+                    w.set_status(res.message);
+                else if (res.ok)
+                    w.set_status(L"Wait chain analysis completed for " + sel.name + L".");
+                else
+                    w.set_status(L"Could not analyze the wait chain.");
+            }
         }
         break;
     case 6:
@@ -698,12 +742,18 @@ void dets_jump_alert(MainWindow& w, DetailsViewState& st)
     w.settings().detail_sort_key = static_cast<int>(st.sort_key);
     w.settings().detail_sort_desc = true;
     w.persist_settings();
-    if (a.pid != 0 && core::find_process(w.snapshot(), a.pid)) {
+    w.clear_search_filter(); // make sure an active filter cannot hide the target
+    const core::ProcessInfo* p = a.pid != 0 ? core::find_process(w.snapshot(), a.pid) : nullptr;
+    if (p) {
         st.selected_pid = a.pid;
+        st.selected_start_ms = p->start_time_ms;
         dets_build(w, st);
         dets_ensure_visible(st, dets_row_for_pid(st, a.pid));
     } else {
+        st.selected_pid = 0;
+        st.selected_start_ms = 0;
         dets_build(w, st);
+        w.set_status(L"The alerted process is no longer running.");
     }
 }
 
@@ -932,7 +982,7 @@ bool MainWindow::mouse_details_down(POINT pt, bool right_button)
         const int ri = dets_row_at(st, pt);
         if (ri < 0)
             return false;
-        st.selected_pid = st.rows[static_cast<size_t>(ri)].pid;
+        dets_select_row(*this, st, ri);
         if (hwnd_) {
             POINT sp = pt;
             ClientToScreen(hwnd_, &sp);
@@ -951,7 +1001,7 @@ bool MainWindow::mouse_details_down(POINT pt, bool right_button)
     const DetsSel sel = dets_resolve_selection(*this, st);
     if (rect_contains(st.btn_end, pt)) {
         if (sel.valid && !sel.is_protected)
-            do_end_task(sel.pid, sel.name, false);
+            do_end_task_id(sel.identity(), sel.name, false);
         return true;
     }
     if (rect_contains(st.btn_more, pt)) {
@@ -976,8 +1026,8 @@ bool MainWindow::mouse_details_down(POINT pt, bool right_button)
             } else {
                 st.last_divider_click_ms = now;
                 st.last_divider_click_col = col;
-                dets_materialize_widths(*this, st);
                 st.drag_resize = true;
+                st.drag_moved = false;
                 st.drag_divider = di;
                 st.drag_start_x = pt.x;
                 for (int i = 0; i < kDetsColCount; ++i)
@@ -1021,7 +1071,7 @@ bool MainWindow::mouse_details_down(POINT pt, bool right_button)
     }
     const int ri = dets_row_at(st, pt);
     if (ri >= 0)
-        st.selected_pid = st.rows[static_cast<size_t>(ri)].pid;
+        dets_select_row(*this, st, ri);
     return true;
 }
 
@@ -1030,10 +1080,14 @@ bool MainWindow::mouse_details_up(POINT pt)
     (void)pt;
     auto& st = details_view_;
     if (st.drag_resize) {
+        const bool changed = st.drag_moved;
         st.drag_resize = false;
+        st.drag_moved = false;
         st.drag_divider = -1;
-        dets_sync_settings(*this, st);
-        persist_settings();
+        if (changed) {
+            dets_sync_settings(*this, st);
+            persist_settings();
+        }
         return true;
     }
     if (st.reorder_drag_col >= 0) {
@@ -1067,8 +1121,17 @@ bool MainWindow::mouse_details_move(POINT pt)
         const int di = st.drag_divider;
         if (di < 0 || di >= st.divider_count) {
             st.drag_resize = false;
+            st.drag_moved = false;
             st.drag_divider = -1;
             return false;
+        }
+        if (!st.drag_moved) {
+            const int moved_x = static_cast<int>(pt.x) - st.drag_start_x;
+            if (moved_x > -s(4) && moved_x < s(4))
+                return false;
+            st.drag_moved = true;
+            dets_materialize_widths(*this, st);
+            dets_build(*this, st);
         }
         const int col = st.divider_col[di];
         const int dx = static_cast<int>(pt.x) - st.drag_start_x;
@@ -1241,7 +1304,7 @@ bool MainWindow::key_details_down(UINT vk, bool ctrl, bool shift)
     }
     if (target < 0)
         return false;
-    st.selected_pid = st.rows[static_cast<size_t>(target)].pid;
+    dets_select_row(*this, st, target);
     dets_ensure_visible(st, target);
     return true;
 }

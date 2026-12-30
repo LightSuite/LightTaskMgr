@@ -16,6 +16,7 @@ struct DetailsViewState {
     core::ProcessSortKey sort_key = core::ProcessSortKey::Pid;
     bool sort_desc = false;
     uint32_t selected_pid = 0;
+    uint64_t selected_start_ms = 0;
     int scroll = 0;
     bool drag_scroll = false;
 
@@ -46,6 +47,7 @@ struct DetailsViewState {
     int hover_divider = -1;
     bool cursor_sizewe = false;
     bool drag_resize = false;
+    bool drag_moved = false;
     int drag_divider = -1;
     int drag_start_x = 0;
     int drag_base_px[13] = {};

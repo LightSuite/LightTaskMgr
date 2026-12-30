@@ -255,10 +255,10 @@ void MainWindow::paint_settings(Canvas& c)
         return RECT{ inner_r - w, top, inner_r, top + h };
     };
 
-    // "Windows Task Manager" card metrics (toggle row + wrapped description + status line).
+    // "Replace Task Manager" card metrics (toggle row + wrapped description + status line).
     const wchar_t* tm_desc =
-        L"Taskbar right-click \u2192 Task Manager, Ctrl+Shift+Esc and taskmgr will open LightTaskMgr. "
-        L"No system files are changed; turn off to restore Windows Task Manager.";
+        L"Taskbar \u2192 Task Manager, Ctrl+Shift+Esc and taskmgr open LightTaskMgr. "
+        L"Reversible; no system files are changed.";
     const int tm_desc_w = std::max(s(120), inner_r - inner_l);
     const int tm_desc_line_h = s(18);
     const int tm_desc_h =
@@ -322,16 +322,16 @@ void MainWindow::paint_settings(Canvas& c)
             c.round_fill(inner_l - s(6), row_top + s(1), inner_r + s(6), row_top + tm_row_h - s(1), s(6),
                          style_hover_card(th));
         paint_toggle_row(c, RECT{ inner_l, row_top, inner_r, row_top + s(24) }, box,
-                         L"Open LightTaskMgr from the Task Manager entry", tm_enabled);
+                         L"Replace Task Manager", tm_enabled);
         draw_wrapped(c, fonts().small, tm_desc,
                      RECT{ inner_l, row_top + s(24), inner_r, row_top + s(24) + tm_desc_h }, th.text2,
                      tm_desc_line_h);
         std::wstring status;
         COLORREF status_fg = th.text2;
         if (tm.state == TaskMgrReplaceState::Enabled) {
-            status = L"Task Manager opens LightTaskMgr.";
+            status = L"Currently: LightTaskMgr";
         } else if (tm.state == TaskMgrReplaceState::Disabled) {
-            status = L"Task Manager still opens Windows Task Manager.";
+            status = L"Currently: Windows Task Manager";
         } else if (tm.state == TaskMgrReplaceState::Conflict) {
             status = tm.detail.empty() ? L"Another app currently owns the Task Manager entry." : tm.detail;
             status_fg = th.warn;
@@ -614,7 +614,10 @@ bool MainWindow::mouse_settings_down(POINT pt, bool right_button)
             switch (i) {
             case 0: cfg.confirm_end_task = !cfg.confirm_end_task; break;
             case 1: cfg.minimize_to_tray = !cfg.minimize_to_tray; break;
-            case 2: cfg.show_tray = !cfg.show_tray; break;
+            case 2:
+                cfg.show_tray = !cfg.show_tray;
+                sync_tray_visibility();
+                break;
             case 3: cfg.alerts_enabled = !cfg.alerts_enabled; break;
             default: break;
             }
@@ -634,15 +637,21 @@ bool MainWindow::mouse_settings_down(POINT pt, bool right_button)
         return true;
     }
     if (st.pb_thr_minus.right > st.pb_thr_minus.left && rect_contains(st.pb_thr_minus, pt)) {
-        if (cfg.probalance_threshold > 30) {
-            cfg.probalance_threshold -= 5;
+        if (!cfg.probalance_enabled)
+            return true;
+        if (cfg.probalance_threshold > core::kProbalanceThresholdMin) {
+            cfg.probalance_threshold =
+                std::max(core::kProbalanceThresholdMin, cfg.probalance_threshold - core::kProbalanceThresholdStep);
             persist_settings();
         }
         return true;
     }
     if (st.pb_thr_plus.right > st.pb_thr_plus.left && rect_contains(st.pb_thr_plus, pt)) {
-        if (cfg.probalance_threshold < 95) {
-            cfg.probalance_threshold += 5;
+        if (!cfg.probalance_enabled)
+            return true;
+        if (cfg.probalance_threshold < core::kProbalanceThresholdMax) {
+            cfg.probalance_threshold =
+                std::min(core::kProbalanceThresholdMax, cfg.probalance_threshold + core::kProbalanceThresholdStep);
             persist_settings();
         }
         return true;

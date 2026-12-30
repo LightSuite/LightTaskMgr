@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -173,6 +174,7 @@ void clipboard_set_text(const std::wstring& text);
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -194,7 +196,11 @@ struct FakePromptAnswer {
 struct HarnessFakes {
     std::wstring config_text;
     std::vector<std::wstring> written_paths;
+    std::wstring last_written_text;
     int writes = 0;
+    std::function<void()> dialog_hook; // optional scripted snapshot change during modal
+    int tray_add_calls = 0;
+    int tray_remove_calls = 0;
     std::vector<FakeDialogCall> dialogs;
     std::vector<int> dialog_answers;
     std::vector<FakePromptAnswer> prompt_answers;
@@ -250,6 +256,8 @@ int dialog_message(HWND owner, const Theme& theme, int dpi, const std::wstring& 
     (void)danger_button;
     (void)primary_button;
     g_fx.dialogs.push_back(FakeDialogCall{ title, message, buttons });
+    if (g_fx.dialog_hook)
+        g_fx.dialog_hook();
     if (!g_fx.dialog_answers.empty()) {
         const int r = g_fx.dialog_answers.front();
         g_fx.dialog_answers.erase(g_fx.dialog_answers.begin());
@@ -295,11 +303,22 @@ bool fake_read_text_file(const std::wstring& path, std::wstring& out)
 bool fake_write_text_file_atomic(const std::wstring& path, const std::wstring& text)
 {
     g_fx.written_paths.push_back(path);
+    g_fx.last_written_text = text;
     ++g_fx.writes;
     if (path.find(L"config.ini") != std::wstring::npos)
         g_fx.config_text = text;
     return true;
 }
+
+bool harness_tray_add(HWND owner, HICON icon, const std::wstring& tooltip)
+{
+    (void)owner;
+    (void)icon;
+    (void)tooltip;
+    ++g_fx.tray_add_calls;
+    return true;
+}
+void harness_tray_remove() { ++g_fx.tray_remove_calls; }
 
 // process action fakes
 static ActionResult fake_action(const wchar_t* label, const std::wstring& detail)
@@ -315,24 +334,29 @@ bool fake_action_is_protected(uint32_t pid, const std::wstring& name)
     (void)name;
     return pid == 0 || pid == 4;
 }
-ActionResult fake_action_terminate(uint32_t pid, bool tree)
+ActionResult fake_action_terminate(uint32_t pid, bool tree, uint64_t expected_start_ms)
 {
+    (void)expected_start_ms;
     return fake_action(tree ? L"terminate_tree" : L"terminate", std::to_wstring(pid));
 }
-ActionResult fake_action_suspend(uint32_t pid, bool suspend)
+ActionResult fake_action_suspend(uint32_t pid, bool suspend, uint64_t expected_start_ms)
 {
+    (void)expected_start_ms;
     return fake_action(suspend ? L"suspend" : L"resume", std::to_wstring(pid));
 }
-ActionResult fake_action_set_priority(uint32_t pid, uint32_t priority_class)
+ActionResult fake_action_set_priority(uint32_t pid, uint32_t priority_class, uint64_t expected_start_ms)
 {
+    (void)expected_start_ms;
     return fake_action(L"priority", std::to_wstring(pid) + L":" + std::to_wstring(priority_class));
 }
-ActionResult fake_action_set_efficiency(uint32_t pid, bool enable)
+ActionResult fake_action_set_efficiency(uint32_t pid, bool enable, uint64_t expected_start_ms)
 {
+    (void)expected_start_ms;
     return fake_action(enable ? L"efficiency_on" : L"efficiency_off", std::to_wstring(pid));
 }
-ActionResult fake_action_create_dump(uint32_t pid, const std::wstring& out_path)
+ActionResult fake_action_create_dump(uint32_t pid, const std::wstring& out_path, uint64_t expected_start_ms)
 {
+    (void)expected_start_ms;
     return fake_action(L"dump", std::to_wstring(pid) + L":" + out_path);
 }
 ActionResult fake_action_open_location(const std::wstring& path) { return fake_action(L"open_location", path); }
@@ -341,17 +365,31 @@ ActionResult fake_action_run_task(const std::wstring& command, bool elevate)
 {
     return fake_action(elevate ? L"run_task_elevated" : L"run_task", command);
 }
-ActionResult fake_action_analyze_wait_chain(uint32_t pid) { return fake_action(L"wait_chain", std::to_wstring(pid)); }
-ActionResult fake_action_restart_process(uint32_t pid, const std::wstring& path)
+ActionResult fake_action_analyze_wait_chain(uint32_t pid, uint64_t expected_start_ms)
 {
+    (void)expected_start_ms;
+    return fake_action(L"wait_chain", std::to_wstring(pid));
+}
+ActionResult fake_action_restart_process(uint32_t pid, const std::wstring& path, uint64_t expected_start_ms)
+{
+    (void)expected_start_ms;
     return fake_action(L"restart", std::to_wstring(pid) + L":" + path);
 }
-ActionResult fake_action_bring_to_front(uint32_t pid) { return fake_action(L"bring_to_front", std::to_wstring(pid)); }
-ActionResult fake_action_set_affinity(uint32_t pid, uint64_t mask)
+ActionResult fake_action_bring_to_front(uint32_t pid, uint64_t expected_start_ms)
 {
+    (void)expected_start_ms;
+    return fake_action(L"bring_to_front", std::to_wstring(pid));
+}
+ActionResult fake_action_set_affinity(uint32_t pid, uint64_t mask, uint64_t expected_start_ms)
+{
+    (void)expected_start_ms;
     return fake_action(L"affinity", std::to_wstring(pid) + L":" + std::to_wstring(mask));
 }
-ActionResult fake_action_smart_trim(uint32_t pid) { return fake_action(L"smart_trim", std::to_wstring(pid)); }
+ActionResult fake_action_smart_trim(uint32_t pid, uint64_t expected_start_ms)
+{
+    (void)expected_start_ms;
+    return fake_action(L"smart_trim", std::to_wstring(pid));
+}
 
 // Locked files finder fakes (never scan the real system in the harness).
 FileLockScanResult harness_file_lock_scan(const std::wstring& path)
@@ -653,63 +691,10 @@ core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* name, co
     p.handles = handles;
     p.session = session;
     p.priority_class = priority;
-    p.start_time_ms = 1798400000000ULL + pid * 1000ULL;
+    p.start_time_ms = 1798400000000ULL;
     p.flags = flags;
     p.category = cat;
     return p;
-}
-
-core::AppGroup make_group(const wchar_t* name, const wchar_t* display, const wchar_t* publisher,
-                          core::ProcessCategory cat, std::vector<uint32_t> pids, uint32_t main_pid,
-                          double cpu, uint64_t mem_mb, uint64_t disk_bps, uint64_t net_bps, bool net_known,
-                          double gpu, uint32_t status_flags)
-{
-    core::AppGroup g;
-    g.name = name;
-    g.display_name = display;
-    g.publisher = publisher;
-    g.category = cat;
-    g.pids = std::move(pids);
-    g.expanded = false;
-    g.main_pid = main_pid;
-    g.status_flags = status_flags;
-    g.aggregate.cpu_percent = cpu;
-    g.aggregate.mem_bytes = mem_mb * kMB;
-    g.aggregate.disk_read_bps = disk_bps;
-    g.aggregate.disk_write_bps = disk_bps / 2;
-    g.aggregate.net_sent_bps = net_bps / 4;
-    g.aggregate.net_recv_bps = net_bps - net_bps / 4;
-    g.aggregate.gpu_percent = gpu;
-    g.aggregate.process_count = static_cast<uint32_t>(g.pids.size());
-    g.aggregate.thread_count = 20u * g.aggregate.process_count;
-    g.aggregate.handle_count = 300u * g.aggregate.process_count;
-    (void)net_known;
-    return g;
-}
-
-// Single-process group mirroring what core::rebuild_groups emits for a
-// Windows/Background process (real engine lists them individually).
-core::AppGroup make_proc_group(const core::ProcessInfo& p, const std::wstring& name)
-{
-    core::AppGroup g;
-    g.name = name;
-    g.display_name = p.display_name.empty() ? (p.name.empty() ? name : p.name) : p.display_name;
-    g.publisher = p.company;
-    g.category = p.category;
-    g.pids = { p.pid };
-    g.main_pid = p.pid;
-    g.status_flags = p.flags;
-    g.aggregate.cpu_percent = p.cpu_percent;
-    g.aggregate.mem_bytes = p.working_set;
-    g.aggregate.disk_read_bps = p.disk_read_bps;
-    g.aggregate.disk_write_bps = p.disk_write_bps;
-    g.aggregate.net_sent_bps = p.net_sent_bps;
-    g.aggregate.net_recv_bps = p.net_recv_bps;
-    g.aggregate.gpu_percent = p.gpu_percent;
-    g.aggregate.process_count = 1;
-    g.aggregate.thread_count = p.threads;
-    g.aggregate.handle_count = p.handles;
-    return g;
 }
 
 core::Snapshot make_fake_snapshot()
@@ -770,10 +755,49 @@ core::Snapshot make_fake_snapshot()
                                     L"C:\\Users\\Tester\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe",
                                     L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 110, 0.4, 6000, true,
                                     120000, 0.0, 22, 640, 1, kNormal, 0, ProcessCategory::Background));
+    // Steam: launched by explorer.exe (ppid 3000) and its window belongs to a
+    // child steamwebhelper.exe; steam.exe must still be its own top-level app.
     s.processes.push_back(make_proc(2300, 3000, L"steam.exe", L"Steam",
                                     L"C:\\Program Files (x86)\\Steam\\steam.exe", L"Valve Corporation",
                                     L"DESKTOP-LIGHT\\Alex", 150, 0.2, 4000, true, 80000, 0.2, 24, 540, 1,
-                                    kNormal, ProcessFlags::Efficient, ProcessCategory::Background));
+                                    kNormal, ProcessFlags::Efficient, ProcessCategory::App));
+    for (uint32_t i = 0; i < 3; ++i) {
+        s.processes.push_back(make_proc(2310 + i, 2300, L"steamwebhelper.exe", L"Steam Client WebHelper",
+                                        L"C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win7x64\\steamwebhelper.exe",
+                                        L"Valve Corporation", L"DESKTOP-LIGHT\\Alex", 80 - i * 10,
+                                        0.4 - i * 0.1, 3000, false, 0, 0.1, 12 - i, 260 - i * 10, 1,
+                                        kNormal, 0, ProcessCategory::App));
+    }
+    // Steam service spawned by services.exe (Windows): stays a Background process.
+    s.processes.push_back(make_proc(2400, 640, L"SteamService.exe", L"Steam Client Service",
+                                    L"C:\\Program Files (x86)\\Steam\\SteamService.exe", L"Valve Corporation",
+                                    sys, 12, 0.1, 2000, false, 0, 0.0, 8, 180, 0, kNormal, 0,
+                                    ProcessCategory::Background));
+    // Microsoft PC Manager: packaged WindowsApps app (no visible window) with
+    // its WebView2 child helpers and a same-package core process; its service
+    // is spawned by services.exe and stays Background.
+    const wchar_t* pc_pkg =
+        L"C:\\Program Files\\WindowsApps\\Microsoft.MicrosoftPCManager_3.23.7.0_x64__8wekyb3d8bbwe\\PCManager\\";
+    std::wstring pc_main = std::wstring(pc_pkg) + L"MSPCManager.exe";
+    std::wstring pc_core = std::wstring(pc_pkg) + L"MSPCManagerCore.exe";
+    std::wstring pc_svc = std::wstring(pc_pkg) + L"MSPCManagerService.exe";
+    s.processes.push_back(make_proc(2500, 3000, L"MSPCManager.exe", L"Microsoft PC Manager",
+                                    pc_main.c_str(), L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 60, 0.2,
+                                    2000, false, 0, 0.0, 10, 220, 1, kNormal, 0, ProcessCategory::Background));
+    s.processes.push_back(make_proc(2510, 2500, L"msedgewebview2.exe", L"Microsoft Edge WebView2",
+                                    L"C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\159.0.4402.78\\msedgewebview2.exe",
+                                    L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 45, 0.1, 1000, false, 0,
+                                    0.0, 16, 180, 1, kBelowNormal, 0, ProcessCategory::Background));
+    s.processes.push_back(make_proc(2511, 2510, L"msedgewebview2.exe", L"Microsoft Edge WebView2",
+                                    L"C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\159.0.4402.78\\msedgewebview2.exe",
+                                    L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 20, 0.0, 500, false, 0,
+                                    0.0, 8, 90, 1, kBelowNormal, 0, ProcessCategory::Background));
+    s.processes.push_back(make_proc(2520, 4444, L"MSPCManagerCore.exe", L"Microsoft PC Manager Core",
+                                    pc_core.c_str(), L"Microsoft Corporation", L"DESKTOP-LIGHT\\Alex", 35, 0.1,
+                                    1000, false, 0, 0.0, 9, 150, 1, kNormal, 0, ProcessCategory::Background));
+    s.processes.push_back(make_proc(2530, 640, L"MSPCManagerService.exe", L"Microsoft PC Manager Service",
+                                    pc_svc.c_str(), L"Microsoft Corporation", sys, 10, 0.0, 500, false, 0, 0.0,
+                                    6, 120, 0, kNormal, 0, ProcessCategory::Background));
 
     // Windows processes
     s.processes.push_back(make_proc(4, 0, L"System", L"System", L"", L"Microsoft Corporation", sys, 0, 0.1, 0,
@@ -814,57 +838,27 @@ core::Snapshot make_fake_snapshot()
                                     L"Microsoft Corporation", sys, 46, 0.7, 40000, true, 4000000, 0.0, 26, 720,
                                     0, kNormal, 0, ProcessCategory::Windows));
 
-    // Groups (Apps + a Windows system group)
-    using core::ProcessCategory;
-    s.groups.push_back(make_group(L"msedge.exe", L"Microsoft Edge", L"Microsoft Corporation",
-                                  ProcessCategory::App, { 4100, 4120 }, 4100, 8.3, 600, 160000, 2400000, true,
-                                  4.0, 0));
-    s.groups.push_back(make_group(L"Spotify.exe", L"Spotify", L"Spotify AB", ProcessCategory::App, { 5200 },
-                                  5200, 3.4, 310, 60000, 3000000, true, 1.6, 0));
-    s.groups.push_back(make_group(L"Discord.exe", L"Discord", L"Discord Inc.", ProcessCategory::App, { 6100 },
-                                  6100, 5.1, 280, 90000, 2200000, true, 4.2, 0));
-    s.groups.push_back(make_group(L"LightMusic.exe", L"LightMusic", L"LightSuite", ProcessCategory::App,
-                                  { 7000 }, 7000, 1.2, 120, 20000, 0, false, 0.4, 0));
-    s.groups.push_back(make_group(L"LightTaskMgr.exe", L"LightTaskMgr", L"LightSuite",
-                                  ProcessCategory::App, { 8000 }, 8000, 0.6, 64, 8000, 0, false, 0.2, 0));
-    s.groups.push_back(make_group(L"explorer.exe", L"Windows Explorer", L"Microsoft Corporation",
-                                  ProcessCategory::App, { 3000 }, 3000, 0.8, 95, 12000, 0, false, 0.5, 0));
-    s.groups.push_back(make_group(L"Code.exe", L"Visual Studio Code", L"Microsoft Corporation",
-                                  ProcessCategory::App, { 9100 }, 9100, 2.4, 520, 30000, 0, false, 1.8, 0));
-    // Windows processes are listed individually (one group per process, unique
-    // keys for duplicate names), matching core::rebuild_groups.
-    std::unordered_set<std::wstring> used_win_names;
-    for (const core::ProcessInfo& p : s.processes) {
-        if (p.category != ProcessCategory::Windows)
-            continue;
-        std::wstring gname = p.name.empty() ? std::wstring(L"Unknown") : p.name;
-        if (used_win_names.count(gname) != 0)
-            gname += L" (" + std::to_wstring(p.pid) + L")";
-        used_win_names.insert(gname);
-        s.groups.push_back(make_proc_group(p, gname));
-    }
-
-    // Best-effort top-level windows (used by "Bring to front" enablement).
-    {
+    // Best-effort top-level windows (used by grouping and "Bring to front").
+    auto add_win = [&](uint32_t pid, uintptr_t hwnd, const wchar_t* title) {
         core::WindowInfo w;
-        w.pid = 4100;
-        w.hwnd = 0x1001;
-        w.title = L"Microsoft Edge";
+        w.pid = pid;
+        w.hwnd = hwnd;
+        w.title = title;
         w.class_name = L"Chrome_WidgetWin_1";
         s.windows.push_back(w);
-        w.pid = 5200;
-        w.hwnd = 0x1002;
-        w.title = L"Spotify";
-        w.class_name = L"Chrome_WidgetWin_1";
-        s.windows.push_back(w);
-        w.pid = 6100;
-        w.hwnd = 0x1003;
-        w.title = L"Discord";
-        w.class_name = L"Chrome_WidgetWin_1";
-        s.windows.push_back(w);
-    }
+    };
+    add_win(3000, 0x1000, L"Program Manager");
+    add_win(4100, 0x1001, L"Microsoft Edge");
+    add_win(5200, 0x1002, L"Spotify");
+    add_win(6100, 0x1003, L"Discord");
+    add_win(7000, 0x1004, L"LightMusic");
+    add_win(8000, 0x1005, L"LightTaskMgr");
+    add_win(9100, 0x1006, L"LightTaskMgr - Visual Studio Code");
+    // No window for Steam (tray-only) or PC Manager (packaged): both must
+    // still classify as Apps structurally.
 
-    // Totals (~CPU 19%, 8.3 GB of 15.9 GB)
+    // Totals (~CPU 19%, 8.3 GB of 15.9 GB); rebuild_groups fills the sums and
+    // derives the exact same Apps/Background/Windows groups as production.
     s.totals.cpu_percent = 15.0;
     s.totals.mem_bytes = 6200ULL * kMB;
     s.totals.mem_percent = 38.9;
@@ -878,6 +872,7 @@ core::Snapshot make_fake_snapshot()
     s.totals.process_count = static_cast<uint32_t>(s.processes.size());
     s.totals.thread_count = 1842;
     s.totals.handle_count = 61230;
+    core::rebuild_groups(s);
     return s;
 }
 
@@ -2062,6 +2057,30 @@ void ux_flow_processes(UxCtx& ux)
         w.on_mouse_leave();
     }
 
+    // Steam (launched by explorer) is its own top-level App group; the
+    // SteamService child of services.exe stays a separate Background process.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_build(w, st);
+        const core::AppGroup* steam = nullptr;
+        const core::AppGroup* explorer = nullptr;
+        const core::AppGroup* svc = nullptr;
+        for (const core::AppGroup& g : st.display_groups) {
+            if (g.category == core::ProcessCategory::App && g.main_pid == 2300)
+                steam = &g;
+            if (g.category == core::ProcessCategory::App && g.main_pid == 3000)
+                explorer = &g;
+            if (g.category == core::ProcessCategory::Background && g.main_pid == 2400)
+                svc = &g;
+        }
+        const bool steam_ok = steam && steam->display_name == L"Steam" && steam->pids.size() == 4;
+        const bool explorer_ok = explorer && explorer->pids.size() == 1;
+        const bool svc_ok = svc && svc->pids.size() == 1;
+        ux_check(ux, flow, "steam-app-root", steam_ok && explorer_ok && svc_ok,
+                 "steam=" + std::to_string((int)steam_ok) + " explorer=" +
+                     std::to_string((int)explorer_ok) + " svc=" + std::to_string((int)svc_ok));
+    }
+
     // Expand the Microsoft Edge group through its chevron hit zone.
     {
         const int edge_row = ux_find_process_row(w, 4100, 1);
@@ -2207,6 +2226,51 @@ void ux_flow_processes(UxCtx& ux)
                      std::to_string((int)w.processes_view_.sort_desc));
     }
 
+    // A plain click on a divider (no drag past threshold) must not materialize
+    // widths, mark custom layout or persist anything; responsive fill remains.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_build(w, st);
+        int di = -1;
+        for (int i = 0; i < st.divider_count; ++i)
+            if (st.divider_col[i] == 2)
+                di = i;
+        bool ok = false;
+        if (di >= 0) {
+            const int name_before = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+            const int cpu_before = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
+            const int writes0 = g_fx.writes;
+            const POINT p{ st.divider_x[di], (st.header_row.top + st.header_row.bottom) / 2 };
+            w.on_mouse_move(p);
+            w.on_lbutton_down(p);
+            w.on_mouse_move(POINT{ p.x + 1, p.y });
+            w.on_lbutton_up(p);
+            bool zero_widths = true;
+            for (int i = 0; i < 7; ++i)
+                if (st.col_widths[i] != 0 || w.settings().process_col_widths[i] != 0)
+                    zero_widths = false;
+            const int name_click = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+            const int cpu_click = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
+            const int old_w = w.client_w_;
+            w.client_w_ = old_w + w.s(120);
+            w.relayout();
+            procs_build(w, st);
+            const int name_wide = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+            w.client_w_ = old_w;
+            w.relayout();
+            procs_build(w, st);
+            ok = !st.widths_custom && zero_widths && name_click == name_before && cpu_click == cpu_before &&
+                 name_wide > name_before + w.s(100) && g_fx.writes == writes0;
+            st.last_divider_click_ms = 0;
+            st.last_divider_click_col = -1;
+            ux_check(ux, flow, "column-click-no-materialize", ok,
+                     "custom=" + std::to_string((int)st.widths_custom) + " name=" +
+                         std::to_string(name_before) + "->" + std::to_string(name_wide));
+        } else {
+            ux_check(ux, flow, "column-click-no-materialize", false, "divider not found");
+        }
+    }
+
     // Column divider drag: CPU right edge +30 px grows ONLY CPU and shifts the
     // columns after it right by 30 (flow layout, independent widths).
     {
@@ -2226,16 +2290,17 @@ void ux_flow_processes(UxCtx& ux)
             w.on_mouse_move(p);
             const bool hover = st.cursor_sizewe && st.hover_divider == di;
             w.on_lbutton_down(p);
-            const bool dragging = st.drag_resize && st.drag_divider == di && st.widths_custom;
+            const bool down_ok = st.drag_resize && st.drag_divider == di && !st.widths_custom && !st.drag_moved;
             const POINT p2{ p.x + 30, p.y };
             w.on_mouse_move(p2);
+            const bool dragging = st.drag_moved && st.widths_custom;
             const int mid_cpu = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
             w.on_lbutton_up(p2);
             const int after_cpu = static_cast<int>(st.col_rects[2].right - st.col_rects[2].left);
             const int after_mem = static_cast<int>(st.col_rects[3].right - st.col_rects[3].left);
             const int after_mem_left = static_cast<int>(st.col_rects[3].left);
             const int after_name = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
-            ok = hover && dragging && !st.drag_resize && mid_cpu == before_cpu + 30 &&
+            ok = hover && down_ok && dragging && !st.drag_resize && mid_cpu == before_cpu + 30 &&
                  after_cpu == before_cpu + 30 && after_mem == before_mem &&
                  after_mem_left == before_mem_left + 30 && after_name == before_name &&
                  w.settings().process_col_widths[2] > 0 && w.settings().process_col_widths[3] > 0;
@@ -2329,14 +2394,27 @@ void ux_flow_processes(UxCtx& ux)
                      " reset=" + std::to_string((int)reset_order));
     }
 
-    // Free-text search "edge": only the Microsoft Edge group remains (+ its child row).
+    // Free-text search "edge": Microsoft Edge + the PC Manager group's matching
+    // msedgewebview2 children (context root retained); no other apps.
     {
         ux_type_search(w, L"edge");
         procs_build(w, w.processes_view_);
         const int groups = static_cast<int>(w.processes_view_.display_groups.size());
-        const bool only_edge = groups == 1 && w.processes_view_.display_groups[0].main_pid == 4100;
-        const bool child_ok = ux_find_process_row(w, 4120, 2) >= 0;
-        ux_check(ux, flow, "search-edge", w.search_text() == L"edge" && only_edge && child_ok,
+        bool has_edge = false, has_pc = false, other = false;
+        for (const core::AppGroup& g : w.processes_view_.display_groups) {
+            if (g.main_pid == 4100 && g.pids.size() == 2)
+                has_edge = true;
+            else if (g.main_pid == 2510 && g.pids.size() == 2)
+                has_pc = true;
+            else
+                other = true;
+        }
+        const bool child_ok = ux_find_process_row(w, 4120, 2) >= 0 &&
+                              ux_find_process_row(w, 2510, 1) >= 0 &&
+                              ux_find_process_row(w, 2511, 2) >= 0 &&
+                              ux_find_process_row(w, 6100, 1) < 0;
+        ux_check(ux, flow, "search-edge",
+                 w.search_text() == L"edge" && groups == 2 && has_edge && has_pc && !other && child_ok,
                  "groups=" + std::to_string(groups) + " text_len=" + std::to_string(w.search_text().size()));
     }
 
@@ -2362,8 +2440,113 @@ void ux_flow_processes(UxCtx& ux)
         ux_clear_search(w);
         procs_build(w, w.processes_view_);
         const int groups = static_cast<int>(w.processes_view_.display_groups.size());
-        ux_check(ux, flow, "search-clear", w.search_text().empty() && groups == 23,
+        ux_check(ux, flow, "search-clear", w.search_text().empty() && groups == 26,
                  "groups=" + std::to_string(groups));
+    }
+
+    // Filter "steam": only the Steam app group (with its helpers) + the
+    // SteamService Background row; no unrelated apps, counts match groups.
+    {
+        ux_type_search(w, L"steam");
+        procs_build(w, w.processes_view_);
+        const auto& dg = w.processes_view_.display_groups;
+        const core::AppGroup* steam = nullptr;
+        const core::AppGroup* svc = nullptr;
+        bool unrelated = false;
+        for (const core::AppGroup& g : dg) {
+            if (g.main_pid == 2300 && g.category == core::ProcessCategory::App)
+                steam = &g;
+            else if (g.main_pid == 2400 && g.category == core::ProcessCategory::Background)
+                svc = &g;
+            else if (g.main_pid != 2310 && g.main_pid != 2311 && g.main_pid != 2312 && g.main_pid != 2500 &&
+                     g.main_pid != 2510 && g.main_pid != 2511 && g.main_pid != 2520 && g.main_pid != 2530 &&
+                     g.main_pid != 4100 && g.main_pid != 6100 && g.main_pid != 3000)
+                unrelated = true;
+        }
+        const bool rows_ok = ux_find_process_row(w, 2310, 2) >= 0 && ux_find_process_row(w, 4100, 1) < 0 &&
+                             ux_find_process_row(w, 6100, 1) < 0 && ux_find_process_row(w, 3000, 1) < 0;
+        ux_check(ux, flow, "filter-steam",
+                 dg.size() == 2 && steam && steam->pids.size() == 4 && svc && svc->pids.size() == 1 &&
+                     !unrelated && rows_ok && w.processes_view_.category_counts[0] == 1 &&
+                     w.processes_view_.category_counts[1] == 1 && w.processes_view_.category_counts[2] == 0,
+                 "groups=" + std::to_string(dg.size()) + " apps=" +
+                     std::to_string(w.processes_view_.category_counts[0]) + " bg=" +
+                     std::to_string(w.processes_view_.category_counts[1]));
+        ux_clear_search(w);
+        procs_build(w, w.processes_view_);
+    }
+
+    // Filter "pc manager": packaged PC Manager app group (with WebView2 helper
+    // context) + its Background service; no other apps.
+    {
+        ux_type_search(w, L"pc manager");
+        procs_build(w, w.processes_view_);
+        const auto& dg = w.processes_view_.display_groups;
+        const core::AppGroup* pc = nullptr;
+        const core::AppGroup* svc = nullptr;
+        bool unrelated = false;
+        for (const core::AppGroup& g : dg) {
+            if (g.main_pid == 2500 && g.category == core::ProcessCategory::App)
+                pc = &g;
+            else if (g.main_pid == 2530 && g.category == core::ProcessCategory::Background)
+                svc = &g;
+            else
+                unrelated = true;
+        }
+        ux_check(ux, flow, "filter-pcmanager",
+                 dg.size() == 2 && pc && pc->pids.size() == 4 && svc && svc->pids.size() == 1 &&
+                     !unrelated && ux_find_process_row(w, 2510, 2) >= 0 &&
+                     w.processes_view_.category_counts[0] == 1 &&
+                     w.processes_view_.category_counts[1] == 1 &&
+                     w.processes_view_.category_counts[2] == 0,
+                 "groups=" + std::to_string(dg.size()));
+        ux_clear_search(w);
+        procs_build(w, w.processes_view_);
+    }
+
+    // Expand all / Collapse all toggle in List (mixed manual state) and Tree.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        st.expanded.clear();
+        st.expanded.insert(4100); // mixed: only Edge expanded
+        st.model_valid = false;
+        procs_build(w, st);
+        const bool mixed = !st.all_expanded && st.expandable_count > st.expanded_count;
+        ux_click(w, st.toggle_expand_all);
+        const bool expanded_all = st.all_expanded && st.expanded_count == st.expandable_count &&
+                                  st.expanded.count(4100) != 0 && st.expanded.count(2500) != 0 &&
+                                  st.expanded.count(2300) != 0 && ux_find_process_row(w, 2310, 2) >= 0;
+        const RECT btn = st.toggle_expand_all;
+        ux_click(w, btn);
+        const bool collapsed_all = !st.all_expanded && st.expanded.empty() &&
+                                   st.expanded_count == 0 && ux_find_process_row(w, 2310, 2) < 0 &&
+                                   ux_find_process_row(w, 2300, 1) >= 0;
+        ux_check(ux, flow, "expand-collapse-all-list", mixed && expanded_all && collapsed_all,
+                 "mixed=" + std::to_string((int)mixed) + " exp=" + std::to_string((int)expanded_all) +
+                     " col=" + std::to_string((int)collapsed_all));
+    }
+    {
+        ProcessesViewState& st = w.processes_view_;
+        ux_click(w, st.toggle_tree);
+        procs_build(w, st);
+        st.tree_expanded.clear();
+        st.tree_expanded.insert(4100);
+        st.model_valid = false;
+        procs_build(w, st);
+        const bool mixed = st.tree_mode && !st.all_expanded && st.expandable_count > st.expanded_count;
+        ux_click(w, st.toggle_expand_all);
+        const bool expanded_all = st.all_expanded && st.expanded_count == st.expandable_count &&
+                                  st.tree_expanded.count(2600) == 0 && st.tree_expanded.count(2300) != 0 &&
+                                  ux_find_process_row(w, 4120, 3) >= 0 && ux_find_process_row(w, 2310, 3) >= 0;
+        ux_click(w, st.toggle_expand_all);
+        const bool collapsed_all = !st.all_expanded && st.tree_expanded.empty() &&
+                                   st.expanded_count == 0 && ux_find_process_row(w, 4120, 3) < 0 &&
+                                   ux_find_process_row(w, 4100, 3) >= 0 && ux_find_process_row(w, 2300, 3) >= 0;
+        ux_click(w, st.toggle_list);
+        procs_build(w, st);
+        ux_check(ux, flow, "expand-collapse-all-tree", mixed && expanded_all && collapsed_all && !st.tree_mode,
+                 "mixed=" + std::to_string((int)mixed) + " exp=" + std::to_string((int)expanded_all) +
+                     " col=" + std::to_string((int)collapsed_all));
     }
 
     // Select Discord (not efficient) and toggle Efficiency mode through the confirm dialog.
@@ -2372,7 +2555,7 @@ void ux_flow_processes(UxCtx& ux)
         if (row >= 0)
             ux_click_point(w, ux_process_row_point(w, row, 80));
         const bool selected = w.processes_view_.selected_pid == 6100 &&
-                              w.processes_view_.selected_group == L"Discord.exe";
+                              w.processes_view_.selected_group == L"Discord";
         const size_t log_before = g_fx.action_log.size();
         const size_t dlg_before = g_fx.dialogs.size();
         g_fx.dialog_answers.push_back(0); // confirm "Enable"
@@ -2393,7 +2576,7 @@ void ux_flow_processes(UxCtx& ux)
         if (row >= 0)
             ux_click_point(w, ux_process_row_point(w, row, 80));
         const bool selected = w.processes_view_.selected_pid == 5200 &&
-                              w.processes_view_.selected_group == L"Spotify.exe";
+                              w.processes_view_.selected_group == L"Spotify";
         const size_t log_before = g_fx.action_log.size();
         const size_t dlg_before = g_fx.dialogs.size();
         g_fx.dialog_answers.push_back(0); // confirm "End task"
@@ -2431,6 +2614,37 @@ void ux_flow_details(UxCtx& ux)
         ux_check(ux, flow, "details-defaults", ok,
                  "divs=" + std::to_string(st.divider_count) + " path_right=" +
                      std::to_string(st.col_rects[12].right) + " content_right=" + std::to_string(content_right));
+    }
+
+    // Plain divider click (no drag) must leave responsive defaults untouched.
+    {
+        DetailsViewState& st = w.details_view_;
+        int di = -1;
+        for (int i = 0; i < st.divider_count; ++i)
+            if (st.divider_col[i] == 1)
+                di = i;
+        bool ok = false;
+        if (di >= 0) {
+            const int writes0 = g_fx.writes;
+            const POINT p{ st.divider_x[di], (st.header_row.top + st.header_row.bottom) / 2 };
+            w.on_mouse_move(p);
+            w.on_lbutton_down(p);
+            w.on_mouse_move(POINT{ p.x + 1, p.y });
+            w.on_lbutton_up(p);
+            bool zero_widths = true;
+            for (int i = 0; i < 13; ++i)
+                if (st.col_widths[i] != 0 || w.settings().detail_col_widths[i] != 0)
+                    zero_widths = false;
+            const int name_after = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
+            ok = !st.widths_custom && zero_widths && name_after == default_name_w && g_fx.writes == writes0;
+            st.last_divider_click_ms = 0;
+            st.last_divider_click_col = -1;
+            ux_check(ux, flow, "details-click-no-materialize", ok,
+                     "custom=" + std::to_string((int)st.widths_custom) + " zero=" +
+                         std::to_string((int)zero_widths));
+        } else {
+            ux_check(ux, flow, "details-click-no-materialize", false, "divider not found");
+        }
     }
 
     // Drag the PID column's right edge +20 px: only PID grows, Status keeps its
@@ -2761,6 +2975,26 @@ void ux_flow_pages(UxCtx& ux)
                      std::to_string(g_fx.writes - writes0));
     }
     {
+        // Show tray icon toggle applies immediately (add/remove) and persists.
+        const int add0 = g_fx.tray_add_calls;
+        const int rem0 = g_fx.tray_remove_calls;
+        w.hwnd_ = reinterpret_cast<HWND>(static_cast<uintptr_t>(1));
+        w.tray_added_ = true;
+        ux_click(w, w.settings_view_.toggle_rows[2]); // Show tray icon -> off
+        const bool off_ok = !w.settings_.show_tray && !w.tray_added_ && g_fx.tray_remove_calls == rem0 + 1 &&
+                            g_fx.tray_add_calls == add0 &&
+                            g_fx.config_text.find(L"show_tray=0") != std::wstring::npos;
+        ux_click(w, w.settings_view_.toggle_rows[2]); // -> on
+        const bool on_ok = w.settings_.show_tray && w.tray_added_ && g_fx.tray_add_calls == add0 + 1 &&
+                           g_fx.tray_remove_calls == rem0 + 1 &&
+                           g_fx.config_text.find(L"show_tray=1") != std::wstring::npos;
+        w.hwnd_ = nullptr;
+        ux_check(ux, flow, "settings-tray-runtime", off_ok && on_ok,
+                 "off=" + std::to_string((int)off_ok) + " on=" + std::to_string((int)on_ok) +
+                     " add=" + std::to_string(g_fx.tray_add_calls - add0) +
+                     " rem=" + std::to_string(g_fx.tray_remove_calls - rem0));
+    }
+    {
         // Scroll to the bottom: Updates must sit above About and below ProBalance/Behavior.
         w.on_mouse_wheel(-WHEEL_DELTA * 20, center_of(w.settings_view_.area));
         ux_check(ux, flow, "settings-scrolled-bottom",
@@ -2854,17 +3088,18 @@ void ux_flow_features(UxCtx& ux)
                      " r4120=" + std::to_string(r4120) + " agg=" + std::to_string((int)agg_ok) +
                      " depth=" + std::to_string((int)depth_ok));
     }
-    // ---- Tree search keeps matches plus ancestors; collapse/expand chevron.
+    // ---- Tree search keeps app root + matching descendants; the windowed app
+    // root is detached from explorer.exe (top-level like Windows Task Manager).
     {
         ux_type_search(w, L"msedge");
         procs_build(w, pst);
-        const bool ancestors = ux_find_process_row(w, 4, 3) >= 0 && ux_find_process_row(w, 500, 3) >= 0 &&
-                               ux_find_process_row(w, 640, 3) >= 0 && ux_find_process_row(w, 900, 3) >= 0 &&
-                               ux_find_process_row(w, 3000, 3) >= 0 && ux_find_process_row(w, 4100, 3) >= 0 &&
-                               ux_find_process_row(w, 4120, 3) >= 0;
-        const bool absent = ux_find_process_row(w, 5200, 3) < 0;
+        const bool ancestors = ux_find_process_row(w, 4100, 3) >= 0 && ux_find_process_row(w, 4120, 3) >= 0 &&
+                               ux_find_process_row(w, 2500, 3) >= 0 && ux_find_process_row(w, 2510, 3) >= 0 &&
+                               ux_find_process_row(w, 2511, 3) >= 0;
+        const bool absent = ux_find_process_row(w, 5200, 3) < 0 && ux_find_process_row(w, 3000, 3) < 0 &&
+                            ux_find_process_row(w, 900, 3) < 0;
         const int rows_n = static_cast<int>(pst.rows.size());
-        ux_check(ux, flow, "tree-search-ancestors", ancestors && absent && rows_n == 7,
+        ux_check(ux, flow, "tree-search-ancestors", ancestors && absent && rows_n == 5,
                  "ancestors=" + std::to_string((int)ancestors) + " absent=" + std::to_string((int)absent) +
                      " rows=" + std::to_string(rows_n));
         ux_clear_search(w);
@@ -3110,13 +3345,28 @@ void ux_flow_features(UxCtx& ux)
                           g_fx.config_text.find(L"probalance_threshold=75") != std::wstring::npos;
         ux_click(w, w.settings_view_.pb_thr_minus);
         const bool minus = w.settings_.probalance_threshold == 70;
+        // Max is 99 (copy says 30-99%), last step clamps 95 -> 99.
+        w.settings_.probalance_threshold = 95;
+        const int writes_hi = g_fx.writes;
+        ux_click(w, w.settings_view_.pb_thr_plus);
+        const bool max_ok = w.settings_.probalance_threshold == 99 && g_fx.writes == writes_hi + 1 &&
+                            g_fx.config_text.find(L"probalance_threshold=99") != std::wstring::npos;
+        ux_click(w, w.settings_view_.pb_thr_plus);
+        const bool clamp_ok = w.settings_.probalance_threshold == 99 && g_fx.writes == writes_hi + 1;
         ux_click(w, w.settings_view_.toggle_row_probalance);
         const bool off = !w.settings_.probalance_enabled &&
                          g_fx.config_text.find(L"probalance_enabled=0") != std::wstring::npos &&
                          w.status_.find(L"ProBalance disabled") != std::wstring::npos;
-        ux_check(ux, flow, "settings-probalance-controls", on && plus && minus && off,
+        // Painted disabled => clicks on the stepper are consumed without change.
+        w.settings_.probalance_threshold = 70;
+        const int writes_off = g_fx.writes;
+        ux_click(w, w.settings_view_.pb_thr_plus);
+        const bool disabled_ok = w.settings_.probalance_threshold == 70 && g_fx.writes == writes_off;
+        ux_check(ux, flow, "settings-probalance-controls",
+                 on && plus && minus && max_ok && clamp_ok && off && disabled_ok,
                  "on=" + std::to_string((int)on) + " plus=" + std::to_string((int)plus) +
-                     " minus=" + std::to_string((int)minus) + " off=" + std::to_string((int)off));
+                     " minus=" + std::to_string((int)minus) + " max=" + std::to_string((int)max_ok) +
+                     " off=" + std::to_string((int)off) + " disabled=" + std::to_string((int)disabled_ok));
     }
     // ---- ProBalance: restrain, exclude, restore, disable, critical skip.
     ux_click(w, w.nav_item_rect(MainWindow::PageProcesses));
@@ -3524,6 +3774,316 @@ void ux_flow_features(UxCtx& ux)
                         !specs[1].checked && g_fx.config_text.find(L"perf_cpu_mode=0") != std::wstring::npos;
         ux_check(ux, flow, "cpu-back-overall", ok,
                  "mode=" + std::to_string(w.settings_.perf_cpu_mode));
+    }
+
+    // ---- v1.2.7 edge fixes: identity, confirm setting, grouping targets, alerts,
+    // tree expansion/filter, CSV own values.
+    ux_click(w, w.nav_item_rect(MainWindow::PageProcesses));
+    w.clear_search_filter();
+    if (pst.tree_mode) {
+        pst.tree_mode = false;
+        w.settings_.process_tree_mode = false;
+    }
+    pst.model_valid = false;
+    procs_build(w, pst);
+    const core::Snapshot base_snapshot = w.snapshot_;
+    {
+        // Selection is pruned when a filter hides it and the toolbar disables.
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        if (r5200 >= 0)
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+        const bool selected_first = pst.selected_pid == 5200 && pst.selected_pids.count(5200) == 1;
+        ux_type_search(w, L"notepad");
+        procs_build(w, pst);
+        const bool pruned = pst.selected_pids.empty() && pst.selected_pid == 0 &&
+                            pst.selected_group.empty() &&
+                            procs_resolve_selection_list(w, pst).empty();
+        ux_clear_search(w);
+        procs_build(w, pst);
+        ux_check(ux, flow, "selection-pruned-by-filter", selected_first && pruned,
+                 "first=" + std::to_string((int)selected_first) + " pruned=" + std::to_string((int)pruned) +
+                     " sel=" + std::to_string(pst.selected_pids.size()));
+    }
+    {
+        // PID reuse: a new process on the same PID (different start time) must
+        // not inherit the old selection and must not be auto-selected.
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        if (r5200 >= 0)
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+        core::Snapshot reused = base_snapshot;
+        for (core::ProcessInfo& p : reused.processes)
+            if (p.pid == 5200)
+                p.start_time_ms += 5000;
+        w.snapshot_ = reused;
+        pst.model_valid = false;
+        procs_build(w, pst);
+        const bool cleared = pst.selected_pids.empty() && pst.selected_pid == 0 &&
+                             procs_resolve_selection(w, pst).valid == false;
+        w.snapshot_ = base_snapshot;
+        pst.model_valid = false;
+        procs_build(w, pst);
+        ux_check(ux, flow, "selection-pid-reuse-cleared", cleared,
+                 "selected=" + std::to_string(pst.selected_pid));
+    }
+    {
+        // Modal TOCTOU: snapshot swaps the target to a reused PID while the
+        // confirmation dialog is open; confirming must abort with no action.
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        if (r5200 >= 0)
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+        const size_t log0 = g_fx.action_log.size();
+        const size_t dlg0 = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0);
+        g_fx.dialog_hook = [&]() {
+            core::Snapshot swapped = base_snapshot;
+            for (core::ProcessInfo& p : swapped.processes)
+                if (p.pid == 5200)
+                    p.start_time_ms += 9000;
+            w.snapshot_ = swapped;
+            g_fx.dialog_hook = nullptr;
+        };
+        ux_click(w, pst.btn_end);
+        const bool aborted = g_fx.dialogs.size() == dlg0 + 1 && g_fx.action_log.size() == log0 &&
+                             w.status_.find(L"exited or changed") != std::wstring::npos;
+        w.snapshot_ = base_snapshot;
+        g_fx.dialog_hook = nullptr;
+        pst.model_valid = false;
+        procs_build(w, pst);
+        ux_check(ux, flow, "modal-toctou-aborts", aborted,
+                 "dialog=" + std::to_string(g_fx.dialogs.size() - dlg0) + " actions=" +
+                     std::to_string(g_fx.action_log.size() - log0) + " status_changed=" +
+                     std::to_string((int)(w.status_.find(L"exited or changed") != std::wstring::npos)));
+    }
+    {
+        // Confirm-before-ending off: End task acts without a dialog; protected
+        // rules still refuse and the setting is restored afterwards.
+        const int r5200 = ux_find_process_row(w, 5200, 1);
+        if (r5200 >= 0)
+            ux_click_point(w, ux_process_row_point(w, r5200, 80));
+        w.settings_.confirm_end_task = false;
+        const size_t log0 = g_fx.action_log.size();
+        const size_t dlg0 = g_fx.dialogs.size();
+        ux_click(w, pst.btn_end);
+        const bool acted = g_fx.action_log.size() == log0 + 1 &&
+                           g_fx.action_log.back() == L"terminate:5200" &&
+                           g_fx.dialogs.size() == dlg0 && w.status_ == L"Ended Spotify.";
+        w.settings_.confirm_end_task = true;
+        ux_check(ux, flow, "confirm-off-skips-dialog", acted,
+                 "actions=" + std::to_string(g_fx.action_log.size() - log0) + " dialogs=" +
+                     std::to_string(g_fx.dialogs.size() - dlg0));
+    }
+    {
+        // Alert View clears an active filter so the alerted process is visible
+        // and selected (Processes and Details).
+        core::Snapshot alert_snap = base_snapshot;
+        for (core::ProcessInfo& p : alert_snap.processes) {
+            p.cpu_percent = 0.1;
+            p.working_set = 1024ULL * 1024ULL;
+        }
+        for (core::ProcessInfo& p : alert_snap.processes)
+            if (p.pid == 5200)
+                p.cpu_percent = 95.0;
+        w.snapshot_ = alert_snap;
+        w.alerts_.reset();
+        w.alerts_.tick(w.snapshot_, 1000);
+        w.alerts_.tick(w.snapshot_, 11000);
+        pst.model_valid = false;
+        ux_type_search(w, L"notepad");
+        procs_build(w, pst);
+        ux_click(w, pst.alert_view);
+        procs_build(w, pst);
+        const bool proc_ok = w.search_text().empty() && pst.selected_pid == 5200 &&
+                             pst.selected_pids.count(5200) == 1 &&
+                             ux_find_process_row(w, 5200, 1) >= 0;
+        w.switch_page(MainWindow::PageDetails);
+        w.clear_search_filter();
+        ux_type_search(w, L"notepad");
+        dets_build(w, w.details_view_);
+        ux_click(w, w.details_view_.alert_view);
+        dets_build(w, w.details_view_);
+        const bool dets_ok = w.search_text().empty() && w.details_view_.selected_pid == 5200 &&
+                             dets_row_for_pid(w.details_view_, 5200) >= 0;
+        w.snapshot_ = base_snapshot;
+        w.alerts_.reset();
+        w.clear_search_filter();
+        w.switch_page(MainWindow::PageProcesses);
+        pst.model_valid = false;
+        procs_build(w, pst);
+        ux_check(ux, flow, "alert-view-clears-filter", proc_ok && dets_ok,
+                 "proc=" + std::to_string((int)proc_ok) + " dets=" + std::to_string((int)dets_ok));
+    }
+    {
+        // PID descending sort persists across reload (explicit flag disables
+        // the legacy 1/true default migration).
+        w.settings_.process_sort_key = static_cast<int>(core::ProcessSortKey::Pid);
+        w.settings_.process_sort_desc = true;
+        w.settings_.process_sort_explicit = false;
+        pst.initialized = false;
+        procs_build(w, pst);
+        const bool legacy_ok = pst.sort_key == core::ProcessSortKey::Cpu && pst.sort_desc;
+        w.settings_.process_sort_key = static_cast<int>(core::ProcessSortKey::Pid);
+        w.settings_.process_sort_desc = true;
+        w.settings_.process_sort_explicit = true;
+        pst.initialized = false;
+        procs_build(w, pst);
+        const bool pid_desc_ok = pst.sort_key == core::ProcessSortKey::Pid && pst.sort_desc;
+        w.settings_.process_sort_key = static_cast<int>(core::ProcessSortKey::Cpu);
+        w.settings_.process_sort_desc = true;
+        w.settings_.process_sort_explicit = true;
+        pst.initialized = false;
+        procs_build(w, pst);
+        ux_check(ux, flow, "pid-desc-sort-persists", legacy_ok && pid_desc_ok,
+                 "legacy=" + std::to_string((int)legacy_ok) + " pid_desc=" + std::to_string((int)pid_desc_ok));
+    }
+    {
+        // Group header End task targets all visible group members (not just the
+        // root PID); a filtered child-only group never targets a hidden root.
+        procs_clear_selection(pst);
+        const int steam_row = ux_find_process_row(w, 2300, 1);
+        if (steam_row >= 0)
+            ux_click_point(w, ux_process_row_point(w, steam_row, 80));
+        const size_t log0 = g_fx.action_log.size();
+        const size_t dlg0 = g_fx.dialogs.size();
+        g_fx.dialog_answers.push_back(0);
+        ux_click(w, pst.btn_end);
+        bool all_members = ux_count_action(g_fx.action_log, log0, L"terminate:2300") == 1 &&
+                           ux_count_action(g_fx.action_log, log0, L"terminate:2310") == 1 &&
+                           ux_count_action(g_fx.action_log, log0, L"terminate:2311") == 1 &&
+                           ux_count_action(g_fx.action_log, log0, L"terminate:2312") == 1 &&
+                           g_fx.dialogs.size() == dlg0 + 1 &&
+                           g_fx.dialogs.back().message.find(L"Steam") != std::wstring::npos &&
+                           g_fx.dialogs.back().message.find(L"4 processes") != std::wstring::npos;
+        ux_type_search(w, L"steamwebhelper");
+        procs_build(w, pst);
+        int child_group_row = -1;
+        bool main_visible = false;
+        for (size_t i = 0; i < pst.rows.size(); ++i) {
+            const ProcessesViewState::Row& row = pst.rows[i];
+            if (row.kind != 1)
+                continue;
+            const core::AppGroup& g = pst.display_groups[static_cast<size_t>(row.group_index)];
+            if (g.pids.size() != 3)
+                continue;
+            child_group_row = static_cast<int>(i);
+            main_visible = g.main_pid != 2300 &&
+                           std::find(g.pids.begin(), g.pids.end(), g.main_pid) != g.pids.end();
+        }
+        bool filtered_ok = false;
+        if (child_group_row >= 0) {
+            ux_click_point(w, ux_process_row_point(w, child_group_row, 80));
+            const size_t log1 = g_fx.action_log.size();
+            const size_t dlg1 = g_fx.dialogs.size();
+            g_fx.dialog_answers.push_back(0);
+            ux_click(w, pst.btn_end);
+            filtered_ok = ux_count_action(g_fx.action_log, log1, L"terminate:2300") == 0 &&
+                          ux_count_action(g_fx.action_log, log1, L"terminate:2310") == 1 &&
+                          ux_count_action(g_fx.action_log, log1, L"terminate:2311") == 1 &&
+                          ux_count_action(g_fx.action_log, log1, L"terminate:2312") == 1 &&
+                          g_fx.dialogs.size() == dlg1 + 1 &&
+                          g_fx.dialogs.back().message.find(L"3 processes") != std::wstring::npos;
+        }
+        ux_clear_search(w);
+        procs_build(w, pst);
+        ux_check(ux, flow, "group-end-targets", all_members && main_visible && filtered_ok,
+                 "all=" + std::to_string((int)all_members) + " visible_root=" +
+                     std::to_string((int)main_visible) + " filtered=" + std::to_string((int)filtered_ok));
+    }
+    {
+        // Tree mode: stale expansion PIDs are pruned; reveal expands actual tree
+        // parents (not raw PPID shell ancestors); filter expansion is transient.
+        pst.tree_mode = true;
+        w.settings_.process_tree_mode = true;
+        w.settings_.process_tree_expand_set = true;
+        pst.tree_expanded.clear();
+        pst.tree_expanded.insert(4100);
+        pst.model_valid = false;
+        procs_build(w, pst);
+        core::Snapshot no4100 = base_snapshot;
+        for (size_t i = 0; i < no4100.processes.size(); ++i) {
+            if (no4100.processes[i].pid == 4100) {
+                no4100.processes.erase(no4100.processes.begin() + static_cast<long long>(i));
+                break;
+            }
+        }
+        w.snapshot_ = no4100;
+        pst.model_valid = false;
+        procs_build(w, pst);
+        const bool pruned = pst.tree_expanded.count(4100) == 0 &&
+                            w.settings_.process_tree_expanded.find(L"4100") == std::wstring::npos;
+        w.snapshot_ = base_snapshot;
+        pst.tree_expanded.clear();
+        pst.model_valid = false;
+        procs_build(w, pst);
+        procs_reveal_pid(w, pst, 4120);
+        procs_build(w, pst);
+        const bool revealed = pst.tree_expanded.count(4100) != 0 && pst.tree_expanded.count(3000) == 0 &&
+                              pst.selected_pid == 4120 && ux_find_process_row(w, 4120, 3) >= 0 &&
+                              w.settings_.process_tree_expanded.find(L"4100") != std::wstring::npos &&
+                              w.settings_.process_tree_expanded.find(L"3000") == std::wstring::npos;
+        pst.tree_expanded.clear();
+        pst.tree_filter_expanded.clear();
+        pst.tree_filter_collapsed.clear();
+        w.settings_.process_tree_expanded.clear();
+        pst.model_valid = false;
+        procs_build(w, pst);
+        const int writes0 = g_fx.writes;
+        ux_type_search(w, L"msedge");
+        procs_build(w, pst);
+        const bool auto_expanded = procs_tree_effective_expanded(w, pst, 4100) &&
+                                   pst.tree_expanded.empty() && g_fx.writes == writes0 &&
+                                   ux_find_process_row(w, 4120, 3) >= 0 &&
+                                   w.settings_.process_tree_expanded.empty();
+        int trow = ux_find_process_row(w, 4100, 3);
+        bool collapsed_ok = false;
+        if (trow >= 0) {
+            const auto& row = pst.rows[static_cast<size_t>(trow)];
+            const POINT cp{ pst.col_rects[0].left + w.s(12 + 18 * row.depth + 5),
+                            pst.list_area.top + (row.top + row.bottom) / 2 - pst.scroll };
+            ux_click_point(w, cp);
+            procs_build(w, pst);
+            collapsed_ok = !procs_tree_effective_expanded(w, pst, 4100) &&
+                           ux_find_process_row(w, 4120, 3) < 0 && pst.tree_expanded.empty() &&
+                           g_fx.writes == writes0;
+        }
+        ux_clear_search(w);
+        procs_build(w, pst);
+        const bool cleared_ok = pst.tree_filter_expanded.empty() && pst.tree_filter_collapsed.empty() &&
+                                pst.tree_expanded.empty() && !procs_tree_effective_expanded(w, pst, 4100) &&
+                                g_fx.writes == writes0;
+        ux_check(ux, flow, "tree-expansion-prune-reveal",
+                 pruned && revealed && auto_expanded && collapsed_ok && cleared_ok,
+                 "pruned=" + std::to_string((int)pruned) + " reveal=" + std::to_string((int)revealed) +
+                     " auto=" + std::to_string((int)auto_expanded) + " collapse=" +
+                     std::to_string((int)collapsed_ok) + " clear=" + std::to_string((int)cleared_ok) +
+                     " writes=" + std::to_string(g_fx.writes - writes0));
+    }
+    {
+        // Tree CSV exports each process's own values (no subtree double count).
+        pst.tree_expanded.clear();
+        pst.tree_expanded.insert(4100);
+        pst.model_valid = false;
+        procs_build(w, pst);
+        procs_export_csv(w, pst);
+        const std::wstring& csv = g_fx.last_written_text;
+        const std::wstring own_parent = L"," + std::to_wstring(420ULL * kMB) + L",";
+        const std::wstring own_child = L"," + std::to_wstring(180ULL * kMB) + L",";
+        const std::wstring agg_parent = L"," + std::to_wstring(600ULL * kMB) + L",";
+        size_t line_parent = csv.find(L",4100,");
+        size_t line_child = csv.find(L",4120,");
+        const bool parent_ok = line_parent != std::wstring::npos && csv.find(own_parent, line_parent) != std::wstring::npos &&
+                               csv.find(agg_parent) == std::wstring::npos;
+        const bool child_ok = line_child != std::wstring::npos && csv.find(own_child, line_child) != std::wstring::npos;
+        const core::ProcessInfo* p4100 = core::find_process(w.snapshot_, 4100);
+        const std::wstring own_cpu =
+            L"," + (p4100 ? core::format_percent(p4100->cpu_percent, 1) : std::wstring(L"0%")) + L",";
+        const bool cpu_ok = line_parent != std::wstring::npos && csv.find(own_cpu, line_parent) != std::wstring::npos;
+        pst.tree_mode = false;
+        w.settings_.process_tree_mode = false;
+        pst.model_valid = false;
+        procs_build(w, pst);
+        ux_check(ux, flow, "tree-csv-own-values", parent_ok && child_ok && cpu_ok,
+                 "parent=" + std::to_string((int)parent_ok) + " child=" + std::to_string((int)child_ok) +
+                     " cpu=" + std::to_string((int)cpu_ok));
     }
 }
 

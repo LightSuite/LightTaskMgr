@@ -86,15 +86,23 @@ VersionMeta read_version_info(const std::wstring& path)
     };
     LangCp* trans = nullptr;
     UINT trans_len = 0;
-    if (!VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
-                        reinterpret_cast<void**>(&trans), &trans_len) ||
-        trans_len < sizeof(LangCp) || !trans)
-        return meta;
+    std::vector<LangCp> langs;
+    if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
+                       reinterpret_cast<void**>(&trans), &trans_len) &&
+        trans && trans_len >= sizeof(LangCp)) {
+        const size_t count = trans_len / sizeof(LangCp);
+        for (size_t i = 0; i < count; ++i)
+            langs.push_back(trans[i]);
+    }
+    if (langs.empty()) {
+        // Some resources omit VarFileInfo; try the common English tables.
+        langs.push_back({ 0x0409, 0x04B0 });
+        langs.push_back({ 0x0409, 0x04E4 });
+    }
 
-    auto query = [&](const wchar_t* field) -> std::wstring {
+    auto query_one = [&](WORD language, WORD codepage, const wchar_t* field) -> std::wstring {
         wchar_t buf[128] = {};
-        swprintf(buf, 128, L"\\StringFileInfo\\%04x%04x\\%s", trans[0].language,
-                 trans[0].codepage, field);
+        swprintf(buf, 128, L"\\StringFileInfo\\%04x%04x\\%ls", language, codepage, field);
         wchar_t* value = nullptr;
         UINT value_len = 0;
         if (!VerQueryValueW(data.data(), buf, reinterpret_cast<void**>(&value), &value_len) ||
@@ -104,6 +112,16 @@ VersionMeta read_version_info(const std::wstring& path)
         while (!s.empty() && s.back() == L'\0')
             s.pop_back();
         return trim_copy(s);
+    };
+    // A binary can list several translations; the first table is often not
+    // the one carrying the strings, so scan all of them for each field.
+    auto query = [&](const wchar_t* field) -> std::wstring {
+        for (const LangCp& lc : langs) {
+            std::wstring v = query_one(lc.language, lc.codepage, field);
+            if (!v.empty())
+                return v;
+        }
+        return std::wstring();
     };
     meta.description = query(L"FileDescription");
     meta.company = query(L"CompanyName");

@@ -62,7 +62,8 @@ int compare_process(const ProcessInfo& a, const ProcessInfo& b, ProcessSortKey k
         return c;
     }
     case ProcessSortKey::Pid: return compare_values(a.pid, b.pid);
-    case ProcessSortKey::Status: return compare_values(a.flags, b.flags);
+    case ProcessSortKey::Status:
+        return compare_values(status_sort_rank(a.flags), status_sort_rank(b.flags));
     case ProcessSortKey::Cpu: return compare_values(a.cpu_percent, b.cpu_percent);
     case ProcessSortKey::Memory: return compare_values(a.working_set, b.working_set);
     case ProcessSortKey::Disk:
@@ -96,12 +97,15 @@ void rebuild_tree_rows(ProcessTree& tree)
         const int ni = stack.back();
         stack.pop_back();
         const TreeNode& n = tree.nodes[static_cast<size_t>(ni)];
-        if (!n.keep)
-            continue;
-        int depth = 0;
-        for (int p = n.parent; p >= 0; p = tree.nodes[static_cast<size_t>(p)].parent)
-            ++depth; // all kept ancestors are emitted because keep is inherited upward
-        tree.rows.push_back(TreeRow{ ni, depth });
+        if (n.keep) {
+            int depth = 0;
+            for (int p = n.parent; p >= 0; p = tree.nodes[static_cast<size_t>(p)].parent)
+                if (tree.nodes[static_cast<size_t>(p)].keep)
+                    ++depth; // depth among displayed (kept) ancestors only
+            tree.rows.push_back(TreeRow{ ni, depth });
+        }
+        // Traverse children even when this node is hidden by a filter so
+        // matching descendants of non-matching ancestors still appear.
         for (int c = static_cast<int>(n.children.size()) - 1; c >= 0; --c)
             stack.push_back(n.children[static_cast<size_t>(c)]);
     }
@@ -117,6 +121,17 @@ void build_process_tree(const Snapshot& snap, const std::vector<bool>& matches, 
     by_pid.reserve(static_cast<size_t>(n) * 2 + 1);
     for (int i = 0; i < n; ++i)
         by_pid.emplace(snap.processes[static_cast<size_t>(i)].pid, i);
+
+    // App group membership (from rebuild_groups): app roots form top-level tree
+    // roots instead of nesting under the shell/launcher that spawned them.
+    std::unordered_map<uint32_t, int> app_group_of_pid;
+    for (size_t gi = 0; gi < snap.groups.size(); ++gi) {
+        const AppGroup& g = snap.groups[gi];
+        if (g.category != ProcessCategory::App)
+            continue;
+        for (uint32_t pid : g.pids)
+            app_group_of_pid.emplace(pid, static_cast<int>(gi));
+    }
 
     for (int i = 0; i < n; ++i) {
         const ProcessInfo& p = snap.processes[static_cast<size_t>(i)];
@@ -143,9 +158,17 @@ void build_process_tree(const Snapshot& snap, const std::vector<bool>& matches, 
         node.aggregate.handle_count = p.handles;
         node.status_flags = p.flags;
         node.net_known = p.net_known;
-        if (p.ppid != 0 && p.ppid != p.pid) {
-            const auto it = by_pid.find(p.ppid);
-            if (it != by_pid.end() && it->second != i)
+        const auto it = by_pid.find(p.ppid);
+        if (it != by_pid.end() && it->second != i &&
+            valid_process_parent(p, snap.processes[static_cast<size_t>(it->second)])) {
+            bool link = true;
+            const auto cg = app_group_of_pid.find(p.pid);
+            if (cg != app_group_of_pid.end()) {
+                const auto pg = app_group_of_pid.find(p.ppid);
+                if (pg == app_group_of_pid.end() || pg->second != cg->second)
+                    link = false; // app root / cross-app child -> top-level tree root
+            }
+            if (link)
                 node.parent = it->second;
         }
     }
@@ -217,7 +240,22 @@ void build_process_tree(const Snapshot& snap, const std::vector<bool>& matches, 
         par.aggregate.handle_count += node.aggregate.handle_count;
         par.status_flags |= node.status_flags;
         par.net_known = par.net_known || node.net_known;
-        par.keep = par.keep || node.keep;
+        // Filter context: keep a non-matching ancestor only when it is the
+        // same App group as the matching node (app root/helper hierarchy).
+        // Unrelated shell/system parents are not kept under a filter. Without
+        // grouping info (bare snapshot) fall back to keeping all ancestors.
+        if (node.keep) {
+            if (app_group_of_pid.empty()) {
+                par.keep = true;
+            } else {
+                const auto cg = app_group_of_pid.find(node.pid);
+                if (cg != app_group_of_pid.end()) {
+                    const auto pg = app_group_of_pid.find(par.pid);
+                    if (pg != app_group_of_pid.end() && pg->second == cg->second)
+                        par.keep = true;
+                }
+            }
+        }
         par.subtree_count += node.subtree_count;
     }
     rebuild_tree_rows(out);
@@ -256,12 +294,13 @@ void sort_process_tree(ProcessTree& tree, const Snapshot& snap, ProcessSortKey k
         const int ni = stack.back();
         stack.pop_back();
         const TreeNode& n = tree.nodes[static_cast<size_t>(ni)];
-        if (!n.keep)
-            continue;
-        int depth = 0;
-        for (int p = n.parent; p >= 0; p = tree.nodes[static_cast<size_t>(p)].parent)
-            ++depth;
-        tree.rows.push_back(TreeRow{ ni, depth });
+        if (n.keep) {
+            int depth = 0;
+            for (int p = n.parent; p >= 0; p = tree.nodes[static_cast<size_t>(p)].parent)
+                if (tree.nodes[static_cast<size_t>(p)].keep)
+                    ++depth;
+            tree.rows.push_back(TreeRow{ ni, depth });
+        }
         for (int c = static_cast<int>(n.children.size()) - 1; c >= 0; --c)
             stack.push_back(n.children[static_cast<size_t>(c)]);
     }
@@ -272,11 +311,17 @@ int process_tree_count(const Snapshot& snap, uint32_t root_pid)
     if (root_pid == 0)
         return 0;
     std::unordered_map<uint32_t, std::vector<uint32_t>> children;
+    std::unordered_map<uint32_t, const ProcessInfo*> by_pid;
+    for (const ProcessInfo& p : snap.processes)
+        by_pid.emplace(p.pid, &p);
     bool root_found = false;
     for (const ProcessInfo& p : snap.processes) {
         if (p.pid == root_pid)
             root_found = true;
-        if (p.ppid != 0 && p.ppid != p.pid)
+        if (p.ppid == 0 || p.ppid == p.pid)
+            continue;
+        const auto pit = by_pid.find(p.ppid);
+        if (pit != by_pid.end() && pit->second != &p && valid_process_parent(p, *pit->second))
             children[p.ppid].push_back(p.pid);
     }
     if (!root_found)

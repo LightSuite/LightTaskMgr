@@ -94,6 +94,26 @@ struct Snapshot {
     std::vector<WindowInfo> windows;
 };
 
+// Stable process identity across snapshots: PID alone can be reused by a new
+// process after exit, so selection/actions/dialogs carry creation time too.
+struct ProcessIdentity {
+    uint32_t pid = 0;
+    uint64_t start_time_ms = 0;
+    bool empty() const { return pid == 0; }
+    bool operator==(const ProcessIdentity& other) const
+    {
+        return pid == other.pid && start_time_ms == other.start_time_ms;
+    }
+    bool operator!=(const ProcessIdentity& other) const { return !(*this == other); }
+};
+
+ProcessIdentity process_identity(const ProcessInfo& p);
+const ProcessInfo* find_process_identity(const Snapshot& s, const ProcessIdentity& id);
+
+// Visible status severity rank shared by every table comparator (Suspended >
+// Efficient > normal; flags without a visible status badge rank as normal).
+int status_sort_rank(uint32_t flags);
+
 // Order used by the Processes and Details tables.
 enum class ProcessSortKey {
     Name,
@@ -115,6 +135,11 @@ enum class ProcessSortKey {
 // (pid 0/4, System, Registry, Memory Compression, csrss, wininit, winlogon,
 // services, lsass, smss, dwm, fontdrvhost).
 bool is_protected_process(const ProcessInfo& p);
+
+// True when `parent` is a valid structural parent of `child`: matching ppid,
+// non-zero/distinct pid, and parent did not start after child (rejects stale
+// ppid links created by PID reuse after the original parent exited).
+bool valid_process_parent(const ProcessInfo& child, const ProcessInfo& parent);
 
 // Human-readable label for a Win32 priority class value (Idle, Below normal,
 // Normal, Above normal, High, Realtime; unknown -> "Unknown").

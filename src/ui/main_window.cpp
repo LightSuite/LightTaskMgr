@@ -282,8 +282,7 @@ void MainWindow::open_show()
         return;
     if (silent_) {
         silent_ = false;
-        if (!tray_added_ && settings_.show_tray)
-            tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+        sync_tray_visibility();
     }
     if (IsIconic(hwnd_))
         ShowWindow(hwnd_, SW_RESTORE);
@@ -315,6 +314,40 @@ void MainWindow::open_show()
     sync_presence();
     if (deferred_done_ && hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+#ifdef LIGHTTASKMGR_HARNESS
+bool harness_tray_add(HWND owner, HICON icon, const std::wstring& tooltip);
+void harness_tray_remove();
+#endif
+
+void MainWindow::sync_tray_visibility()
+{
+    if (!hwnd_ || silent_)
+        return;
+    if (settings_.show_tray && !tray_added_) {
+#ifdef LIGHTTASKMGR_HARNESS
+        tray_added_ = harness_tray_add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+#else
+        tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+#endif
+    } else if (!settings_.show_tray && tray_added_) {
+#ifdef LIGHTTASKMGR_HARNESS
+        harness_tray_remove();
+#else
+        tray_.remove();
+#endif
+        tray_added_ = false;
+    }
+}
+
+void MainWindow::clear_search_filter()
+{
+    if (!search_edit_.text.empty()) {
+        search_edit_.clear();
+        focus_ = FocusNone;
+        search_edit_.active = false;
+    }
 }
 
 void MainWindow::sync_presence()
@@ -640,8 +673,7 @@ void MainWindow::run_deferred_init()
     if (!hwnd_)
         return;
     platform::icon_store_start(hwnd_);
-    if (!silent_ && settings_.show_tray && !tray_added_)
-        tray_added_ = tray_.add(hwnd_, icon_big_, ltm_tray_tooltip(ltm_dev_mode()));
+    sync_tray_visibility();
     refresh_cleaner(); // header pill state (pill drawn once known)
     // Only load what the initial page displays; other pages refresh on enter.
     if (page_ == PageSettings)
@@ -2118,25 +2150,53 @@ void MainWindow::paint_page_stub(Canvas& c, const std::wstring& title, const std
 
 // ------------------------------------------------------------- actions
 
-void MainWindow::do_end_task(uint32_t pid, const std::wstring& name, bool tree)
+namespace {
+
+const wchar_t* const kTargetChanged = L"The process exited or changed before the action could run.";
+
+core::ProcessIdentity identity_current(const core::Snapshot& snap, uint32_t pid)
 {
-    if (pid == 0 || action_is_protected(pid, name)) {
+    const core::ProcessInfo* p = core::find_process(snap, pid);
+    return core::ProcessIdentity{ pid, p ? p->start_time_ms : 0 };
+}
+
+const core::ProcessInfo* target_current(const core::Snapshot& snap, const core::ProcessIdentity& id)
+{
+    return core::find_process_identity(snap, id);
+}
+
+} // namespace
+
+void MainWindow::do_end_task_id(core::ProcessIdentity target, const std::wstring& name, bool tree)
+{
+    const core::ProcessInfo* p = target_current(snapshot_, target);
+    if (!p) {
+        set_status(kTargetChanged);
+        return;
+    }
+    if (target.pid == 0 || core::is_protected_process(*p) || action_is_protected(target.pid, p->name)) {
         set_status(L"This is a protected system process and cannot be ended.");
         return;
     }
-    const std::wstring shown = name.empty() ? (L"PID " + std::to_wstring(pid)) : name;
-    const std::wstring title = tree ? L"End process tree" : L"End task";
-    const int tree_total = tree ? std::max(1, core::process_tree_count(snapshot_, pid)) : 1;
-    const std::wstring message =
-        tree ? (L"End \u201C" + shown + L"\u201D and its process tree?\n\nThis will end " +
-                std::to_wstring(tree_total) + (tree_total == 1 ? L" process" : L" processes") +
-                L" (the process and its children). Unsaved data will be lost.")
-             : (L"End \u201C" + shown + L"\u201D?\n\nUnsaved data in this app will be lost.");
-    const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
-                                 { tree ? L"End tree" : L"End task", L"Cancel" }, 0, 1);
-    if (r != 0)
+    const std::wstring shown = name.empty() ? (L"PID " + std::to_wstring(target.pid)) : name;
+    if (settings_.confirm_end_task) {
+        const std::wstring title = tree ? L"End process tree" : L"End task";
+        const int tree_total = tree ? std::max(1, core::process_tree_count(snapshot_, target.pid)) : 1;
+        const std::wstring message =
+            tree ? (L"End \u201C" + shown + L"\u201D and its process tree?\n\nThis will end " +
+                    std::to_wstring(tree_total) + (tree_total == 1 ? L" process" : L" processes") +
+                    L" (the process and its children). Unsaved data will be lost.")
+                 : (L"End \u201C" + shown + L"\u201D?\n\nUnsaved data in this app will be lost.");
+        const int r = dialog_message(hwnd_, theme_, dpi_, title, message,
+                                     { tree ? L"End tree" : L"End task", L"Cancel" }, 0, 1);
+        if (r != 0)
+            return;
+    }
+    if (!target_current(snapshot_, target)) {
+        set_status(kTargetChanged);
         return;
-    const ActionResult res = action_terminate(pid, tree);
+    }
+    const ActionResult res = action_terminate(target.pid, tree, target.start_time_ms);
     if (!res.ok) {
         set_status(res.message.empty() ? L"Could not end the task." : res.message);
         return;
@@ -2146,10 +2206,14 @@ void MainWindow::do_end_task(uint32_t pid, const std::wstring& name, bool tree)
         sample_now();
 }
 
-void MainWindow::do_efficiency(uint32_t pid, bool enable)
+void MainWindow::do_efficiency_id(core::ProcessIdentity target, bool enable)
 {
-    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
-    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
+    const core::ProcessInfo* p = target_current(snapshot_, target);
+    if (!p) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const std::wstring shown = !p->name.empty() ? p->name : (L"PID " + std::to_wstring(target.pid));
     const std::wstring title = enable ? L"Enable efficiency mode" : L"Disable efficiency mode";
     const std::wstring message =
         enable ? (L"Put \u201C" + shown + L"\u201D into efficiency mode?\n\nWindows lowers its priority and throttles background CPU usage.")
@@ -2158,7 +2222,11 @@ void MainWindow::do_efficiency(uint32_t pid, bool enable)
                                  { enable ? L"Enable" : L"Disable", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
-    const ActionResult res = action_set_efficiency(pid, enable);
+    if (!target_current(snapshot_, target)) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const ActionResult res = action_set_efficiency(target.pid, enable, target.start_time_ms);
     set_status(res.ok ? (enable ? (L"Efficiency mode enabled for " + shown + L".")
                                 : (L"Efficiency mode disabled for " + shown + L"."))
                       : (res.message.empty() ? L"Could not change efficiency mode." : res.message));
@@ -2166,10 +2234,14 @@ void MainWindow::do_efficiency(uint32_t pid, bool enable)
         sample_now();
 }
 
-void MainWindow::do_suspend(uint32_t pid, bool suspend)
+void MainWindow::do_suspend_id(core::ProcessIdentity target, bool suspend)
 {
-    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
-    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
+    const core::ProcessInfo* p = target_current(snapshot_, target);
+    if (!p) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const std::wstring shown = !p->name.empty() ? p->name : (L"PID " + std::to_wstring(target.pid));
     const std::wstring title = suspend ? L"Suspend process" : L"Resume process";
     const std::wstring message = suspend
         ? (L"Suspend \u201C" + shown + L"\u201D?\n\nIts threads stop running until you resume it.")
@@ -2178,48 +2250,93 @@ void MainWindow::do_suspend(uint32_t pid, bool suspend)
                                  { suspend ? L"Suspend" : L"Resume", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
-    const ActionResult res = action_suspend(pid, suspend);
+    if (!target_current(snapshot_, target)) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const ActionResult res = action_suspend(target.pid, suspend, target.start_time_ms);
     set_status(res.ok ? (suspend ? (L"Suspended " + shown + L".") : (L"Resumed " + shown + L"."))
                       : (res.message.empty() ? L"Could not change the process state." : res.message));
     if (res.ok && hwnd_)
         sample_now();
 }
 
-void MainWindow::do_priority(uint32_t pid, uint32_t cls)
+void MainWindow::do_priority_id(core::ProcessIdentity target, uint32_t cls)
 {
-    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
-    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
+    const core::ProcessInfo* p = target_current(snapshot_, target);
+    if (!p) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const std::wstring shown = !p->name.empty() ? p->name : (L"PID " + std::to_wstring(target.pid));
     const std::wstring label = priority_label(cls);
     const std::wstring message = L"Set the priority of \u201C" + shown + L"\u201D to " + label + L"?";
     const int r = dialog_message(hwnd_, theme_, dpi_, L"Set priority", message,
                                  { L"Change priority", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
-    const ActionResult res = action_set_priority(pid, cls);
+    if (!target_current(snapshot_, target)) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const ActionResult res = action_set_priority(target.pid, cls, target.start_time_ms);
     set_status(res.ok ? (L"Priority of " + shown + L" set to " + label + L".")
                       : (res.message.empty() ? L"Could not change the priority." : res.message));
     if (res.ok && hwnd_)
         sample_now();
 }
 
-void MainWindow::do_dump(uint32_t pid)
+void MainWindow::do_dump_id(core::ProcessIdentity target)
 {
-    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
-    const std::wstring shown = p && !p->name.empty() ? p->name : (L"PID " + std::to_wstring(pid));
-    if (pid == 0 || action_is_protected(pid, shown)) {
+    const core::ProcessInfo* p = target_current(snapshot_, target);
+    if (!p) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const std::wstring shown = !p->name.empty() ? p->name : (L"PID " + std::to_wstring(target.pid));
+    if (target.pid == 0 || core::is_protected_process(*p) || action_is_protected(target.pid, p->name)) {
         set_status(L"This is a protected system process and cannot be dumped.");
         return;
     }
     const std::wstring file = captures_dir() + L"\\" + sanitize_file_token(shown) + L"_" +
-                              std::to_wstring(pid) + L".dmp";
+                              std::to_wstring(target.pid) + L".dmp";
     const std::wstring message = L"Create a memory dump of \u201C" + shown + L"\u201D?\n\nIt will be saved to:\n" + file;
     const int r = dialog_message(hwnd_, theme_, dpi_, L"Create dump file", message,
                                  { L"Create dump", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
-    const ActionResult res = action_create_dump(pid, file);
+    if (!target_current(snapshot_, target)) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const ActionResult res = action_create_dump(target.pid, file, target.start_time_ms);
     set_status(res.ok ? (L"Dump created: " + file)
                       : (res.message.empty() ? L"Could not create the dump file." : res.message));
+}
+
+void MainWindow::do_dump(uint32_t pid)
+{
+    do_dump_id(identity_current(snapshot_, pid));
+}
+
+void MainWindow::do_efficiency(uint32_t pid, bool enable)
+{
+    do_efficiency_id(identity_current(snapshot_, pid), enable);
+}
+
+void MainWindow::do_suspend(uint32_t pid, bool suspend)
+{
+    do_suspend_id(identity_current(snapshot_, pid), suspend);
+}
+
+void MainWindow::do_priority(uint32_t pid, uint32_t cls)
+{
+    do_priority_id(identity_current(snapshot_, pid), cls);
+}
+
+void MainWindow::do_end_task(uint32_t pid, const std::wstring& name, bool tree)
+{
+    do_end_task_id(identity_current(snapshot_, pid), name, tree);
 }
 
 void MainWindow::do_open_location(const std::wstring& path)
@@ -2287,6 +2404,18 @@ void MainWindow::do_service_action(const std::wstring& name, ServiceAction act)
                                  { restart ? L"Restart" : L"Stop", L"Cancel" }, 0, 1);
     if (r != 0)
         return;
+    bool still_present = services_.empty();
+    for (const platform::ServiceEntry& s : services_) {
+        if (s.name == name) {
+            still_present = true;
+            break;
+        }
+    }
+    if (!still_present) {
+        set_status(L"The service is no longer available.");
+        refresh_services();
+        return;
+    }
     const ActionResult res = restart ? platform::service_restart(name) : platform::service_stop(name);
     set_status(res.ok ? ((restart ? L"Restarting service " : L"Stopping service ") + name + L"\u2026")
                       : (res.message.empty() ? L"The service action failed." : res.message));
@@ -2467,34 +2596,74 @@ std::wstring action_process_name(const core::Snapshot& snap, uint32_t pid)
                            : p->name;
 }
 
-std::vector<uint32_t> filter_actionable(const core::Snapshot& snap, const std::vector<uint32_t>& pids)
+std::vector<core::ProcessIdentity> filter_actionable_ids(const core::Snapshot& snap,
+                                                         const std::vector<core::ProcessIdentity>& ids, bool& stale)
 {
-    std::vector<uint32_t> out;
+    std::vector<core::ProcessIdentity> out;
+    for (const core::ProcessIdentity& id : ids) {
+        if (id.pid == 0)
+            continue;
+        const core::ProcessInfo* p = core::find_process_identity(snap, id);
+        if (!p) {
+            stale = true;
+            continue;
+        }
+        if (core::is_protected_process(*p) || action_is_protected(id.pid, p->name))
+            continue;
+        bool dup = false;
+        for (const core::ProcessIdentity& existing : out)
+            if (existing.pid == id.pid)
+                dup = true;
+        if (!dup)
+            out.push_back(id);
+    }
+    return out;
+}
+
+bool all_targets_current(const core::Snapshot& snap, const std::vector<core::ProcessIdentity>& ids)
+{
+    for (const core::ProcessIdentity& id : ids)
+        if (!core::find_process_identity(snap, id))
+            return false;
+    return true;
+}
+
+std::vector<core::ProcessIdentity> identities_from_pids(const core::Snapshot& snap, const std::vector<uint32_t>& pids)
+{
+    std::vector<core::ProcessIdentity> out;
     for (uint32_t pid : pids) {
-        if (pid == 0 || std::find(out.begin(), out.end(), pid) != out.end())
-            continue;
         const core::ProcessInfo* p = core::find_process(snap, pid);
-        if (!p || core::is_protected_process(*p) || action_is_protected(pid, p->name))
-            continue;
-        out.push_back(pid);
+        out.push_back(core::ProcessIdentity{ pid, p ? p->start_time_ms : 0 });
     }
     return out;
 }
 
 } // namespace
 
-void MainWindow::do_end_many(const std::vector<uint32_t>& pids, bool tree)
+void MainWindow::do_end_many_ids(const std::vector<core::ProcessIdentity>& ids, bool tree,
+                                 const std::wstring& group_label)
 {
-    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    bool stale = false;
+    const std::vector<core::ProcessIdentity> allowed = filter_actionable_ids(snapshot_, ids, stale);
+    if (stale) {
+        set_status(kTargetChanged);
+        return;
+    }
     if (allowed.empty()) {
         set_status(L"Protected system processes cannot be ended.");
         return;
     }
-    if (allowed.size() == 1) {
-        const core::ProcessInfo* p = core::find_process(snapshot_, allowed[0]);
+    if (allowed.size() == 1 && group_label.empty()) {
+        const core::ProcessInfo* p = core::find_process_identity(snapshot_, allowed[0]);
         const std::wstring label = p && !p->display_name.empty() ? p->display_name
-                                                                  : action_process_name(snapshot_, allowed[0]);
-        do_end_task(allowed[0], label, tree);
+                                                                  : action_process_name(snapshot_, allowed[0].pid);
+        do_end_task_id(allowed[0], label, tree);
+        return;
+    }
+    if (allowed.size() == 1) {
+        const core::ProcessInfo* p = core::find_process_identity(snapshot_, allowed[0]);
+        const std::wstring label = p && !p->display_name.empty() ? p->display_name : group_label;
+        do_end_task_id(allowed[0], label, tree);
         return;
     }
     std::wstring title;
@@ -2502,25 +2671,36 @@ void MainWindow::do_end_many(const std::vector<uint32_t>& pids, bool tree)
     std::wstring confirm_label;
     if (tree) {
         size_t total = 0;
-        for (uint32_t pid : allowed)
-            total += static_cast<size_t>(std::max(1, core::process_tree_count(snapshot_, pid)));
+        for (const core::ProcessIdentity& id : allowed)
+            total += static_cast<size_t>(std::max(1, core::process_tree_count(snapshot_, id.pid)));
         title = L"End process tree";
         confirm_label = L"End trees";
         message = L"End the process trees of " + std::to_wstring(allowed.size()) + L" selected processes?\n\n" +
                   L"This will end up to " + std::to_wstring(total) +
                   L" processes (selected processes and their children). Unsaved data will be lost.";
+    } else if (!group_label.empty()) {
+        title = L"End tasks";
+        confirm_label = L"End tasks";
+        message = L"End all " + std::to_wstring(allowed.size()) + L" processes in \u201C" + group_label +
+                  L"\u201D?\n\nUnsaved data in this app will be lost.";
     } else {
         title = L"End tasks";
         confirm_label = L"End tasks";
         message = L"End " + std::to_wstring(allowed.size()) + L" selected processes?\n\nUnsaved data in these apps will be lost.";
     }
-    const int r = dialog_message(hwnd_, theme_, dpi_, title, message, { confirm_label, L"Cancel" }, 0, 1);
-    if (r != 0)
+    if (settings_.confirm_end_task) {
+        const int r = dialog_message(hwnd_, theme_, dpi_, title, message, { confirm_label, L"Cancel" }, 0, 1);
+        if (r != 0)
+            return;
+    }
+    if (!all_targets_current(snapshot_, allowed)) {
+        set_status(kTargetChanged);
         return;
+    }
     size_t ok = 0, failed = 0;
     std::wstring first_error;
-    for (uint32_t pid : allowed) {
-        const ActionResult res = action_terminate(pid, tree);
+    for (const core::ProcessIdentity& id : allowed) {
+        const ActionResult res = action_terminate(id.pid, tree, id.start_time_ms);
         if (res.ok) {
             ++ok;
         } else {
@@ -2541,15 +2721,20 @@ void MainWindow::do_end_many(const std::vector<uint32_t>& pids, bool tree)
         sample_now();
 }
 
-void MainWindow::do_efficiency_many(const std::vector<uint32_t>& pids, bool enable)
+void MainWindow::do_efficiency_many_ids(const std::vector<core::ProcessIdentity>& ids, bool enable)
 {
-    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    bool stale = false;
+    const std::vector<core::ProcessIdentity> allowed = filter_actionable_ids(snapshot_, ids, stale);
+    if (stale) {
+        set_status(kTargetChanged);
+        return;
+    }
     if (allowed.empty()) {
         set_status(L"Protected system processes cannot be changed.");
         return;
     }
     if (allowed.size() == 1) {
-        do_efficiency(allowed[0], enable);
+        do_efficiency_id(allowed[0], enable);
         return;
     }
     const std::wstring title = enable ? L"Enable efficiency mode" : L"Disable efficiency mode";
@@ -2562,9 +2747,13 @@ void MainWindow::do_efficiency_many(const std::vector<uint32_t>& pids, bool enab
                                  { enable ? L"Enable" : L"Disable", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
+    if (!all_targets_current(snapshot_, allowed)) {
+        set_status(kTargetChanged);
+        return;
+    }
     size_t ok = 0, failed = 0;
-    for (uint32_t pid : allowed) {
-        const ActionResult res = action_set_efficiency(pid, enable);
+    for (const core::ProcessIdentity& id : allowed) {
+        const ActionResult res = action_set_efficiency(id.pid, enable, id.start_time_ms);
         if (res.ok)
             ++ok;
         else
@@ -2583,15 +2772,20 @@ void MainWindow::do_efficiency_many(const std::vector<uint32_t>& pids, bool enab
         sample_now();
 }
 
-void MainWindow::do_suspend_many(const std::vector<uint32_t>& pids, bool suspend)
+void MainWindow::do_suspend_many_ids(const std::vector<core::ProcessIdentity>& ids, bool suspend)
 {
-    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    bool stale = false;
+    const std::vector<core::ProcessIdentity> allowed = filter_actionable_ids(snapshot_, ids, stale);
+    if (stale) {
+        set_status(kTargetChanged);
+        return;
+    }
     if (allowed.empty()) {
         set_status(L"Protected system processes cannot be changed.");
         return;
     }
     if (allowed.size() == 1) {
-        do_suspend(allowed[0], suspend);
+        do_suspend_id(allowed[0], suspend);
         return;
     }
     const std::wstring title = suspend ? L"Suspend processes" : L"Resume processes";
@@ -2602,9 +2796,13 @@ void MainWindow::do_suspend_many(const std::vector<uint32_t>& pids, bool suspend
                                  { suspend ? L"Suspend" : L"Resume", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
+    if (!all_targets_current(snapshot_, allowed)) {
+        set_status(kTargetChanged);
+        return;
+    }
     size_t ok = 0, failed = 0;
-    for (uint32_t pid : allowed) {
-        const ActionResult res = action_suspend(pid, suspend);
+    for (const core::ProcessIdentity& id : allowed) {
+        const ActionResult res = action_suspend(id.pid, suspend, id.start_time_ms);
         if (res.ok)
             ++ok;
         else
@@ -2623,15 +2821,20 @@ void MainWindow::do_suspend_many(const std::vector<uint32_t>& pids, bool suspend
         sample_now();
 }
 
-void MainWindow::do_priority_many(const std::vector<uint32_t>& pids, uint32_t cls)
+void MainWindow::do_priority_many_ids(const std::vector<core::ProcessIdentity>& ids, uint32_t cls)
 {
-    const std::vector<uint32_t> allowed = filter_actionable(snapshot_, pids);
+    bool stale = false;
+    const std::vector<core::ProcessIdentity> allowed = filter_actionable_ids(snapshot_, ids, stale);
+    if (stale) {
+        set_status(kTargetChanged);
+        return;
+    }
     if (allowed.empty()) {
         set_status(L"Protected system processes cannot be changed.");
         return;
     }
     if (allowed.size() == 1) {
-        do_priority(allowed[0], cls);
+        do_priority_id(allowed[0], cls);
         return;
     }
     const std::wstring label = priority_label(cls);
@@ -2641,9 +2844,13 @@ void MainWindow::do_priority_many(const std::vector<uint32_t>& pids, uint32_t cl
                                  { L"Change priority", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
+    if (!all_targets_current(snapshot_, allowed)) {
+        set_status(kTargetChanged);
+        return;
+    }
     size_t ok = 0, failed = 0;
-    for (uint32_t pid : allowed) {
-        const ActionResult res = action_set_priority(pid, cls);
+    for (const core::ProcessIdentity& id : allowed) {
+        const ActionResult res = action_set_priority(id.pid, cls, id.start_time_ms);
         if (res.ok)
             ++ok;
         else
@@ -2662,39 +2869,82 @@ void MainWindow::do_priority_many(const std::vector<uint32_t>& pids, uint32_t cl
         sample_now();
 }
 
-void MainWindow::do_restart_process(uint32_t pid, const std::wstring& name, const std::wstring& path)
+void MainWindow::do_end_many(const std::vector<uint32_t>& pids, bool tree)
 {
-    if (pid == 0 || action_is_protected(pid, name)) {
+    do_end_many_ids(identities_from_pids(snapshot_, pids), tree);
+}
+
+void MainWindow::do_efficiency_many(const std::vector<uint32_t>& pids, bool enable)
+{
+    do_efficiency_many_ids(identities_from_pids(snapshot_, pids), enable);
+}
+
+void MainWindow::do_suspend_many(const std::vector<uint32_t>& pids, bool suspend)
+{
+    do_suspend_many_ids(identities_from_pids(snapshot_, pids), suspend);
+}
+
+void MainWindow::do_priority_many(const std::vector<uint32_t>& pids, uint32_t cls)
+{
+    do_priority_many_ids(identities_from_pids(snapshot_, pids), cls);
+}
+
+void MainWindow::do_restart_process_id(core::ProcessIdentity target, const std::wstring& name, const std::wstring& path)
+{
+    const core::ProcessInfo* p = target_current(snapshot_, target);
+    if (!p) {
+        set_status(kTargetChanged);
+        return;
+    }
+    if (target.pid == 0 || core::is_protected_process(*p) || action_is_protected(target.pid, p->name)) {
         set_status(L"This is a protected system process and cannot be restarted.");
         return;
     }
-    const std::wstring shown = name.empty() ? (L"PID " + std::to_wstring(pid)) : name;
+    const std::wstring shown = name.empty() ? (L"PID " + std::to_wstring(target.pid)) : name;
     const std::wstring message = L"Restart \u201C" + shown +
                                  L"\u201D?\n\nThe process will be ended and started again; unsaved data will be lost.";
     const int r = dialog_message(hwnd_, theme_, dpi_, L"Restart process", message,
                                  { L"Restart", L"Cancel" }, -1, 1);
     if (r != 0)
         return;
-    const ActionResult res = action_restart_process(pid, path);
+    if (!target_current(snapshot_, target)) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const ActionResult res = action_restart_process(target.pid, path, target.start_time_ms);
     set_status(res.ok ? (L"Restarted " + shown + L".") : (res.message.empty() ? L"Could not restart the process." : res.message));
     if (res.ok && hwnd_)
         sample_now();
 }
 
-void MainWindow::do_bring_to_front(uint32_t pid)
+void MainWindow::do_restart_process(uint32_t pid, const std::wstring& name, const std::wstring& path)
 {
-    if (pid == 0)
+    do_restart_process_id(identity_current(snapshot_, pid), name, path);
+}
+
+void MainWindow::do_bring_to_front_id(core::ProcessIdentity target)
+{
+    if (target.pid == 0)
         return;
-    const ActionResult res = action_bring_to_front(pid);
+    if (!target_current(snapshot_, target)) {
+        set_status(kTargetChanged);
+        return;
+    }
+    const ActionResult res = action_bring_to_front(target.pid, target.start_time_ms);
     set_status(res.message.empty() ? (res.ok ? L"Brought window to the front." : L"Could not bring the window to the front.")
                                     : res.message);
 }
 
-void MainWindow::do_add_rule_for_process(uint32_t pid)
+void MainWindow::do_bring_to_front(uint32_t pid)
 {
-    const core::ProcessInfo* p = core::find_process(snapshot_, pid);
+    do_bring_to_front_id(identity_current(snapshot_, pid));
+}
+
+void MainWindow::do_add_rule_for_process_id(core::ProcessIdentity target)
+{
+    const core::ProcessInfo* p = target_current(snapshot_, target);
     if (!p) {
-        set_status(L"Select a process first.");
+        set_status(kTargetChanged);
         return;
     }
     const std::wstring pattern = p->name.empty() ? p->display_name : p->name;
@@ -2710,13 +2960,14 @@ void MainWindow::do_add_rule_for_process(uint32_t pid)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void MainWindow::do_add_rule_for_process(uint32_t pid)
+{
+    do_add_rule_for_process_id(identity_current(snapshot_, pid));
+}
+
 void MainWindow::do_show_in_processes(uint32_t pid)
 {
-    if (!search_edit_.text.empty()) {
-        search_edit_.clear();
-        focus_ = FocusNone;
-        search_edit_.active = false;
-    }
+    clear_search_filter();
     if (page_ != PageProcesses)
         switch_page(PageProcesses);
     reveal_process_pid(pid);
@@ -2785,7 +3036,8 @@ void MainWindow::automation_tick(uint64_t now_ms, uint32_t foreground_pid)
         set_status(rule_notice);
 
     // 2) ProBalance (temporary priority only; restores when load drops).
-    probalance_cfg_.system_threshold = static_cast<double>(std::max(30, std::min(99, settings_.probalance_threshold)));
+    probalance_cfg_.system_threshold = static_cast<double>(
+        std::max(core::kProbalanceThresholdMin, std::min(core::kProbalanceThresholdMax, settings_.probalance_threshold)));
     const std::vector<core::ProBalanceAction> pb =
         probalance_.tick(now_ms, snapshot_, perf_data_.cpu_percent, foreground_pid, GetCurrentProcessId(),
                          probalance_cfg_, settings_.probalance_enabled);

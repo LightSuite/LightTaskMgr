@@ -61,13 +61,14 @@ static core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* n
     p.ppid = ppid;
     p.name = name;
     p.start_time_ms = 1000;
+    p.session = 1;
     return p;
 }
 
 static void test_identity_and_dev()
 {
     // Version single source.
-    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.4");
+    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.7");
 
     // DEV exe name detection.
     CHECK(ltm_exe_name_is_dev(L"C:\\Apps\\LightTaskMgr-DEV.exe"));
@@ -344,6 +345,67 @@ static void test_process_model()
     CHECK(groups.front().name == L"Google Chrome"); // G < S < n (case-insensitive: chrome, notepad, svchost, System)
     // "Google Chrome" (g) < "notepad.exe" (n) < "svchost.exe" (s) < "System" (s)
     CHECK(groups[1].name == L"notepad.exe");
+}
+
+static void test_process_identity_and_status_sort()
+{
+    // Identity is pid + creation time; reused PIDs do not match.
+    core::ProcessInfo p = make_proc(5200, 0, L"app.exe");
+    p.start_time_ms = 1111;
+    const core::ProcessIdentity id = core::process_identity(p);
+    CHECK(id.pid == 5200 && id.start_time_ms == 1111);
+    core::Snapshot snap;
+    snap.processes.push_back(p);
+    CHECK(core::find_process_identity(snap, id) == &snap.processes[0]);
+    CHECK(core::find_process_identity(snap, core::ProcessIdentity{ 5200, 2222 }) == nullptr);
+    CHECK(core::find_process_identity(snap, core::ProcessIdentity{ 5201, 1111 }) == nullptr);
+
+    // Status sort uses visible severity rank (Suspended > Efficient > normal)
+    // rather than the raw flag bitmask (Elevated must not outrank them).
+    CHECK(core::status_sort_rank(core::ProcessFlags::Elevated) == 0);
+    CHECK(core::status_sort_rank(core::ProcessFlags::Efficient) == 1);
+    CHECK(core::status_sort_rank(core::ProcessFlags::Suspended) == 2);
+    CHECK(core::status_sort_rank(core::ProcessFlags::Suspended | core::ProcessFlags::Efficient) == 2);
+
+    core::Snapshot st;
+    auto add = [&](uint32_t pid, uint32_t flags) {
+        core::ProcessInfo q = make_proc(pid, 0, L"x.exe");
+        q.flags = flags;
+        st.processes.push_back(q);
+    };
+    add(10, 0);                                    // normal
+    add(11, core::ProcessFlags::Elevated);         // elevated, no visible badge
+    add(12, core::ProcessFlags::Efficient);        // Eco
+    add(13, core::ProcessFlags::Suspended);        // Suspended
+    core::sort_processes(st.processes, core::ProcessSortKey::Status, false);
+    CHECK(st.processes[0].pid == 10 && st.processes[1].pid == 11 && st.processes[2].pid == 12 &&
+          st.processes[3].pid == 13);
+    core::sort_processes(st.processes, core::ProcessSortKey::Status, true);
+    CHECK(st.processes[0].pid == 13 && st.processes[1].pid == 12 && st.processes[2].pid == 10 &&
+          st.processes[3].pid == 11);
+
+    core::Snapshot gs;
+    auto addg = [&](uint32_t main_pid, uint32_t flags) {
+        core::AppGroup g;
+        g.name = L"g" + std::to_wstring(main_pid);
+        g.main_pid = main_pid;
+        g.status_flags = flags;
+        gs.groups.push_back(g);
+    };
+    addg(1, core::ProcessFlags::Elevated);
+    addg(2, core::ProcessFlags::Suspended);
+    addg(3, core::ProcessFlags::Efficient);
+    core::sort_groups(gs.groups, core::ProcessSortKey::Status, false);
+    CHECK(gs.groups[0].main_pid == 1 && gs.groups[1].main_pid == 3 && gs.groups[2].main_pid == 2);
+
+    core::ProcessTree tree;
+    core::build_process_tree(st, {}, tree);
+    core::sort_process_tree(tree, st, core::ProcessSortKey::Status, false);
+    CHECK(tree.rows.size() == 4);
+    CHECK(tree.nodes[static_cast<size_t>(tree.rows[0].node)].pid == 10);
+    CHECK(tree.nodes[static_cast<size_t>(tree.rows[1].node)].pid == 11);
+    CHECK(tree.nodes[static_cast<size_t>(tree.rows[2].node)].pid == 12);
+    CHECK(tree.nodes[static_cast<size_t>(tree.rows[3].node)].pid == 13);
 }
 
 static void test_filter()
@@ -655,6 +717,7 @@ static void test_settings()
     original.nav_page = 5;
     original.process_sort_key = 4;
     original.process_sort_desc = false;
+    original.process_sort_explicit = true;
     original.detail_sort_key = 6;
     original.detail_sort_desc = true;
     original.perf_show_kernel = true;
@@ -681,6 +744,7 @@ static void test_settings()
     CHECK(parsed.nav_page == original.nav_page);
     CHECK(parsed.process_sort_key == original.process_sort_key);
     CHECK(parsed.process_sort_desc == original.process_sort_desc);
+    CHECK(parsed.process_sort_explicit == original.process_sort_explicit);
     CHECK(parsed.detail_sort_key == original.detail_sort_key);
     CHECK(parsed.detail_sort_desc == original.detail_sort_desc);
     CHECK(parsed.perf_show_kernel == original.perf_show_kernel);
@@ -1046,6 +1110,342 @@ static void test_process_tree()
     CHECK(pids.size() == 9 && pids[0] == 1 && pids[1] == 4 && pids[2] == 2 && pids[3] == 3);
 }
 
+static void test_process_grouping_and_tree()
+{
+    core::Snapshot s;
+    auto add = [&](uint32_t pid, uint32_t ppid, const wchar_t* name, const wchar_t* disp,
+                   const wchar_t* path, const wchar_t* company, uint64_t start, double cpu,
+                   uint64_t mem_mb) -> core::ProcessInfo& {
+        core::ProcessInfo p = make_proc(pid, ppid, name);
+        p.display_name = disp ? disp : L"";
+        p.path = path ? path : L"";
+        p.company = company ? company : L"";
+        p.start_time_ms = start;
+        p.cpu_percent = cpu;
+        p.working_set = mem_mb * 1024ULL * 1024ULL;
+        s.processes.push_back(std::move(p));
+        return s.processes.back();
+    };
+    add(4, 0, L"System", L"System", L"", L"Microsoft", 10, 0.0, 1);
+    add(500, 4, L"wininit.exe", L"Windows Start-Up Application", L"C:\\Windows\\System32\\wininit.exe",
+        L"Microsoft", 100, 0.0, 2);
+    add(640, 500, L"services.exe", L"Services and Controller app", L"C:\\Windows\\System32\\services.exe",
+        L"Microsoft", 200, 0.0, 3);
+    add(3000, 9999, L"explorer.exe", L"Windows Explorer", L"C:\\Windows\\explorer.exe", L"Microsoft",
+        300, 0.5, 60);
+    add(2300, 3000, L"steam.exe", L"Steam", L"C:\\Program Files (x86)\\Steam\\steam.exe", L"Valve", 400,
+        0.2, 100);
+    add(2310, 2300, L"steamwebhelper.exe", L"Steam Client WebHelper",
+        L"C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win7x64\\steamwebhelper.exe", L"Valve", 410, 0.5, 50);
+    add(2311, 2300, L"steamwebhelper.exe", L"Steam Client WebHelper",
+        L"C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win7x64\\steamwebhelper.exe", L"Valve", 411, 0.3, 20);
+    add(2312, 2310, L"steamwebhelper.exe", L"Steam Client WebHelper",
+        L"C:\\Program Files (x86)\\Steam\\bin\\cef\\cef.win7x64\\steamwebhelper.exe", L"Valve", 412, 0.2, 10);
+    add(2400, 640, L"SteamService.exe", L"Steam Client Service",
+        L"C:\\Program Files (x86)\\Steam\\SteamService.exe", L"Valve", 250, 0.1, 15);
+    add(4100, 3000, L"msedge.exe", L"Microsoft Edge",
+        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"Microsoft", 420, 2.0, 200);
+    add(4110, 4100, L"msedge.exe", L"Microsoft Edge",
+        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"Microsoft", 421, 1.0, 100);
+    add(4111, 4110, L"msedge.exe", L"Microsoft Edge",
+        L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"Microsoft", 422, 0.5, 50);
+    add(6100, 3000, L"Discord.exe", L"Discord",
+        L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe", L"Discord Inc.", 500, 1.0, 80);
+    add(6110, 6100, L"Discord.exe", L"Discord",
+        L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe", L"Discord Inc.", 501, 0.4, 30);
+    add(6111, 6100, L"Discord.exe", L"Discord",
+        L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe", L"Discord Inc.", 502, 0.3, 20);
+    // Stale PPID/PID reuse: pid 7000 started before its supposed parent (6100).
+    add(7000, 6100, L"stale.exe", L"Stale App", L"C:\\Old\\stale.exe", L"Old", 100, 0.1, 5);
+    add(7010, 7000, L"stalechild.exe", L"Stale Child", L"C:\\Other\\stalechild.exe", L"Old", 110, 0.0, 1);
+    // Orphan whose parent already exited.
+    add(8000, 4242, L"orphan.exe", L"Orphan", L"C:\\Misc\\orphan.exe", L"Other", 600, 0.0, 1);
+
+    auto add_window = [&](uint32_t pid, const wchar_t* title) {
+        core::WindowInfo w;
+        w.pid = pid;
+        w.hwnd = 0x1000 + pid;
+        w.title = title;
+        s.windows.push_back(w);
+    };
+    add_window(3000, L"Program Manager");
+    add_window(2310, L"Steam");
+    add_window(4100, L"Microsoft Edge");
+    add_window(6100, L"Discord");
+
+    core::rebuild_groups(s);
+
+    CHECK(core::find_process(s, 2300)->category == core::ProcessCategory::App);
+    CHECK(core::find_process(s, 2312)->category == core::ProcessCategory::App);
+    CHECK(core::find_process(s, 2400)->category == core::ProcessCategory::Background);
+    CHECK(core::find_process(s, 2400)->category != core::ProcessCategory::App);
+    CHECK(core::find_process(s, 640)->category == core::ProcessCategory::Windows);
+    CHECK(core::find_process(s, 3000)->category == core::ProcessCategory::App);
+    CHECK(core::find_process(s, 7000)->category == core::ProcessCategory::Background);
+    CHECK(core::find_process(s, 8000)->category == core::ProcessCategory::Background);
+
+    auto find_group = [&](const wchar_t* name) -> const core::AppGroup* {
+        for (const core::AppGroup& g : s.groups)
+            if (g.name == name)
+                return &g;
+        return nullptr;
+    };
+    auto group_of_pid = [&](uint32_t pid) -> const core::AppGroup* {
+        for (const core::AppGroup& g : s.groups)
+            for (uint32_t p : g.pids)
+                if (p == pid)
+                    return &g;
+        return nullptr;
+    };
+    auto sorted_pids = [](std::vector<uint32_t> v) {
+        std::sort(v.begin(), v.end());
+        return v;
+    };
+
+    const core::AppGroup* steam = find_group(L"Steam");
+    const core::AppGroup* explorer = find_group(L"Windows Explorer");
+    const core::AppGroup* edge = find_group(L"Microsoft Edge");
+    const core::AppGroup* discord = find_group(L"Discord");
+    const core::AppGroup* svc = find_group(L"SteamService.exe");
+    CHECK(steam && explorer && edge && discord && svc);
+    if (steam) {
+        CHECK(steam->category == core::ProcessCategory::App);
+        CHECK(steam->main_pid == 2300);
+        CHECK((sorted_pids(steam->pids) == std::vector<uint32_t>{ 2300, 2310, 2311, 2312 }));
+        CHECK(steam->aggregate.process_count == 4);
+        CHECK(steam->aggregate.mem_bytes == 180ULL * 1024ULL * 1024ULL);
+        CHECK(steam->aggregate.cpu_percent > 1.19 && steam->aggregate.cpu_percent < 1.21);
+    }
+    if (explorer) {
+        CHECK((sorted_pids(explorer->pids) == std::vector<uint32_t>{ 3000 }));
+        CHECK(explorer->aggregate.process_count == 1);
+    }
+    if (edge) {
+        CHECK(edge->main_pid == 4100);
+        CHECK((sorted_pids(edge->pids) == std::vector<uint32_t>{ 4100, 4110, 4111 }));
+        CHECK(edge->aggregate.process_count == 3);
+        CHECK(edge->aggregate.mem_bytes == 350ULL * 1024ULL * 1024ULL);
+        CHECK(edge->aggregate.cpu_percent > 3.49 && edge->aggregate.cpu_percent < 3.51);
+    }
+    if (discord) {
+        CHECK(discord->main_pid == 6100);
+        CHECK((sorted_pids(discord->pids) == std::vector<uint32_t>{ 6100, 6110, 6111 }));
+        CHECK(group_of_pid(7000) != discord);
+    }
+    if (svc) {
+        CHECK(svc->category == core::ProcessCategory::Background);
+        CHECK((svc->pids == std::vector<uint32_t>{ 2400 }));
+        CHECK(svc->main_pid == 2400);
+    }
+
+    // Every PID appears exactly once across all groups; aggregates equal sum.
+    std::vector<uint32_t> group_pids;
+    double group_cpu = 0.0;
+    uint64_t group_mem = 0;
+    uint32_t group_count = 0;
+    for (const core::AppGroup& g : s.groups) {
+        for (uint32_t pid : g.pids)
+            group_pids.push_back(pid);
+        group_cpu += g.aggregate.cpu_percent;
+        group_mem += g.aggregate.mem_bytes;
+        group_count += g.aggregate.process_count;
+    }
+    std::vector<uint32_t> all_pids;
+    double total_cpu = 0.0;
+    uint64_t total_mem = 0;
+    for (const core::ProcessInfo& p : s.processes) {
+        all_pids.push_back(p.pid);
+        total_cpu += p.cpu_percent;
+        total_mem += p.working_set;
+    }
+    CHECK(group_pids.size() == s.processes.size());
+    CHECK((sorted_pids(group_pids) == sorted_pids(all_pids)));
+    CHECK(group_count == s.processes.size());
+    CHECK(group_mem == total_mem);
+    CHECK(group_cpu > total_cpu - 1e-6 && group_cpu < total_cpu + 1e-6);
+
+    core::ProcessTree tree;
+    core::build_process_tree(s, {}, tree);
+    auto node_of = [&](uint32_t pid) -> const core::TreeNode* {
+        for (const core::TreeNode& n : tree.nodes)
+            if (n.pid == pid)
+                return &n;
+        return nullptr;
+    };
+    CHECK(tree.rows.size() == s.processes.size());
+    std::vector<uint32_t> row_pids = tree_pids(tree);
+    CHECK((sorted_pids(row_pids) == sorted_pids(all_pids)));
+    const core::TreeNode* n_steam = node_of(2300);
+    const core::TreeNode* n_web = node_of(2310);
+    const core::TreeNode* n_web_child = node_of(2312);
+    const core::TreeNode* n_svc = node_of(2400);
+    const core::TreeNode* n_services = node_of(640);
+    const core::TreeNode* n_wininit = node_of(500);
+    const core::TreeNode* n_explorer = node_of(3000);
+    const core::TreeNode* n_edge = node_of(4100);
+    const core::TreeNode* n_discord = node_of(6100);
+    const core::TreeNode* n_stale = node_of(7000);
+    const core::TreeNode* n_stale_child = node_of(7010);
+    const core::TreeNode* n_orphan = node_of(8000);
+    CHECK(n_steam && n_web && n_web_child && n_svc && n_services && n_wininit && n_explorer &&
+          n_edge && n_discord && n_stale && n_stale_child && n_orphan);
+    if (n_steam && n_web && n_web_child && n_svc && n_services && n_wininit && n_explorer && n_edge &&
+        n_discord && n_stale && n_stale_child && n_orphan) {
+        CHECK(n_steam->parent < 0 && n_steam->depth == 0);
+        CHECK(tree.nodes[static_cast<size_t>(n_web->parent)].pid == 2300);
+        CHECK(tree.nodes[static_cast<size_t>(n_web_child->parent)].pid == 2310);
+        CHECK(n_explorer->parent < 0);
+        CHECK(n_edge->parent < 0);
+        CHECK(tree.nodes[static_cast<size_t>(node_of(4110)->parent)].pid == 4100);
+        CHECK(n_discord->parent < 0);
+        CHECK(n_svc->parent >= 0 && tree.nodes[static_cast<size_t>(n_svc->parent)].pid == 640);
+        CHECK(tree.nodes[static_cast<size_t>(n_services->parent)].pid == 500);
+        CHECK(tree.nodes[static_cast<size_t>(n_wininit->parent)].pid == 4);
+        CHECK(n_stale->parent < 0);                                   // stale pid-reuse link rejected
+        CHECK(tree.nodes[static_cast<size_t>(n_stale_child->parent)].pid == 7000);
+        CHECK(n_orphan->parent < 0);
+    }
+    CHECK(core::process_tree_count(s, 2300) == 4);
+    CHECK(core::process_tree_count(s, 6100) == 3); // stale 7000/7010 not counted under Discord
+    CHECK(core::process_tree_count(s, 7000) == 2);
+    CHECK(core::process_tree_count(s, 3000) == 11);
+
+    // ---- Tray-only Steam (no visible window) + packaged PC Manager ----------
+    core::Snapshot t;
+    auto add_t = [&](uint32_t pid, uint32_t ppid, const wchar_t* name, const wchar_t* disp,
+                     const wchar_t* path, uint64_t start, uint32_t session) -> core::ProcessInfo& {
+        core::ProcessInfo p = make_proc(pid, ppid, name);
+        p.display_name = disp ? disp : L"";
+        p.path = path ? path : L"";
+        p.start_time_ms = start;
+        p.session = session;
+        p.cpu_percent = 0.1;
+        p.working_set = 10ULL * 1024ULL * 1024ULL;
+        t.processes.push_back(std::move(p));
+        return t.processes.back();
+    };
+    add_t(4, 0, L"System", L"System", L"", 10, 0);
+    add_t(500, 4, L"wininit.exe", L"Windows Start-Up Application", L"C:\\Windows\\System32\\wininit.exe", 100, 0);
+    add_t(640, 500, L"services.exe", L"Services and Controller app", L"C:\\Windows\\System32\\services.exe", 200, 0);
+    add_t(3000, 9999, L"explorer.exe", L"Windows Explorer", L"C:\\Windows\\explorer.exe", 300, 1);
+    add_t(2300, 3000, L"steam.exe", L"Steam", L"D:\\STEAM\\steam.exe", 400, 1);
+    add_t(2310, 2300, L"steamwebhelper.exe", L"Steam Client WebHelper",
+          L"D:\\STEAM\\bin\\cef\\cef.win64\\steamwebhelper.exe", 410, 1);
+    add_t(2311, 2310, L"steamwebhelper.exe", L"Steam Client WebHelper",
+          L"D:\\STEAM\\bin\\cef\\cef.win64\\steamwebhelper.exe", 411, 1);
+    add_t(2400, 640, L"SteamService.exe", L"Steam Client Service", L"D:\\STEAM\\SteamService.exe", 420, 0);
+    const wchar_t* pc_pkg =
+        L"C:\\Program Files\\WindowsApps\\Microsoft.MicrosoftPCManager_3.23.7.0_x64__8wekyb3d8bbwe\\PCManager\\";
+    add_t(5000, 3000, L"MSPCManager.exe", L"Microsoft PC Manager",
+          (std::wstring(pc_pkg) + L"MSPCManager.exe").c_str(), 500, 1);
+    add_t(5010, 5000, L"msedgewebview2.exe", L"Microsoft Edge WebView2",
+          L"C:\\Program Files (x86)\\Microsoft\\EdgeWebView\\Application\\159.0.4402.78\\msedgewebview2.exe",
+          510, 1);
+    add_t(5020, 7777, L"MSPCManagerCore.exe", L"Microsoft PC Manager Core",
+          (std::wstring(pc_pkg) + L"MSPCManagerCore.exe").c_str(), 520, 1);
+    add_t(5030, 640, L"MSPCManagerService.exe", L"Microsoft PC Manager Service",
+          (std::wstring(pc_pkg) + L"MSPCManagerService.exe").c_str(), 530, 0);
+    {
+        core::WindowInfo w;
+        w.pid = 3000;
+        w.hwnd = 0x3000;
+        w.title = L"Program Manager";
+        t.windows.push_back(w);
+    }
+    core::rebuild_groups(t);
+
+    const core::AppGroup* t_steam = nullptr;
+    const core::AppGroup* t_pc = nullptr;
+    const core::AppGroup* t_steam_svc = nullptr;
+    const core::AppGroup* t_pc_svc = nullptr;
+    const core::AppGroup* t_explorer = nullptr;
+    for (const core::AppGroup& g : t.groups) {
+        if (g.category == core::ProcessCategory::App && g.main_pid == 2300)
+            t_steam = &g;
+        if (g.category == core::ProcessCategory::App && g.main_pid == 5000)
+            t_pc = &g;
+        if (g.category == core::ProcessCategory::Background && g.main_pid == 2400)
+            t_steam_svc = &g;
+        if (g.category == core::ProcessCategory::Background && g.main_pid == 5030)
+            t_pc_svc = &g;
+        if (g.category == core::ProcessCategory::App && g.main_pid == 3000)
+            t_explorer = &g;
+    }
+    CHECK(t_steam && t_pc && t_steam_svc && t_pc_svc && t_explorer);
+    if (t_steam) {
+        CHECK(t_steam->display_name == L"Steam");
+        CHECK((sorted_pids(t_steam->pids) == std::vector<uint32_t>{ 2300, 2310, 2311 }));
+    }
+    if (t_pc) {
+        CHECK(t_pc->display_name == L"Microsoft PC Manager");
+        CHECK(t_pc->main_pid == 5000);
+        CHECK((sorted_pids(t_pc->pids) == std::vector<uint32_t>{ 5000, 5010, 5020 }));
+    }
+    if (t_steam_svc)
+        CHECK((t_steam_svc->pids == std::vector<uint32_t>{ 2400 }));
+    if (t_pc_svc)
+        CHECK((t_pc_svc->pids == std::vector<uint32_t>{ 5030 }));
+    if (t_explorer)
+        CHECK((t_explorer->pids == std::vector<uint32_t>{ 3000 }));
+    CHECK(core::find_process(t, 2400)->category == core::ProcessCategory::Background);
+    CHECK(core::find_process(t, 5030)->category == core::ProcessCategory::Background);
+
+    // Filters: "steam" matches only steam processes; "pc manager" matches the
+    // compound MSPCManager name/path through tokenized plain-text matching.
+    {
+        const ProcessFilter fs = parse_filter(L"steam");
+        CHECK(matches_process(fs, *core::find_process(t, 2300)));
+        CHECK(matches_process(fs, *core::find_process(t, 2310)));
+        CHECK(matches_process(fs, *core::find_process(t, 2400)));
+        CHECK(!matches_process(fs, *core::find_process(t, 3000)));
+        CHECK(!matches_process(fs, *core::find_process(t, 5000)));
+        const ProcessFilter fp = parse_filter(L"pc manager");
+        CHECK(matches_process(fp, *core::find_process(t, 5000)));
+        CHECK(matches_process(fp, *core::find_process(t, 5020)));
+        CHECK(!matches_process(fp, *core::find_process(t, 3000)));
+        CHECK(matches_process(parse_filter(L"mspc"), *core::find_process(t, 5000)));
+    }
+
+    // Tree: tray-only Steam and packaged PC Manager are top-level app roots;
+    // filtered tree keeps only matches + same-app context, never explorer.
+    core::ProcessTree ttree;
+    core::build_process_tree(t, {}, ttree);
+    auto tnode = [&](uint32_t pid) -> const core::TreeNode* {
+        for (const core::TreeNode& n : ttree.nodes)
+            if (n.pid == pid)
+                return &n;
+        return nullptr;
+    };
+    const core::TreeNode* tn_steam = tnode(2300);
+    const core::TreeNode* tn_web = tnode(2310);
+    const core::TreeNode* tn_pc = tnode(5000);
+    const core::TreeNode* tn_pc_web = tnode(5010);
+    const core::TreeNode* tn_pc_core = tnode(5020);
+    const core::TreeNode* tn_pc_svc = tnode(5030);
+    CHECK(tn_steam && tn_web && tn_pc && tn_pc_web && tn_pc_core && tn_pc_svc);
+    if (tn_steam && tn_web && tn_pc && tn_pc_web && tn_pc_core && tn_pc_svc) {
+        CHECK(tn_steam->parent < 0);
+        CHECK(ttree.nodes[static_cast<size_t>(tn_web->parent)].pid == 2300);
+        CHECK(tn_pc->parent < 0);
+        CHECK(ttree.nodes[static_cast<size_t>(tn_pc_web->parent)].pid == 5000);
+        CHECK(tn_pc_core->parent < 0);
+        CHECK(tn_pc_svc->parent >= 0 && ttree.nodes[static_cast<size_t>(tn_pc_svc->parent)].pid == 640);
+    }
+    {
+        std::vector<bool> fmatch;
+        const ProcessFilter fs = parse_filter(L"steam");
+        for (const core::ProcessInfo& p : t.processes)
+            fmatch.push_back(matches_process(fs, p));
+        core::build_process_tree(t, fmatch, ttree);
+        std::vector<uint32_t> rp = tree_pids(ttree);
+        std::sort(rp.begin(), rp.end());
+        CHECK((rp == std::vector<uint32_t>{ 2300, 2310, 2311, 2400 }));
+        CHECK(std::find(rp.begin(), rp.end(), 3000u) == rp.end());
+        CHECK(std::find(rp.begin(), rp.end(), 5000u) == rp.end());
+        CHECK(std::find(rp.begin(), rp.end(), 640u) == rp.end());
+    }
+}
+
 static void test_file_lock_core()
 {
     CHECK(core::file_lock_normalize_path(L"  \"C:/Program Files/App/\"  ") == L"c:\\program files\\app");
@@ -1268,6 +1668,13 @@ static void test_rules_core()
     core::Settings bad_thr;
     CHECK(!core::settings_parse(L"probalance_threshold=5", bad_thr));
     CHECK(bad_thr.probalance_threshold == 70);
+    CHECK(core::kProbalanceThresholdMin == 30 && core::kProbalanceThresholdMax == 99);
+    core::Settings hi_thr;
+    CHECK(core::settings_parse(L"probalance_threshold=99", hi_thr));
+    CHECK(hi_thr.probalance_threshold == 99);
+    core::Settings too_hi_thr;
+    CHECK(!core::settings_parse(L"probalance_threshold=100", too_hi_thr));
+    CHECK(too_hi_thr.probalance_threshold == 70);
 }
 
 static void test_rule_engine()
@@ -1600,6 +2007,7 @@ int main()
 {
     test_identity_and_dev();
     test_process_model();
+    test_process_identity_and_status_sort();
     test_filter();
     test_format();
     test_history();
@@ -1609,6 +2017,7 @@ int main()
     test_taskmgr_replace();
     test_update_core();
     test_process_tree();
+    test_process_grouping_and_tree();
     test_file_lock_core();
     test_rules_core();
     test_rule_engine();
