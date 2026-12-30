@@ -218,14 +218,20 @@ void MainWindow::paint_settings(Canvas& c)
         st.pills_theme[i] = RECT{};
         st.pills_refresh[i] = RECT{};
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         st.toggle_rows[i] = RECT{};
         st.toggle_boxes[i] = RECT{};
+    }
+    for (int i = 0; i < 3; ++i) {
+        st.toggle_rows_integration[i] = RECT{};
+        st.toggle_boxes_integration[i] = RECT{};
     }
     st.toggle_row_taskmgr = RECT{};
     st.toggle_box_taskmgr = RECT{};
     st.toggle_row_probalance = RECT{};
     st.toggle_box_probalance = RECT{};
+    st.btn_about = RECT{};
+    st.btn_about_pressed = false;
     st.pb_thr_minus = RECT{};
     st.pb_thr_val = RECT{};
     st.pb_thr_plus = RECT{};
@@ -281,11 +287,15 @@ void MainWindow::paint_settings(Canvas& c)
     const int pb_h = pad + title_h + title_gap + pb_row_h + s(6) + pb_thr_h + bottom_pad;
 
     auto card_h = [&](int rows) { return pad + title_h + title_gap + rows * row_h + bottom_pad; };
-    const int about_h = pad + title_h + title_gap + 3 * line_h + bottom_pad;
+    const int about_btn_h = s(32);
+    const int about_h =
+        pad + title_h + title_gap + 4 * line_h + s(8) + about_btn_h + bottom_pad;
     // Priority order: Task Manager integration (N1) first; About last with
-    // Updates immediately before it (second-to-last).
+    // Updates immediately before it (second-to-last). Integration groups the
+    // shortcut and Explorer shell-integration toggles.
     st.content_h = tm_h + card_gap + card_h(1) /* Appearance */ + card_gap + card_h(1) /* Refresh */ + card_gap +
-                   card_h(4) /* Behavior */ + card_gap + pb_h + card_gap + card_h(1) /* Data */ + card_gap +
+                   card_h(5) /* Behavior */ + card_gap + pb_h + card_gap +
+                   card_h(3) /* Integration */ + card_gap + card_h(1) /* Data */ + card_gap +
                    card_h(1) /* Updates */ + card_gap + about_h;
     const int view_h = std::max(1, static_cast<int>(area.bottom - area.top));
     setp_clamp_scroll(st);
@@ -391,20 +401,22 @@ void MainWindow::paint_settings(Canvas& c)
 
     // ---- Behavior ---------------------------------------------------------
     {
-        const RECT card{ card_l, y, card_r, y + card_h(4) };
+        const RECT card{ card_l, y, card_r, y + card_h(5) };
         if (draw_card_bg(card, L"Behavior")) {
-            const wchar_t* titles[4] = { L"Confirm before ending tasks", L"Minimize to tray on close",
-                                         L"Show tray icon", L"Resource alerts" };
-            const wchar_t* descs[4] = {
+            const wchar_t* titles[5] = { L"Confirm before ending tasks", L"Minimize to tray on close",
+                                         L"Show tray icon", L"Resource alerts",
+                                         L"Start with Windows (minimized to tray)" };
+            const wchar_t* descs[5] = {
                 L"Ask before ending a task or process tree.",
                 L"Closing the window keeps LightTaskMgr running in the notification area.",
                 L"Show the LightTaskMgr icon in the notification area while running.",
-                L"Warn in the status strip when a process sustains high CPU or memory growth."
+                L"Warn in the status strip when a process sustains high CPU or memory growth.",
+                L"Launch LightTaskMgr minimized in the tray at sign-in (elevated scheduled task)."
             };
-            const bool values[4] = { cfg.confirm_end_task, cfg.minimize_to_tray, cfg.show_tray,
-                                     cfg.alerts_enabled };
+            const bool values[5] = { cfg.confirm_end_task, cfg.minimize_to_tray, cfg.show_tray,
+                                     cfg.alerts_enabled, st.autostart_enabled };
             int ry = body_top(card);
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 const RECT row{ inner_l, ry, inner_r, ry + row_h };
                 const RECT box = toggle_box_at(ry, s(26));
                 st.toggle_rows[i] = row;
@@ -419,7 +431,7 @@ void MainWindow::paint_settings(Canvas& c)
                 ry += row_h;
             }
         }
-        y += card_h(4) + card_gap;
+        y += card_h(5) + card_gap;
     }
 
     // ---- ProBalance (N3 behavior/automation) ------------------------------
@@ -457,6 +469,38 @@ void MainWindow::paint_settings(Canvas& c)
                           std::to_wstring(cfg.probalance_threshold) + L"%", mouse_pos(), cfg.probalance_enabled);
         }
         y += pb_h + card_gap;
+    }
+
+    // ---- Integration: Desktop/Start Menu shortcuts + Explorer shell -------
+    {
+        const RECT card{ card_l, y, card_r, y + card_h(3) };
+        if (draw_card_bg(card, L"Integration")) {
+            const wchar_t* titles[3] = { L"Desktop shortcut", L"Start Menu shortcut",
+                                         L"Integrate with Explorer" };
+            const wchar_t* descs[3] = {
+                L"Create a Desktop shortcut for this user; removing also deletes our all-users shortcut.",
+                L"Create a Start Menu shortcut for this user; removing also deletes our all-users shortcut.",
+                L"Add LightTaskMgr to the Explorer right-click menu (installs the sparse shell extension)."
+            };
+            const bool values[3] = { st.desktop_shortcut_enabled, st.start_menu_shortcut_enabled,
+                                     st.shell_integration_enabled };
+            int ry = body_top(card);
+            for (int i = 0; i < 3; ++i) {
+                const RECT row{ inner_l, ry, inner_r, ry + row_h };
+                const RECT box = toggle_box_at(ry, s(26));
+                st.toggle_rows_integration[i] = row;
+                st.toggle_boxes_integration[i] = box;
+                if (rect_contains(row, mouse_pos()))
+                    c.round_fill(inner_l - s(6), ry + s(1), inner_r + s(6), ry + row_h - s(1), s(6),
+                                 style_hover_card(th));
+                paint_toggle_row(c, RECT{ inner_l, ry, inner_r, ry + s(26) }, box, titles[i], values[i]);
+                c.text(fonts().small, descs[i],
+                       RECT{ inner_l, ry + s(24), inner_r, ry + s(44) },
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+                ry += row_h;
+            }
+        }
+        y += card_h(3) + card_gap;
     }
 
     // ---- Data (N4 storage/integration) ------------------------------------
@@ -540,12 +584,27 @@ void MainWindow::paint_settings(Canvas& c)
                    RECT{ inner_l, ty, inner_r, ty + line_h },
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
             ty += line_h;
-            c.text(fonts().small, L"Lightweight native task manager for Windows",
+            c.text(fonts().small, L"Created by Daniel Khadour \u00B7 MIT License",
                    RECT{ inner_l, ty, inner_r, ty + line_h },
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
             ty += line_h;
-            c.text(fonts().small, L"No telemetry. No network calls.", RECT{ inner_l, ty, inner_r, ty + line_h },
+            c.text(fonts().small, L"Lightweight native task manager for Windows. No telemetry, no network calls.",
+                   RECT{ inner_l, ty, inner_r, ty + line_h },
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+            ty += line_h;
+            c.text(fonts().small, L"Third-party: none (Windows APIs; LightLink is part of LightSuite).",
+                   RECT{ inner_l, ty, inner_r, ty + line_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+            ty += line_h + s(8);
+            static const wchar_t kAboutRepoLabel[] = L"LightTaskMgr on GitHub";
+            const int bw = std::max(s(96), static_cast<int>(c.text_size(fonts().button, kAboutRepoLabel).cx) +
+                                             s(24));
+            st.btn_about = RECT{ inner_r - bw, ty, inner_r, ty + about_btn_h };
+            const bool hovered = rect_contains(st.btn_about, mouse_pos());
+            const bool pressed = hovered && st.btn_about_pressed;
+            paint_btn(c, st.btn_about, kAboutRepoLabel, ButtonKind::Neutral, hovered, false, pressed,
+                      false);
+            ty += about_btn_h;
         }
         y += about_h;
     }
@@ -588,6 +647,11 @@ bool MainWindow::mouse_settings_down(POINT pt, bool right_button)
     if (!rect_contains(st.area, pt))
         return false;
 
+    if (st.btn_about.right > st.btn_about.left && rect_contains(st.btn_about, pt)) {
+        st.btn_about_pressed = true;
+        return true;
+    }
+    st.btn_about_pressed = false;
     if (st.btn_update.right > st.btn_update.left && rect_contains(st.btn_update, pt)) {
         settings_update_action();
         return true;
@@ -609,8 +673,12 @@ bool MainWindow::mouse_settings_down(POINT pt, bool right_button)
             return true;
         }
     }
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (st.toggle_rows[i].right > st.toggle_rows[i].left && rect_contains(st.toggle_rows[i], pt)) {
+            if (i == 4) {
+                do_autostart_toggle();
+                return true;
+            }
             switch (i) {
             case 0: cfg.confirm_end_task = !cfg.confirm_end_task; break;
             case 1: cfg.minimize_to_tray = !cfg.minimize_to_tray; break;
@@ -622,6 +690,18 @@ bool MainWindow::mouse_settings_down(POINT pt, bool right_button)
             default: break;
             }
             persist_settings();
+            return true;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (st.toggle_rows_integration[i].right > st.toggle_rows_integration[i].left &&
+            rect_contains(st.toggle_rows_integration[i], pt)) {
+            if (i == 0)
+                do_shortcut_toggle(true);
+            else if (i == 1)
+                do_shortcut_toggle(false);
+            else
+                do_shell_integration_toggle();
             return true;
         }
     }
@@ -669,8 +749,17 @@ bool MainWindow::mouse_settings_down(POINT pt, bool right_button)
 
 bool MainWindow::mouse_settings_up(POINT pt)
 {
-    (void)pt;
-    settings_view_.drag_scroll = false;
+    SettingsViewState& st = settings_view_;
+    st.drag_scroll = false;
+    if (st.btn_about_pressed) {
+        st.btn_about_pressed = false;
+        if (rect_contains(st.btn_about, pt)) {
+            std::wstring error;
+            if (!open_external_url(L"https://github.com/LightSuite/LightTaskMgr", error))
+                set_status(error.empty() ? L"Could not open the link." : error);
+            return true;
+        }
+    }
     return false;
 }
 

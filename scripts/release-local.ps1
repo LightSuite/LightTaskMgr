@@ -16,9 +16,12 @@ function Log-Step([string]$Message) {
     Write-Host "[release $(Get-Date -Format HH:mm:ss)] $Message"
 }
 
-Log-Step "Stopping LightTaskMgr if running"
-Get-Process LightTaskMgr -ErrorAction SilentlyContinue | Stop-Process -Force
-Get-Process LightTaskMgr-DEV -ErrorAction SilentlyContinue | Stop-Process -Force
+Log-Step "Stopping LightTaskMgr if running (best effort; build output is separate)"
+foreach ($name in @("LightTaskMgr", "LightTaskMgr-DEV")) {
+    Get-Process $name -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { Write-Host "  note: could not stop $name (pid $($_.Id)): $($_.Exception.Message)" }
+    }
+}
 Start-Sleep -Milliseconds 300
 
 $BuildLog = Join-Path $env:TEMP "LightTaskMgr-release-$Version-build.log"

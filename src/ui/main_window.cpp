@@ -4,19 +4,27 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <thread>
 
+#include <objbase.h>
 #include <windowsx.h>
 
 #include "../app_version.h"
+#include "../core/file_lock.h"
 #include "../core/ui_scale.h"
 #include "../platform/lightlink.h"
 #include "../platform/process_actions.h"
+#include "../platform/shell_actions.h"
 #include "../platform/storage.h"
+#include "../platform/shell_settings.h"
+#include "../platform/shortcuts.h"
 #include "../platform/taskmgr_replace.h"
+#include "../platform/task_scheduler.h"
 #include "../platform/util.h"
 #include "app_icon.h"
 #include "quick_panel.h"
 #include "themed_menu.h"
+#include "unlocker_window.h"
 
 namespace {
 
@@ -265,6 +273,8 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
     // elevated instance (--quit and the single-instance show path).
     ChangeWindowMessageFilterEx(hwnd_, WM_APP_SHOW, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(hwnd_, WM_APP_QUIT, MSGFLT_ALLOW, nullptr);
+    // Allow medium-IL shell launches to hand off unlocker/locked-file requests.
+    ChangeWindowMessageFilterEx(hwnd_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     return true;
 }
 
@@ -568,6 +578,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_APP_SHOW:
+        // Taskbar / Ctrl+Alt+Del (IFEO) activation always lands on Processes;
+        // shell Locked-files/Unlocker requests use WM_COPYDATA instead.
+        if (page_ != PageProcesses && page_ >= 0 && page_ < PageCount)
+            switch_page(PageProcesses);
         open_show();
         return 0;
     case WM_APP_QUIT:
@@ -603,6 +617,35 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         apply_sysinfo_message(std::move(msg));
         return 0;
     }
+    case WM_COPYDATA: {
+        const COPYDATASTRUCT* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+        if (cds && cds->lpData && cds->cbData >= sizeof(shell_request::Payload)) {
+            const auto* p = static_cast<const shell_request::Payload*>(cds->lpData);
+            if (wcsncmp(p->id, shell_request::kCopyDataId, 48) == 0) {
+                const std::wstring kind = shell_request::field_string(p->kind, 16);
+                const std::wstring action = shell_request::field_string(p->action, 16);
+                const std::wstring path = shell_request::field_string(p->path, 16384);
+                if (!path.empty()) {
+                    queue_shell_request(kind, action, path);
+                    PostMessageW(hwnd_, WM_APP_SHELL_REQUEST, 0, 0);
+                    return TRUE;
+                }
+            }
+        }
+        return FALSE;
+    }
+    case WM_APP_SHELL_REQUEST:
+        apply_pending_shell_request();
+        return 0;
+    case WM_APP_DIRECT_ACTION: {
+        std::unique_ptr<DirectActionMessage> msg(reinterpret_cast<DirectActionMessage*>(lparam));
+        if (msg && !msg->ok) {
+            const std::wstring title = msg->title.empty() ? std::wstring(L"LightTaskMgr") : msg->title;
+            const std::wstring message = msg->message.empty() ? std::wstring(L"The action could not be completed.") : msg->message;
+            dialog_message(hwnd_, theme_, dpi_, title, message, { L"OK" }, -1, 0);
+        }
+        return 0;
+    }
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wparam);
         wchar_t buf[1024] = {};
@@ -632,9 +675,10 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
 bool MainWindow::on_create(HINSTANCE instance)
 {
     instance_ = instance;
-    page_ = settings_.nav_page;
-    if (page_ < 0 || page_ >= PageCount)
-        page_ = PageProcesses;
+    // Normal launches (taskbar, desktop, Ctrl+Alt+Del IFEO) always open on
+    // Processes. Only an explicit shell/CLI request (--locked / --unlocker)
+    // may land elsewhere; those apply after create via pending_shell_*.
+    page_ = PageProcesses;
 
     // Only what the first frame needs runs before ShowWindow: window chrome
     // and layout (the shell/header/sidebar paint immediately). Tray icon,
@@ -676,8 +720,12 @@ void MainWindow::run_deferred_init()
     sync_tray_visibility();
     refresh_cleaner(); // header pill state (pill drawn once known)
     // Only load what the initial page displays; other pages refresh on enter.
-    if (page_ == PageSettings)
+    if (page_ == PageSettings) {
         refresh_taskmgr_replace();
+        refresh_autostart();
+        refresh_shortcuts();
+        refresh_shell_integration();
+    }
     if (page_ == PageUsers)
         refresh_users();
     if (page_ == PageServices)
@@ -713,6 +761,7 @@ void MainWindow::run_deferred_init()
         trim_working_set(); // started minimized: park light in the tray
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
+    apply_pending_shell_request();
 }
 
 void MainWindow::start_perf_worker()
@@ -1262,8 +1311,12 @@ void MainWindow::switch_page(int page)
         refresh_users();
     else if (page == PageCleaner)
         refresh_cleaner();
-    else if (page == PageSettings)
+    else if (page == PageSettings) {
         refresh_taskmgr_replace();
+        refresh_autostart();
+        refresh_shortcuts();
+        refresh_shell_integration();
+    }
     update_perf_activity();
     relayout();
     if (hwnd_)
@@ -1733,8 +1786,9 @@ void MainWindow::on_tray_event()
 void MainWindow::show_tray_menu(POINT screen_pt)
 {
     std::vector<ThemedMenuSpec> specs;
-    specs.emplace_back(L"Quick panel", 3);
     specs.emplace_back(L"Open LightTaskMgr", 1);
+    specs.emplace_back(L"Quick panel", 3);
+    specs.emplace_back(L"Start with Windows", 4, false, task_autostart_is_enabled());
     specs.emplace_back(L"", 0, true);
     specs.emplace_back(L"Exit", 2);
     const int id = show_themed_menu(hwnd_, theme_, fonts_, dpi_, screen_pt, specs);
@@ -1742,6 +1796,15 @@ void MainWindow::show_tray_menu(POINT screen_pt)
         show_tray_quick_panel();
     } else if (id == 1) {
         open_show();
+    } else if (id == 4) {
+        const bool target = !task_autostart_is_enabled();
+        std::wstring err;
+        if (task_autostart_set_enabled(target, exe_path(), err))
+            set_status(target ? L"Start with Windows enabled (LightTaskMgr starts minimized in the tray)."
+                              : L"Start with Windows disabled.");
+        else
+            set_status(err.empty() ? L"Could not change Start with Windows." : err);
+        refresh_autostart();
     } else if (id == 2) {
         closing_ = true;
         DestroyWindow(hwnd_);
@@ -1941,20 +2004,25 @@ void MainWindow::draw_status_strip(Canvas& c)
 // ---------------------------------------------------------------- painters
 
 void MainWindow::paint_btn(Canvas& c, RECT r, const std::wstring& label, ButtonKind kind, bool hovered,
-                           bool disabled)
+                           bool disabled, bool pressed, bool focused)
 {
-    if (disabled)
+    if (disabled) {
         hovered = false;
+        pressed = false;
+        focused = false;
+    }
     COLORREF fill = theme_.control, edge = theme_.border, fg = theme_.text;
     switch (kind) {
     case ButtonKind::Accent:
-        fill = hovered ? style_accent_hover(theme_) : theme_.accent;
+        fill = pressed && hovered ? style_accent_pressed(theme_)
+                                 : (hovered ? style_accent_hover(theme_) : theme_.accent);
         edge = fill;
         fg = theme_.on_accent;
         break;
     case ButtonKind::Neutral:
-        fill = hovered ? theme_.hover : theme_.control;
-        edge = theme_.border;
+        fill = pressed && hovered ? style_press_fill(theme_)
+                                 : (hovered ? theme_.hover : theme_.control);
+        edge = focused ? theme_.accent : theme_.border;
         fg = theme_.text;
         break;
     case ButtonKind::Danger:
@@ -1981,6 +2049,8 @@ void MainWindow::paint_btn(Canvas& c, RECT r, const std::wstring& label, ButtonK
         fg = style_disabled(theme_);
     }
     c.boxed(r.left, r.top, r.right, r.bottom, s(6), fill, edge);
+    if (focused && !disabled && kind != ButtonKind::Link)
+        c.ring(r.left, r.top, r.right, r.bottom, s(6), std::max(1, s(1)), theme_.accent, theme_.bg);
     c.text(fonts_.button, label, inset_rect(r, s(6), 0),
            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, fg);
 }
@@ -2518,6 +2588,70 @@ void MainWindow::refresh_taskmgr_replace()
     taskmgr_replace_ = taskmgr_replace_query(exe_path());
 }
 
+void MainWindow::refresh_autostart()
+{
+    settings_view_.autostart_enabled = task_autostart_is_enabled();
+}
+
+void MainWindow::do_autostart_toggle()
+{
+    const bool target = !settings_view_.autostart_enabled;
+    std::wstring err;
+    if (task_autostart_set_enabled(target, exe_path(), err))
+        set_status(target ? L"Start with Windows enabled (LightTaskMgr starts minimized in the tray)."
+                          : L"Start with Windows disabled.");
+    else
+        set_status(err.empty() ? L"Could not change Start with Windows." : err);
+    refresh_autostart();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::refresh_shortcuts()
+{
+    const ShortcutState st = shortcuts_query();
+    settings_view_.desktop_shortcut_enabled = st.desktop;
+    settings_view_.start_menu_shortcut_enabled = st.start_menu;
+}
+
+void MainWindow::do_shortcut_toggle(bool desktop)
+{
+    const bool target = desktop ? !settings_view_.desktop_shortcut_enabled
+                                : !settings_view_.start_menu_shortcut_enabled;
+    std::wstring err;
+    const bool ok = desktop ? shortcuts_set_desktop(target, exe_path(), err)
+                            : shortcuts_set_start_menu(target, exe_path(), err);
+    const wchar_t* name = desktop ? L"Desktop shortcut" : L"Start Menu shortcut";
+    if (ok)
+        set_status(std::wstring(name) + (target ? L" created." : L" removed."));
+    else
+        set_status(err.empty() ? std::wstring(L"Could not change the ") + name + L"." : err);
+    refresh_shortcuts();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::refresh_shell_integration()
+{
+    const ShellIntegrationState st = shell_integration_query(exe_path());
+    settings_view_.shell_integration_enabled = st.enabled;
+}
+
+void MainWindow::do_shell_integration_toggle()
+{
+    const bool target = !settings_view_.shell_integration_enabled;
+    std::wstring err;
+    const bool ok = shell_integration_set_enabled(target, exe_path(), err);
+    if (ok)
+        set_status(target ? L"Explorer integration enabled. Restart Explorer to refresh the menu."
+                          : L"Explorer integration disabled.");
+    else
+        set_status(err.empty() ? L"Could not change Explorer integration." : err);
+    refresh_shell_integration();
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
 void MainWindow::refresh_services()
 {
     // Live window: enumerate off the UI thread; harness (no window): sync.
@@ -2984,6 +3118,115 @@ void MainWindow::do_open_finder()
     finder_view_.path_edit.select_all_text();
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::open_unlocker_window(const std::wstring& path, const std::wstring& action)
+{
+    open_unlocker_window(std::vector<std::wstring>{ path }, action);
+}
+
+void MainWindow::open_unlocker_window(const std::vector<std::wstring>& paths, const std::wstring& action)
+{
+    std::vector<std::wstring> display_paths;
+    for (const std::wstring& raw : paths) {
+        const std::wstring display = core::file_lock_display_path(raw);
+        if (display.empty())
+            continue;
+        bool duplicate = false;
+        for (const std::wstring& existing : display_paths) {
+            if (core::file_lock_paths_equal(existing, display)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate)
+            display_paths.push_back(display);
+    }
+    if (display_paths.empty())
+        return;
+    auto open_cb = [this](uint32_t pid, const std::wstring&) {
+        if (core::find_process(snapshot_, pid)) {
+            do_show_in_processes(pid);
+        } else {
+            if (page_ != PageDetails)
+                switch_page(PageDetails);
+            details_view_.selected_pid = pid;
+            details_view_.selected_start_ms = 0;
+            open_show();
+        }
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+    };
+    show_unlocker_window(instance_, hwnd_, theme_, fonts_, dpi_, icon_big_, display_paths, action, open_cb);
+    if (hwnd_)
+        InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::open_locked_path(const std::wstring& path)
+{
+    open_locked_paths(std::vector<std::wstring>{ path });
+}
+
+void MainWindow::open_locked_paths(const std::vector<std::wstring>& paths)
+{
+    if (paths.empty())
+        return;
+    open_show();
+    do_open_finder();
+    if (paths.size() == 1) {
+        finder_set_path(paths.front());
+        finder_start_scan();
+    } else {
+        finder_start_batch(paths, true);
+    }
+}
+
+void MainWindow::run_direct_shell_action(const std::vector<std::wstring>& paths, const std::wstring& action)
+{
+    if (paths.empty())
+        return;
+    const HWND hwnd = hwnd_;
+    const bool kill = _wcsicmp(action.c_str(), L"kill") == 0;
+    const std::wstring title = kill ? std::wstring(L"End locking processes") : std::wstring(L"Delete");
+    std::thread([paths, kill, hwnd, title]() {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        const ActionResult res = kill ? shell_action_kill(paths) : shell_action_delete(paths);
+        if (SUCCEEDED(hr))
+            CoUninitialize();
+        auto* msg = new DirectActionMessage{ res.ok, res.message, title };
+        if (!hwnd || !PostMessageW(hwnd, MainWindow::WM_APP_DIRECT_ACTION, 0, reinterpret_cast<LPARAM>(msg)))
+            delete msg;
+    }).detach();
+}
+
+void MainWindow::queue_shell_request(const std::wstring& kind, const std::wstring& action, const std::wstring& path)
+{
+    pending_shell_kind_ = kind;
+    pending_shell_action_ = action;
+    pending_shell_path_ = path;
+}
+
+void MainWindow::apply_pending_shell_request()
+{
+    if (pending_shell_kind_.empty() || pending_shell_path_.empty())
+        return;
+    const std::wstring kind = pending_shell_kind_;
+    const std::wstring action = pending_shell_action_;
+    const std::wstring path = pending_shell_path_;
+    pending_shell_kind_.clear();
+    pending_shell_action_.clear();
+    pending_shell_path_.clear();
+    const std::vector<std::wstring> paths = core::file_lock_split_paths(path);
+    if (paths.empty())
+        return;
+    if (kind == L"unlocker" && (_wcsicmp(action.c_str(), L"delete") == 0 || _wcsicmp(action.c_str(), L"kill") == 0)) {
+        run_direct_shell_action(paths, action);
+        return;
+    }
+    if (kind == L"unlocker")
+        open_unlocker_window(paths, action);
+    else if (kind == L"locked")
+        open_locked_paths(paths);
 }
 
 void MainWindow::do_probalance_exclude(uint32_t pid)

@@ -33,4 +33,13 @@ bool file_lock_object_matches(const std::wstring& object_dos_path, const std::ws
 // by display name then PID and caps the result count.
 void file_lock_dedupe_sort(std::vector<FileLockEntry>& entries, size_t cap = 256);
 
+// Shell/CLI multi-path helpers: newline-separated list (one display path per
+// line). Split trims, normalizes, drops empties and case-insensitive duplicates.
+std::wstring file_lock_join_paths(const std::vector<std::wstring>& paths);
+std::vector<std::wstring> file_lock_split_paths(const std::wstring& lines);
+
+// Combined Unlocker scan status line for one or multiple target paths.
+std::wstring file_lock_unlocker_status(size_t process_count, size_t path_count, bool truncated,
+                                       bool needs_admin_hint);
+
 } // namespace core

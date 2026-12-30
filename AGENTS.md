@@ -22,14 +22,19 @@ Known visual gaps (seen in screenshots; some captures were mid-edit: confirm in 
 - `src/platform/`: `util` (identity/DEV), `storage`, `lightlink` (vendored protocol),
   `sampler`, `performance`, `process_actions`, `services`, `startup`, `users`,
   `cleaner_bridge`, `taskmgr_replace`, `task_scheduler` (on-demand elevated launch task),
+  `file_lock`, `file_ops` (locked-file lookup/close and file delete/rename/move),
   `update` (WinHTTP GitHub release, BCrypt SHA-256, unattended setup install).
 - `src/ui/`: `theme`, `text`, `gfx`, `ui_style.h`, `app_icon`, `tray`, `themed_menu`,
   `quick_panel` (tray flyout: layout + paint + windowless render + hit-test),
-  `widgets`, `dialogs`, `main_window`, and page views (`processes_view`, `performance_view`,
-  `history_view`, `startup_view`, `users_view`, `details_view`, `services_view`,
-  `cleaner_view`, `settings_view`).
+  `unlocker_window` (compact App-surface Unlocker window), `widgets`, `dialogs`,
+  `main_window`, and page views (`processes_view`, `performance_view`, `history_view`,
+  `startup_view`, `users_view`, `details_view`, `services_view`, `cleaner_view`,
+  `settings_view`).
+- `src/shell/`: `ltmshellext.cpp` (`IExplorerCommand` cascade launcher only, CLSID
+  `{B7E4F2A1-6C3D-4F8E-9A2B-5D1C7E8F3A64}`, package `LightTaskMgr.ShellExtension`).
 - `src/setup/`: self-elevating installer/uninstaller (`--auto`, `--unattended`, UAC, HKLM
-  uninstall entry, `LightTaskMgr Launch` scheduled task, IFEO cleanup only for our exe).
+  uninstall entry, `LightTaskMgr Launch` scheduled task, IFEO cleanup only for our exe,
+  shell DLL + sparse MSIX package registration/unregistration; payloads 501-509).
 - `src/tests/`: `test_main.cpp` (pure + platform tests) and windowless render/flow harness
   `src/tests/render/render_taskmgr.cpp`.
 

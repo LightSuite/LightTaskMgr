@@ -23,9 +23,11 @@
 #include "../core/update.h"
 #include "../platform/cleaner_bridge.h"
 #include "../platform/file_lock.h"
+#include "../platform/file_ops.h"
 #include "../platform/performance.h"
 #include "../platform/process_actions.h"
 #include "../platform/sampler.h"
+#include "../platform/shell_actions.h"
 #include "../platform/services.h"
 #include "../platform/startup.h"
 #include "../platform/task_scheduler.h"
@@ -68,7 +70,7 @@ static core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* n
 static void test_identity_and_dev()
 {
     // Version single source.
-    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.2.7");
+    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.3.0");
 
     // DEV exe name detection.
     CHECK(ltm_exe_name_is_dev(L"C:\\Apps\\LightTaskMgr-DEV.exe"));
@@ -824,6 +826,17 @@ static void test_dev_walls()
     CHECK(!st.ok && st.message == L"Blocked in DEV sandbox");
     const ActionResult ch = file_lock_close_handle(999999, 0x10, L"File");
     CHECK(!ch.ok && ch.message == L"Blocked in DEV sandbox");
+    const ActionResult fo_del = delete_to_recycle_bin(L"C:\\Fake\\item.txt");
+    CHECK(!fo_del.ok && fo_del.message == L"Blocked in DEV sandbox");
+    const ActionResult fo_ren = rename_item(L"C:\\Fake\\item.txt", L"other.txt");
+    CHECK(!fo_ren.ok && fo_ren.message == L"Blocked in DEV sandbox");
+    const ActionResult fo_mov = move_item(L"C:\\Fake\\item.txt", L"C:\\Fake\\dest");
+    CHECK(!fo_mov.ok && fo_mov.message == L"Blocked in DEV sandbox");
+    CHECK(pick_folder_dialog(nullptr).empty());
+    const ActionResult sa_del = shell_action_delete({ L"C:\\Fake\\item.txt", L"C:\\Fake\\two.txt" });
+    CHECK(!sa_del.ok && sa_del.message == L"Blocked in DEV sandbox");
+    const ActionResult sa_kill = shell_action_kill({ L"C:\\Fake\\item.txt" });
+    CHECK(!sa_kill.ok && sa_kill.message == L"Blocked in DEV sandbox");
 
     const ActionResult sv1 = platform::service_start(L"ltm_nonexistent_test_service");
     CHECK(!sv1.ok && sv1.message == L"Blocked in DEV sandbox");
@@ -1502,6 +1515,25 @@ static void test_file_lock_core()
     CHECK(entries[1].handle_type == L"File, Section");
     core::file_lock_dedupe_sort(entries, 1);
     CHECK(entries.size() == 1);
+
+    // Multi-path list join/split (trim, normalize, dedupe case-insensitively).
+    CHECK(core::file_lock_join_paths({ L"C:\\a.txt", L"D:\\b c.txt" }) == L"C:\\a.txt\r\nD:\\b c.txt");
+    CHECK(core::file_lock_join_paths({ L"", L"C:/a.txt" }) == L"C:\\a.txt");
+    const std::vector<std::wstring> split = core::file_lock_split_paths(
+        L" C:\\a.txt \r\n\r\nD:/b c.txt\nc:\\A.TXT\r\n");
+    CHECK(split.size() == 2 && split[0] == L"C:\\a.txt" && split[1] == L"D:\\b c.txt");
+    CHECK(core::file_lock_split_paths(L"\r\n  \n").empty());
+
+    // Combined single/multi status wording.
+    CHECK(core::file_lock_unlocker_status(0, 1, false, false) == L"No processes are locking this path.");
+    CHECK(core::file_lock_unlocker_status(0, 1, false, true) ==
+          L"No processes are locking this path. Run as administrator to see more handles.");
+    CHECK(core::file_lock_unlocker_status(0, 2, false, false) == L"No processes are locking these paths.");
+    CHECK(core::file_lock_unlocker_status(1, 1, false, false) == L"1 process is locking this path.");
+    CHECK(core::file_lock_unlocker_status(4, 1, false, false) == L"4 processes are locking this path.");
+    CHECK(core::file_lock_unlocker_status(3, 2, false, false) == L"3 processes are locking 2 paths.");
+    CHECK(core::file_lock_unlocker_status(1, 2, true, true) ==
+          L"1 process is locking 2 paths. Results limited. Run as administrator to see more.");
 }
 
 static core::Rule make_rule(uint64_t id, const wchar_t* match)

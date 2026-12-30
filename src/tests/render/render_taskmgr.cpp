@@ -101,10 +101,20 @@ void clipboard_set_text(const std::wstring& text);
 #define taskmgr_replace_query fake_taskmgr_replace_query
 #define taskmgr_replace_enable fake_taskmgr_replace_enable
 #define taskmgr_replace_disable fake_taskmgr_replace_disable
+#define task_autostart_is_enabled fake_task_autostart_is_enabled
+#define task_autostart_set_enabled fake_task_autostart_set_enabled
+#define shortcuts_query fake_shortcuts_query
+#define shortcuts_set_desktop fake_shortcuts_set_desktop
+#define shortcuts_set_start_menu fake_shortcuts_set_start_menu
+#define shell_integration_query fake_shell_integration_query
+#define shell_integration_set_enabled fake_shell_integration_set_enabled
+#define open_external_url fake_open_external_url
 #define icon_store_start fake_icon_store_start
 #define icon_store_stop fake_icon_store_stop
 #define icon_lookup fake_icon_lookup
 #define icon_get fake_icon_get
+#define shell_action_delete fake_shell_action_delete
+#define shell_action_kill fake_shell_action_kill
 
 #define private public
 #define protected public
@@ -121,6 +131,7 @@ void clipboard_set_text(const std::wstring& text);
 #include "../../ui/rules_view.cpp"
 #include "../../ui/finder_view.cpp"
 #include "../../ui/quick_panel.cpp"
+#include "../../ui/unlocker_window.cpp"
 #undef protected
 #undef private
 
@@ -161,10 +172,20 @@ void clipboard_set_text(const std::wstring& text);
 #undef taskmgr_replace_query
 #undef taskmgr_replace_enable
 #undef taskmgr_replace_disable
+#undef task_autostart_is_enabled
+#undef task_autostart_set_enabled
+#undef shortcuts_query
+#undef shortcuts_set_desktop
+#undef shortcuts_set_start_menu
+#undef shell_integration_query
+#undef shell_integration_set_enabled
+#undef open_external_url
 #undef icon_store_start
 #undef icon_store_stop
 #undef icon_lookup
 #undef icon_get
+#undef shell_action_delete
+#undef shell_action_kill
 
 // Include the platform/core headers again under their real names (their
 // include guards were set above with the fakes; declarations unchanged).
@@ -221,6 +242,18 @@ struct HarnessFakes {
     TaskMgrReplaceInfo taskmgr_replace;
     int taskmgr_replace_enable_calls = 0;
     int taskmgr_replace_disable_calls = 0;
+    bool autostart_enabled = false;
+    int autostart_set_calls = 0;
+    bool autostart_ok = true;
+    bool desktop_shortcut_enabled = false;
+    bool start_menu_shortcut_enabled = false;
+    int desktop_shortcut_set_calls = 0;
+    int start_menu_shortcut_set_calls = 0;
+    bool shortcuts_ok = true;
+    bool shell_integration_enabled = false;
+    int shell_integration_set_calls = 0;
+    bool shell_integration_ok = true;
+    std::vector<std::wstring> opened_urls;
     // in-app update fakes
     std::wstring update_latest_version;
     bool update_available = false;
@@ -231,6 +264,7 @@ struct HarnessFakes {
     // locked files finder fakes
     FileLockScanResult file_scan_result;
     std::vector<FileLockScanResult> file_scan_queue; // optional per-scan scripted results
+    std::unordered_map<std::wstring, FileLockScanResult> file_scan_by_path; // keyed by normalized path
     std::vector<std::wstring> file_scan_paths;       // every scanned path, in call order
     bool file_scan_cancelled = false;
     int file_scan_calls = 0;
@@ -243,6 +277,20 @@ struct HarnessFakes {
     int finder_pick_calls = 0;
     int finder_file_pick_calls = 0;
     int finder_folder_pick_calls = 0;
+    // Unlocker file-op fakes (never touch the real filesystem).
+    int file_op_delete_calls = 0;
+    int file_op_rename_calls = 0;
+    int file_op_move_calls = 0;
+    int pick_folder_calls = 0;
+    bool file_op_ok = true;
+    std::wstring pick_folder_result;
+    std::vector<std::wstring> file_op_log;
+    // Direct shell action fakes (no real process/file changes in harness).
+    int shell_action_delete_calls = 0;
+    int shell_action_kill_calls = 0;
+    bool shell_action_ok = true;
+    std::wstring shell_action_error;
+    std::vector<std::vector<std::wstring>> shell_action_arg_lists;
 };
 HarnessFakes g_fx;
 
@@ -403,10 +451,16 @@ FileLockScanResult harness_file_lock_scan(const std::wstring& path)
         return r;
     }
     FileLockScanResult r;
-    if (!g_fx.file_scan_queue.empty()) {
+    bool found = false;
+    const auto by_path = g_fx.file_scan_by_path.find(core::file_lock_normalize_path(path));
+    if (by_path != g_fx.file_scan_by_path.end()) {
+        r = by_path->second;
+        found = true;
+    }
+    if (!found && !g_fx.file_scan_queue.empty()) {
         r = g_fx.file_scan_queue.front();
         g_fx.file_scan_queue.erase(g_fx.file_scan_queue.begin());
-    } else {
+    } else if (!found) {
         r = g_fx.file_scan_result;
     }
     if (r.display_path.empty())
@@ -440,6 +494,80 @@ ActionResult harness_file_lock_close(uint32_t pid, uint64_t handle_value, const 
         res.message = L"Could not close the handle: Access is denied";
     }
     return res;
+}
+
+// Unlocker file-operation fakes (harness never touches the real filesystem).
+ActionResult harness_file_op_delete(const std::wstring& path)
+{
+    ++g_fx.file_op_delete_calls;
+    g_fx.file_op_log.push_back(L"delete:" + path);
+    g_fx.action_log.push_back(L"file_delete:" + path);
+    if (!g_fx.file_op_ok) {
+        ActionResult r;
+        r.ok = false;
+        r.message = L"The file operation failed: Access is denied";
+        return r;
+    }
+    return ActionResult{ true, L"Moved to the Recycle Bin." };
+}
+
+ActionResult harness_file_op_rename(const std::wstring& path, const std::wstring& new_name)
+{
+    ++g_fx.file_op_rename_calls;
+    g_fx.file_op_log.push_back(L"rename:" + path + L"->" + new_name);
+    g_fx.action_log.push_back(L"file_rename:" + path + L"->" + new_name);
+    if (!g_fx.file_op_ok) {
+        ActionResult r;
+        r.ok = false;
+        r.message = L"The file operation failed: Access is denied";
+        return r;
+    }
+    return ActionResult{ true, L"Renamed the item." };
+}
+
+ActionResult harness_file_op_move(const std::wstring& path, const std::wstring& dest_dir)
+{
+    ++g_fx.file_op_move_calls;
+    g_fx.file_op_log.push_back(L"move:" + path + L"->" + dest_dir);
+    g_fx.action_log.push_back(L"file_move:" + path + L"->" + dest_dir);
+    if (!g_fx.file_op_ok) {
+        ActionResult r;
+        r.ok = false;
+        r.message = L"The file operation failed: Access is denied";
+        return r;
+    }
+    return ActionResult{ true, L"Moved the item." };
+}
+
+std::wstring harness_pick_folder()
+{
+    ++g_fx.pick_folder_calls;
+    return g_fx.pick_folder_result;
+}
+
+static ActionResult fake_shell_action(const wchar_t* label, const std::vector<std::wstring>& paths)
+{
+    g_fx.shell_action_arg_lists.push_back(paths);
+    for (const std::wstring& p : paths)
+        g_fx.action_log.push_back(std::wstring(label) + L":" + p);
+    ActionResult r;
+    r.ok = g_fx.shell_action_ok;
+    if (!r.ok)
+        r.message = g_fx.shell_action_error.empty() ? std::wstring(L"fake shell action failed")
+                                                    : g_fx.shell_action_error;
+    return r;
+}
+
+ActionResult fake_shell_action_delete(const std::vector<std::wstring>& paths)
+{
+    ++g_fx.shell_action_delete_calls;
+    return fake_shell_action(L"shell_delete", paths);
+}
+
+ActionResult fake_shell_action_kill(const std::vector<std::wstring>& paths)
+{
+    ++g_fx.shell_action_kill_calls;
+    return fake_shell_action(L"shell_kill", paths);
 }
 
 // process icon fakes: deterministic synthetic app tiles (never touch real exes
@@ -649,6 +777,88 @@ ActionResult fake_taskmgr_replace_disable(const std::wstring& our_exe)
     r.ok = true;
     r.message = L"Task Manager still opens Windows Task Manager.";
     return r;
+}
+
+bool fake_task_autostart_is_enabled()
+{
+    return g_fx.autostart_enabled;
+}
+
+bool fake_task_autostart_set_enabled(bool enable, const std::wstring& exe_path, std::wstring& error)
+{
+    (void)exe_path;
+    ++g_fx.autostart_set_calls;
+    if (!g_fx.autostart_ok) {
+        error = L"Startup task could not be updated.";
+        return false;
+    }
+    g_fx.autostart_enabled = enable;
+    error.clear();
+    return true;
+}
+
+ShortcutState fake_shortcuts_query()
+{
+    ShortcutState st;
+    st.desktop = g_fx.desktop_shortcut_enabled;
+    st.start_menu = g_fx.start_menu_shortcut_enabled;
+    return st;
+}
+
+bool fake_shortcuts_set_desktop(bool enabled, const std::wstring& exe_path, std::wstring& error)
+{
+    (void)exe_path;
+    ++g_fx.desktop_shortcut_set_calls;
+    if (!g_fx.shortcuts_ok) {
+        error = L"Desktop shortcut could not be updated.";
+        return false;
+    }
+    g_fx.desktop_shortcut_enabled = enabled;
+    error.clear();
+    return true;
+}
+
+bool fake_shortcuts_set_start_menu(bool enabled, const std::wstring& exe_path, std::wstring& error)
+{
+    (void)exe_path;
+    ++g_fx.start_menu_shortcut_set_calls;
+    if (!g_fx.shortcuts_ok) {
+        error = L"Start Menu shortcut could not be updated.";
+        return false;
+    }
+    g_fx.start_menu_shortcut_enabled = enabled;
+    error.clear();
+    return true;
+}
+
+ShellIntegrationState fake_shell_integration_query(const std::wstring& exe_path)
+{
+    (void)exe_path;
+    ShellIntegrationState st;
+    st.enabled = g_fx.shell_integration_enabled;
+    st.detail = st.enabled ? L"Enabled." : L"Explorer integration is off.";
+    return st;
+}
+
+bool fake_shell_integration_set_enabled(bool enable, const std::wstring& exe_path,
+                                         std::wstring& error)
+{
+    (void)exe_path;
+    ++g_fx.shell_integration_set_calls;
+    if (!g_fx.shell_integration_ok) {
+        error = L"Explorer integration could not be updated.";
+        return false;
+    }
+    g_fx.shell_integration_enabled = enable;
+    error.clear();
+    return true;
+}
+
+bool fake_open_external_url(const std::wstring& url, std::wstring& error)
+{
+    g_fx.opened_urls.push_back(url);
+    error.clear();
+    return true;
 }
 
 // ------------------------------------------------------------- fake data
@@ -1235,6 +1445,8 @@ const struct {
     { L"finder", MainWindow::PageFinder },
     { L"finder-results", MainWindow::PageFinder },
     { L"finder-multi", MainWindow::PageFinder },
+    { L"unlocker", -1 },       // compact Unlocker window (drawn standalone)
+    { L"unlocker-empty", -1 }, // Unlocker empty state (no locking processes)
 };
 const int kScreenCount = static_cast<int>(sizeof(kScreens) / sizeof(kScreens[0]));
 
@@ -1463,6 +1675,75 @@ void apply_main_case(RenderWindow& ctx, const wchar_t* screen)
     w.mouse_ = POINT{ -100000, -100000 };
 }
 
+// ------------------------------------------------------- unlocker fixtures
+
+UnlockerLayout unlocker_render_layout(int dpi)
+{
+    return unlocker_layout(dpi, MulDiv(kUnlockerWidthLogical, dpi, 96), MulDiv(kUnlockerHeightLogical, dpi, 96));
+}
+
+UnlockerViewState make_fake_unlocker_state(bool empty)
+{
+    UnlockerViewState st;
+    st.path = L"C:\\Users\\Tester\\Documents\\Quarterly Reports\\Final Budget 2026 - Approved Copy.xlsx";
+    if (!empty) {
+        st.entries.push_back(fake_lock_entry(
+            5200, L"Spotify.exe", L"Spotify", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe", L"File", 0x1A4, true, L""));
+        st.entries.push_back(fake_lock_entry(
+            4100, L"msedge.exe", L"Microsoft Edge", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"File", 0, false,
+            L"Close handle is only available for handles found by the deep handle scan; end the task instead."));
+        st.entries.push_back(fake_lock_entry(
+            6100, L"Discord.exe", L"Discord", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe", L"Section", 0x2B0, true, L""));
+        st.entries.push_back(fake_lock_entry(
+            7804, L"EXCEL.EXE", L"Microsoft Excel", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Program Files\\Microsoft Office\\root\\Office16\\EXCEL.EXE", L"File", 0x3C8, true, L""));
+        st.entries.push_back(fake_lock_entry(
+            9102, L"WINWORD.EXE", L"Microsoft Word", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE", L"File", 0, false,
+            L"Close handle is not supported for this handle type."));
+        st.entries.push_back(fake_lock_entry(
+            14400, L"OneDrive.exe", L"Microsoft OneDrive", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe", L"File", 0x7A0, true, L""));
+        st.entries.push_back(fake_lock_entry(
+            4, L"System", L"System", L"NT AUTHORITY\\SYSTEM", L"", L"File", 0, false, L"Protected system process"));
+        st.entries.push_back(fake_lock_entry(
+            22116, L"explorer.exe", L"Windows Explorer", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Windows\\explorer.exe", L"File", 0x90, true, L""));
+        st.entries.push_back(fake_lock_entry(
+            26480, L"SearchIndexer.exe", L"Windows Search Indexer", L"NT AUTHORITY\\SYSTEM",
+            L"C:\\Windows\\System32\\SearchIndexer.exe", L"File", 0, false, L"Requires SYSTEM access."));
+        st.entries.push_back(fake_lock_entry(
+            31204, L"Teams.exe", L"Microsoft Teams", L"DESKTOP-LIGHT\\Alex",
+            L"C:\\Users\\Tester\\AppData\\Local\\Microsoft\\Teams\\current\\Teams.exe", L"Section", 0x4D2, true,
+            L""));
+        st.selected = 0;
+        st.action = UnlockerAction::Delete;
+        st.status = L"10 processes are locking this path.";
+    } else {
+        st.status = L"No processes are locking this path.";
+    }
+    unlocker_compute_flags(st);
+    return st;
+}
+
+void render_unlocker_case(RenderWindow& ctx, HDC dc, int dpi, bool empty)
+{
+    const UnlockerLayout layout = unlocker_render_layout(dpi);
+    UnlockerViewState state = make_fake_unlocker_state(empty);
+    Canvas c;
+    if (!c.begin(dc, layout.width, layout.height, ctx.w.theme_.bg, dpi, 0, 0))
+        return;
+    HICON icon = create_themed_app_icon(ctx.w.theme_, MulDiv(28, dpi, 96));
+    unlocker_paint(c, ctx.w.theme_, ctx.w.fonts_, icon, dpi, state, layout, UHit_None,
+                   empty ? -1 : state.selected);
+    if (icon)
+        DestroyIcon(icon);
+    c.end(0, 0);
+}
+
 // Fake live data for the tray quick panel (windowless render + hit-test flow).
 QuickPanelData make_fake_quick_data(const MainWindow& w)
 {
@@ -1675,7 +1956,8 @@ int run_one(const std::wstring& out_dir, const wchar_t* screen, int dark, int dp
     init_window(ctx, dark != 0, dpi);
     const int screen_page = page_for_screen(screen);
     const bool quick_screen = wcscmp(screen, L"quick") == 0;
-    if (screen_page < 0 && !quick_screen) {
+    const bool unlocker_screen = wcscmp(screen, L"unlocker") == 0 || wcscmp(screen, L"unlocker-empty") == 0;
+    if (screen_page < 0 && !quick_screen && !unlocker_screen) {
         std::printf("RENDER_FAIL unknown screen %ls\n", screen);
         std::printf("RENDER_DONE written=0 failures=1\n");
         text_shutdown();
@@ -1697,6 +1979,11 @@ int run_one(const std::wstring& out_dir, const wchar_t* screen, int dark, int dp
         out_w = ql.width;
         out_h = ql.height;
     }
+    if (unlocker_screen) {
+        const UnlockerLayout ul = unlocker_render_layout(dpi);
+        out_w = ul.width;
+        out_h = ul.height;
+    }
     if (!d.create(out_w, out_h, ctx.w.theme_.bg)) {
         std::printf("RENDER_FAIL dib\n");
         std::printf("RENDER_DONE written=0 failures=1\n");
@@ -1705,9 +1992,11 @@ int run_one(const std::wstring& out_dir, const wchar_t* screen, int dark, int dp
     }
     if (quick_screen)
         render_quick_case(ctx, d.mem, dpi, 0, false);
+    else if (unlocker_screen)
+        render_unlocker_case(ctx, d.mem, dpi, wcscmp(screen, L"unlocker-empty") == 0);
     else
         ctx.w.on_paint(d.mem);
-    if (!quick_screen && !check_page_title(ctx.w, d)) {
+    if (!quick_screen && !unlocker_screen && !check_page_title(ctx.w, d)) {
         std::printf("RENDER_FAIL page title missing %ls\n", screen);
         d.destroy();
         std::printf("RENDER_DONE written=0 failures=1\n");
@@ -2995,7 +3284,46 @@ void ux_flow_pages(UxCtx& ux)
                      " rem=" + std::to_string(g_fx.tray_remove_calls - rem0));
     }
     {
-        // Scroll to the bottom: Updates must sit above About and below ProBalance/Behavior.
+        // Integration card: Desktop/Start Menu shortcut toggles + Explorer shell toggle.
+        w.on_mouse_wheel(-WHEEL_DELTA * 7, center_of(w.settings_view_.area));
+        const bool scrolled = w.settings_view_.scroll > 0;
+        ux_check(ux, flow, "settings-integration-visible", scrolled,
+                 "scroll=" + std::to_string(w.settings_view_.scroll));
+        const SettingsViewState& st = w.settings_view_;
+        bool geo_ok = true;
+        for (int i = 0; i < 3; ++i) {
+            const RECT& b = st.toggle_boxes_integration[i];
+            const RECT& r = st.toggle_rows_integration[i];
+            geo_ok = geo_ok && b.right > b.left && b.bottom > b.top &&
+                     b.right - b.left == w.s(kToggleSwitchW) &&
+                     b.bottom - b.top == w.s(kToggleSwitchH) && b.right == r.right &&
+                     b.left > r.left && b.top >= r.top && b.bottom <= r.bottom;
+        }
+        const int d0 = g_fx.desktop_shortcut_set_calls;
+        const int m0 = g_fx.start_menu_shortcut_set_calls;
+        const int s0 = g_fx.shell_integration_set_calls;
+        ux_click(w, st.toggle_rows_integration[0]);
+        const bool desktop_ok = g_fx.desktop_shortcut_set_calls == d0 + 1 &&
+                                g_fx.desktop_shortcut_enabled &&
+                                w.settings_view_.desktop_shortcut_enabled &&
+                                w.status_ == L"Desktop shortcut created.";
+        ux_click(w, st.toggle_rows_integration[1]);
+        const bool menu_ok = g_fx.start_menu_shortcut_set_calls == m0 + 1 &&
+                             g_fx.start_menu_shortcut_enabled &&
+                             w.settings_view_.start_menu_shortcut_enabled &&
+                             w.status_ == L"Start Menu shortcut created.";
+        ux_click(w, st.toggle_rows_integration[2]);
+        const bool shell_ok = g_fx.shell_integration_set_calls == s0 + 1 &&
+                              g_fx.shell_integration_enabled &&
+                              w.settings_view_.shell_integration_enabled &&
+                              w.status_.find(L"Explorer integration enabled") != std::wstring::npos;
+        ux_check(ux, flow, "settings-integration-toggles",
+                 geo_ok && desktop_ok && menu_ok && shell_ok,
+                 "geo=" + std::to_string((int)geo_ok) + " desktop=" + std::to_string((int)desktop_ok) +
+                     " menu=" + std::to_string((int)menu_ok) + " shell=" + std::to_string((int)shell_ok));
+    }
+    {
+        // Scroll to the bottom: Updates must sit above About and below the other cards.
         w.on_mouse_wheel(-WHEEL_DELTA * 20, center_of(w.settings_view_.area));
         ux_check(ux, flow, "settings-scrolled-bottom",
                  w.page_ == MainWindow::PageSettings && w.settings_view_.scroll > 0,
@@ -3003,15 +3331,26 @@ void ux_flow_pages(UxCtx& ux)
         const SettingsViewState& st = w.settings_view_;
         const bool order_ok = st.btn_update.right > st.btn_update.left &&
                               rect_contains(st.area, center_of(st.btn_update)) &&
-                              st.pb_thr_val.right > st.pb_thr_val.left &&
-                              st.btn_update.top > st.pb_thr_val.top &&
-                              st.toggle_rows[2].right > st.toggle_rows[2].left &&
-                              st.pb_thr_val.top > st.toggle_rows[2].top &&
-                              st.btn_update.bottom < st.area.bottom - w.s(100);
+                              st.btn_about.right > st.btn_about.left &&
+                              st.btn_update.top > w.lt_.page_area.top &&
+                              st.btn_update.bottom < st.btn_about.top &&
+                              st.btn_about.bottom < st.area.bottom;
         ux_check(ux, flow, "settings-updates-before-about", order_ok,
-                 "update_top=" + std::to_string(st.btn_update.top) + " pb_top=" +
-                     std::to_string(st.pb_thr_val.top) + " behavior_top=" + std::to_string(st.toggle_rows[2].top) +
-                     " area_bottom=" + std::to_string(st.area.bottom));
+                 "update_top=" + std::to_string(st.btn_update.top) + " about_top=" +
+                     std::to_string(st.btn_about.top) + " area_bottom=" +
+                     std::to_string(st.area.bottom));
+    }
+    {
+        const SettingsViewState& st = w.settings_view_;
+        const size_t before = g_fx.opened_urls.size();
+        ux_click(w, st.btn_about);
+        const bool ok = st.btn_about.bottom - st.btn_about.top == w.s(32) &&
+                        g_fx.opened_urls.size() == before + 1 &&
+                        g_fx.opened_urls.back() == L"https://github.com/LightSuite/LightTaskMgr";
+        ux_check(ux, flow, "settings-about-button", ok,
+                 "url=" + (g_fx.opened_urls.empty() ? std::string("(none)")
+                                                    : std::string(g_fx.opened_urls.back().begin(),
+                                                                  g_fx.opened_urls.back().end())));
     }
     {
         // Updates card (second-to-last, immediately above About): check -> available -> download & install.
@@ -4087,6 +4426,371 @@ void ux_flow_features(UxCtx& ux)
     }
 }
 
+void ux_flow_unlocker(UxCtx& ux)
+{
+    const std::string flow = "unlocker";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+    const int dpi = 96;
+    const UnlockerLayout l = unlocker_layout(dpi, kUnlockerWidthLogical, kUnlockerHeightLogical);
+    const std::wstring path = L"C:\\Users\\Tester\\Documents\\Quarterly Reports\\Final Budget 2026 - Approved Copy.xlsx";
+
+    auto entry_spotify = [&]() {
+        return fake_lock_entry(5200, L"Spotify.exe", L"Spotify", L"DESKTOP-LIGHT\\Alex",
+                               L"C:\\Users\\Tester\\AppData\\Roaming\\Spotify\\Spotify.exe", L"File", 0x1A4, true, L"");
+    };
+    auto entry_edge = [&]() {
+        return fake_lock_entry(4100, L"msedge.exe", L"Microsoft Edge", L"DESKTOP-LIGHT\\Alex",
+                               L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", L"File", 0, false,
+                               L"Close handle is only available for handles found by the deep handle scan; end the task instead.");
+    };
+    auto entry_discord = [&]() {
+        return fake_lock_entry(6100, L"Discord.exe", L"Discord", L"DESKTOP-LIGHT\\Alex",
+                               L"C:\\Users\\Tester\\AppData\\Local\\Discord\\app-1.0.9\\Discord.exe", L"Section", 0x2B0,
+                               true, L"");
+    };
+    auto entry_system = [&]() {
+        return fake_lock_entry(4, L"System", L"System", L"NT AUTHORITY\\SYSTEM", L"", L"File", 0x99, true, L"");
+    };
+    auto make_scan = [&](const std::vector<core::FileLockEntry>& entries) {
+        g_fx.file_scan_result = FileLockScanResult{};
+        g_fx.file_scan_result.ok = true;
+        g_fx.file_scan_result.display_path = path;
+        g_fx.file_scan_result.entries = entries;
+        FileLockScanResult copy = g_fx.file_scan_result;
+        return copy;
+    };
+
+    // 1) Scan shows rows; layout rects/buttons/hit-test; capability flags.
+    {
+        g_fx.file_scan_calls = 0;
+        make_scan({ entry_spotify(), entry_edge(), entry_discord(), entry_system() });
+        UnlockerSession s;
+        s.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s.reset_for_scan(path);
+        s.apply_scan(harness_file_lock_scan(s.view.path));
+        bool layout_ok = l.width == 760 && l.height == 460 && l.card.top < l.footer.top &&
+                         l.card.top > l.status.bottom && l.dropdown.right < l.btn_end.left &&
+                         l.btn_end.right < l.btn_unlock.left && l.btn_unlock.right < l.btn_unlock_all.left &&
+                         l.btn_unlock_all.right < l.btn_apply.left && l.btn_apply.right == l.footer.right &&
+                         l.btn_apply.left >= l.footer.left && l.col_rects[0].left < l.col_rects[1].left &&
+                         l.col_rects[1].left < l.col_rects[2].left && l.col_rects[2].left < l.col_rects[3].left &&
+                         l.col_rects[3].left < l.col_rects[4].left && l.col_rects[4].right <= l.track.left &&
+                         l.row_h == 32;
+        const int row_pt_y = static_cast<int>(l.list_area.top) + 5;
+        const int row_x = l.col_rects[0].left + 4;
+        layout_ok = layout_ok &&
+                    unlocker_hit(l, center_of(l.dropdown), 0, 4) == UHit_Dropdown &&
+                    unlocker_hit(l, center_of(l.btn_end), 0, 4) == UHit_EndProcess &&
+                    unlocker_hit(l, center_of(l.btn_unlock), 0, 4) == UHit_Unlock &&
+                    unlocker_hit(l, center_of(l.btn_unlock_all), 0, 4) == UHit_UnlockAll &&
+                    unlocker_hit(l, center_of(l.btn_apply), 0, 4) == UHit_Apply &&
+                    unlocker_hit(l, center_of(l.track), 0, 4) == UHit_Track &&
+                    unlocker_hit(l, POINT{ row_x, row_pt_y }, 0, 4) == UHit_RowBase + 0 &&
+                    unlocker_hit(l, POINT{ row_x, row_pt_y + l.row_h }, 0, 4) == UHit_RowBase + 1 &&
+                    unlocker_hit(l, POINT{ 2, 2 }, 0, 4) == UHit_None;
+        bool state_ok = s.view.entries.size() == 4 && s.view.selected == 0 && s.view.can_end &&
+                        s.view.can_unlock && s.view.can_unlock_all && !s.view.can_apply &&
+                        s.view.status.find(L"4 processes") != std::wstring::npos && s.view.error.empty() &&
+                        g_fx.file_scan_calls == 1 && s.view.path == path;
+        s.select_row(1);
+        const bool edge_ok = !s.view.can_unlock && s.view.can_end;
+        s.select_row(3); // System (PID 4): protected
+        const bool system_ok = !s.view.can_end && !s.view.can_unlock;
+        const bool protected_sel_ok = system_ok && s.view.can_unlock_all;
+        s.select_row(0);
+        ux_check(ux, flow, "unlocker-scan-layout",
+                 layout_ok && state_ok && edge_ok && system_ok && protected_sel_ok,
+                 "rows=" + std::to_string(s.view.entries.size()) + " cols=" +
+                     std::to_string(l.col_rects[4].right - l.col_rects[0].left) + " layout=" +
+                     std::to_string((int)layout_ok) + " state=" + std::to_string((int)state_ok) +
+                     " edge=" + std::to_string((int)edge_ok) + " sys=" + std::to_string((int)system_ok));
+    }
+
+    // 2) Select + Unlock closes one handle through confirm; cancel / hints guard.
+    {
+        make_scan({ entry_spotify(), entry_edge(), entry_discord(), entry_system() });
+        UnlockerSession s;
+        s.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s.reset_for_scan(path);
+        s.apply_scan(harness_file_lock_scan(path));
+        g_fx.dialogs.clear();
+        g_fx.dialog_answers.clear();
+        g_fx.file_close_calls = 0;
+        s.select_row(0);
+        g_fx.dialog_answers.push_back(1); // Cancel
+        const bool cancel_ok = !s.unlock_selected(nullptr, w.theme_, dpi) && g_fx.file_close_calls == 0;
+        g_fx.dialog_answers.push_back(0); // Unlock
+        const bool unlocked = s.unlock_selected(nullptr, w.theme_, dpi);
+        const bool close_ok = unlocked && g_fx.file_close_calls == 1 && !s.view.entries[0].can_close &&
+                              s.view.status.find(L"Closed handle") != std::wstring::npos && s.view.error.empty() &&
+                              !g_fx.dialogs.empty() && g_fx.dialogs.back().title == L"Unlock";
+        s.select_row(1); // non-closable Edge
+        const size_t dialogs_before = g_fx.dialogs.size();
+        const int closes_before = g_fx.file_close_calls;
+        const bool hint_ret = s.unlock_selected(nullptr, w.theme_, dpi);
+        const bool hint_ok = !hint_ret && g_fx.dialogs.size() == dialogs_before &&
+                             g_fx.file_close_calls == closes_before &&
+                             s.view.status.find(L"Close handle is only available") != std::wstring::npos;
+        s.select_row(3); // protected System
+        const bool prot_ret = s.unlock_selected(nullptr, w.theme_, dpi);
+        const bool prot_ok = !prot_ret && g_fx.file_close_calls == closes_before &&
+                             s.view.status.find(L"Protected") != std::wstring::npos;
+        // Unlock all closes remaining closable handles (Discord only; System skipped).
+        s.select_row(0);
+        g_fx.dialog_answers.push_back(0);
+        const bool all_ok = s.unlock_all(nullptr, w.theme_, dpi) && g_fx.file_close_calls == closes_before + 1 &&
+                            s.view.entries[2].handle_value == 0 && s.view.error.empty();
+        ux_check(ux, flow, "unlocker-unlock-confirm",
+                 cancel_ok && close_ok && hint_ok && prot_ok && all_ok,
+                 "closes=" + std::to_string(g_fx.file_close_calls) + " close=" + std::to_string((int)close_ok) +
+                     " hint=" + std::to_string((int)hint_ok) + " prot=" + std::to_string((int)prot_ok) +
+                     " all=" + std::to_string((int)all_ok));
+    }
+
+    // 3) Apply Delete (with locks / no locks / failure+rescan) + Rename + Move.
+    {
+        make_scan({ entry_spotify(), entry_edge(), entry_discord(), entry_system() });
+        UnlockerSession s;
+        s.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s.reset_for_scan(path);
+        s.apply_scan(harness_file_lock_scan(path));
+        s.set_action(UnlockerAction::Delete);
+        const bool armed_ok = s.view.can_apply && unlocker_apply_label(s.view.action) == L"Delete" &&
+                              unlocker_action_label(s.view.action) == L"Delete";
+        g_fx.file_op_delete_calls = g_fx.file_op_rename_calls = g_fx.file_op_move_calls = 0;
+        g_fx.file_close_calls = 0;
+        g_fx.dialogs.clear();
+        g_fx.dialog_answers.clear();
+        g_fx.dialog_answers.push_back(0);
+        const bool del_ok = s.apply_action(nullptr, w.theme_, w.fonts_, dpi);
+        const bool del_checks =
+            del_ok && s.done && s.view.error.empty() && s.view.locked == false &&
+            g_fx.file_close_calls == 2 && g_fx.file_op_delete_calls == 1 &&
+            !g_fx.file_op_log.empty() && g_fx.file_op_log.back() == L"delete:" + path &&
+            !g_fx.dialogs.empty() && g_fx.dialogs.back().message.find(L"Recycle Bin") != std::wstring::npos &&
+            g_fx.dialogs.back().message.find(L"locking handles will be released first") != std::wstring::npos;
+
+        // No locks: Delete still confirms then calls the file op directly.
+        make_scan({});
+        UnlockerSession s_empty;
+        s_empty.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s_empty.reset_for_scan(path);
+        s_empty.apply_scan(harness_file_lock_scan(path));
+        s_empty.set_action(UnlockerAction::Delete);
+        g_fx.dialog_answers.push_back(0);
+        const int closes_before = g_fx.file_close_calls;
+        const bool empty_del = s_empty.apply_action(nullptr, w.theme_, w.fonts_, dpi) && s_empty.done &&
+                               g_fx.file_op_delete_calls == 2 && g_fx.file_close_calls == closes_before;
+
+        // Failure: error status + rescan callback, window stays open/unlocked.
+        make_scan({ entry_spotify() });
+        UnlockerSession s_fail;
+        s_fail.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s_fail.reset_for_scan(path);
+        s_fail.apply_scan(harness_file_lock_scan(path));
+        s_fail.set_action(UnlockerAction::Delete);
+        int rescans = 0;
+        s_fail.on_rescan = [&]() { ++rescans; };
+        g_fx.file_op_ok = false;
+        g_fx.dialog_answers.push_back(0);
+        const bool fail_ret = s_fail.apply_action(nullptr, w.theme_, w.fonts_, dpi);
+        g_fx.file_op_ok = true;
+        const bool fail_ok = !fail_ret && !s_fail.done && !s_fail.view.locked &&
+                             s_fail.view.error.find(L"Access is denied") != std::wstring::npos && rescans == 1;
+
+        // Rename via prompt + IFileOperation fake.
+        make_scan({});
+        UnlockerSession s_ren;
+        s_ren.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s_ren.reset_for_scan(path);
+        s_ren.apply_scan(harness_file_lock_scan(path));
+        s_ren.set_action(UnlockerAction::Rename);
+        g_fx.prompt_answers.push_back(FakePromptAnswer{ true, L"Renamed Budget.xlsx" });
+        const bool ren_ok = s_ren.apply_action(nullptr, w.theme_, w.fonts_, dpi) && s_ren.done &&
+                            g_fx.file_op_rename_calls == 1 && !g_fx.file_op_log.empty() &&
+                            g_fx.file_op_log.back() == L"rename:" + path + L"->Renamed Budget.xlsx";
+
+        // Move via folder picker fake + IFileOperation fake.
+        make_scan({});
+        UnlockerSession s_mov;
+        s_mov.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s_mov.reset_for_scan(path);
+        s_mov.apply_scan(harness_file_lock_scan(path));
+        s_mov.set_action(UnlockerAction::Move);
+        g_fx.pick_folder_result = L"D:\\Archive";
+        const bool mov_ok = s_mov.apply_action(nullptr, w.theme_, w.fonts_, dpi) && s_mov.done &&
+                            g_fx.pick_folder_calls == 1 && g_fx.file_op_move_calls == 1 &&
+                            !g_fx.file_op_log.empty() &&
+                            g_fx.file_op_log.back() == L"move:" + path + L"->D:\\Archive";
+        ux_check(ux, flow, "unlocker-apply-fileops",
+                 armed_ok && del_checks && empty_del && fail_ok && ren_ok && mov_ok,
+                 "delete=" + std::to_string((int)del_checks) + " empty=" + std::to_string((int)empty_del) +
+                     " fail=" + std::to_string((int)fail_ok) + " rename=" + std::to_string((int)ren_ok) +
+                     " move=" + std::to_string((int)mov_ok) + " closes=" + std::to_string(g_fx.file_close_calls));
+    }
+
+    // 4) Kill action confirms, skips protected PIDs, dedupes; locked handoff.
+    {
+        make_scan({ entry_system(), entry_spotify(), entry_spotify(), entry_discord() });
+        UnlockerSession s;
+        s.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s.reset_for_scan(path);
+        s.apply_scan(harness_file_lock_scan(path));
+        s.action_arg = L"kill";
+        g_fx.action_log.clear();
+        g_fx.dialogs.clear();
+        g_fx.dialog_answers.clear();
+        g_fx.dialog_answers.push_back(1); // Cancel: no kills
+        s.run_auto_after_scan(nullptr, w.theme_, w.fonts_, dpi);
+        const bool cancel_ok = g_fx.action_log.empty() && !s.done;
+        g_fx.dialog_answers.push_back(0);
+        s.run_auto_after_scan(nullptr, w.theme_, w.fonts_, dpi);
+        auto has_log = [&](const std::wstring& want) {
+            return std::find(g_fx.action_log.begin(), g_fx.action_log.end(), want) != g_fx.action_log.end();
+        };
+        int terminate_count = 0;
+        for (const std::wstring& line : g_fx.action_log) {
+            if (line.rfind(L"terminate:", 0) == 0)
+                ++terminate_count;
+        }
+        const bool kill_ok = cancel_ok && s.done && terminate_count == 2 && has_log(L"terminate:5200") &&
+                             has_log(L"terminate:6100") && !has_log(L"terminate:4") &&
+                             !g_fx.dialogs.empty() && g_fx.dialogs.back().title == L"End locking processes" &&
+                             s.view.status.find(L"Ended 2 locking processes") != std::wstring::npos;
+
+        // Pending locked request opens Locked files prefilled + scanned.
+        const std::wstring locked_path = L"C:\\Users\\Tester\\Documents\\report.xlsx";
+        make_scan({ entry_spotify() });
+        g_fx.file_scan_calls = 0;
+        g_fx.file_scan_result.display_path = locked_path;
+        w.queue_shell_request(L"locked", L"", locked_path);
+        w.apply_pending_shell_request();
+        const bool handoff_ok = w.page_ == MainWindow::PageFinder && w.finder_view_.path_edit.text == locked_path &&
+                                w.finder_view_.searched && w.finder_view_.entries.size() == 1 &&
+                                g_fx.file_scan_calls >= 1;
+        ux_check(ux, flow, "unlocker-kill-handoff", kill_ok && handoff_ok,
+                 "kills=" + std::to_string(terminate_count) + " kill=" + std::to_string((int)kill_ok) +
+                     " handoff=" + std::to_string((int)handoff_ok) + " status=" +
+                     std::to_string(s.view.status.size()));
+    }
+
+    // 5) Multi-path selection: sequential per-path scan, merged/deduped entries,
+    // combined status, multi Delete applies to every path, Rename/Move disabled,
+    // and the multi empty state clearly reports no locking processes.
+    {
+        const std::wstring p1 = L"C:\\Users\\Tester\\Documents\\a.txt";
+        const std::wstring p2 = L"D:\\Archive\\b c.log";
+        const std::wstring p3 = L"C:\\Temp\\empty.dat";
+        auto mk = [](const std::wstring& display, const std::vector<core::FileLockEntry>& entries) {
+            FileLockScanResult r;
+            r.ok = true;
+            r.display_path = display;
+            r.entries = entries;
+            return r;
+        };
+        g_fx.file_scan_by_path.clear();
+        g_fx.file_scan_by_path[core::file_lock_normalize_path(p1)] = mk(p1, { entry_spotify(), entry_edge() });
+        g_fx.file_scan_by_path[core::file_lock_normalize_path(p2)] = mk(p2, { entry_discord() });
+        g_fx.file_scan_by_path[core::file_lock_normalize_path(p3)] = mk(p3, {});
+
+        UnlockerSession s;
+        s.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s.reset_for_scan_paths({ p1, p2, p3 });
+        std::vector<FileLockScanResult> results;
+        for (const std::wstring& p : s.view.paths)
+            results.push_back(harness_file_lock_scan(p));
+        s.apply_scan_results(results);
+        int matched_p1 = 0, matched_p2 = 0;
+        for (const core::FileLockEntry& e : s.view.entries) {
+            if (e.matched_path == p1)
+                ++matched_p1;
+            else if (e.matched_path == p2)
+                ++matched_p2;
+        }
+        const bool scan_ok = s.view.entries.size() == 3 && s.view.paths.size() == 3 &&
+                             matched_p1 == 2 && matched_p2 == 1 &&
+                             s.view.status == L"3 processes are locking 3 paths." && s.view.error.empty();
+        s.set_action(UnlockerAction::Rename);
+        const bool rename_blocked = s.view.action == UnlockerAction::None;
+        s.set_action(UnlockerAction::Move);
+        const bool move_blocked = s.view.action == UnlockerAction::None;
+        s.set_action(UnlockerAction::Delete);
+        g_fx.file_op_delete_calls = 0;
+        g_fx.file_op_log.clear();
+        g_fx.dialogs.clear();
+        g_fx.dialog_answers.clear();
+        g_fx.dialog_answers.push_back(0);
+        const bool del_ok = s.apply_action(nullptr, w.theme_, w.fonts_, dpi);
+        auto logged = [&](const std::wstring& want) {
+            return std::find(g_fx.file_op_log.begin(), g_fx.file_op_log.end(), want) != g_fx.file_op_log.end();
+        };
+        const bool multi_del_ok = del_ok && s.done && g_fx.file_op_delete_calls == 3 &&
+                                  logged(L"delete:" + p1) && logged(L"delete:" + p2) &&
+                                  logged(L"delete:" + p3) && !g_fx.dialogs.empty() &&
+                                  g_fx.dialogs.back().message.find(L"Delete 3 items?") != std::wstring::npos;
+
+        UnlockerSession s_empty;
+        s_empty.sync_metrics(l.row_h, l.list_area.bottom - l.list_area.top);
+        s_empty.reset_for_scan_paths({ p1, p3 });
+        s_empty.apply_scan_results({ mk(p1, {}), mk(p3, {}) });
+        s_empty.set_action(UnlockerAction::Delete);
+        const bool empty_ok = s_empty.view.entries.empty() && !s_empty.view.busy &&
+                              s_empty.view.status == L"No processes are locking these paths." &&
+                              s_empty.view.error.empty() && s_empty.view.can_apply &&
+                              s_empty.view.paths.size() == 2;
+        g_fx.file_op_delete_calls = 0;
+        g_fx.file_op_log.clear();
+        g_fx.dialog_answers.push_back(0);
+        const bool empty_del_ok = s_empty.apply_action(nullptr, w.theme_, w.fonts_, dpi) &&
+                                  g_fx.file_op_delete_calls == 2 && s_empty.done;
+        ux_check(ux, flow, "unlocker-multipath",
+                 scan_ok && rename_blocked && move_blocked && multi_del_ok && empty_ok && empty_del_ok,
+                 "entries=" + std::to_string(s.view.entries.size()) + " scan=" +
+                     std::to_string((int)scan_ok) + " del=" + std::to_string((int)multi_del_ok) + " empty=" +
+                     std::to_string((int)empty_ok) + " empty_del=" + std::to_string((int)empty_del_ok));
+    }
+
+    // 6) Direct shell actions (--action delete/kill) run in the background
+    // without creating/opening the Unlocker window or switching pages.
+    {
+        const std::wstring dp1 = L"C:\\Users\\Tester\\Documents\\direct a.txt";
+        const std::wstring dp2 = L"C:\\Users\\Tester\\Documents\\direct b.txt";
+        const std::wstring joined = core::file_lock_join_paths({ dp1, dp2 });
+        const int page_before = w.page_;
+        const int unlocker_before = g_harness_unlocker_window_calls;
+        g_fx.shell_action_delete_calls = 0;
+        g_fx.shell_action_kill_calls = 0;
+        g_fx.shell_action_arg_lists.clear();
+        g_fx.action_log.clear();
+        g_fx.shell_action_ok = true;
+
+        w.queue_shell_request(L"unlocker", L"delete", joined);
+        w.apply_pending_shell_request();
+        for (int i = 0; i < 200 && g_fx.shell_action_delete_calls == 0; ++i)
+            Sleep(5);
+        const bool delete_ok = g_fx.shell_action_delete_calls == 1 &&
+                               g_fx.shell_action_arg_lists.size() == 1 &&
+                               g_fx.shell_action_arg_lists[0].size() == 2 &&
+                               g_fx.shell_action_arg_lists[0][0] == dp1 &&
+                               g_fx.shell_action_arg_lists[0][1] == dp2;
+
+        w.queue_shell_request(L"unlocker", L"kill", joined);
+        w.apply_pending_shell_request();
+        for (int i = 0; i < 200 && g_fx.shell_action_kill_calls == 0; ++i)
+            Sleep(5);
+        const bool kill_ok = g_fx.shell_action_kill_calls == 1 && g_fx.shell_action_arg_lists.size() == 2 &&
+                             g_fx.shell_action_arg_lists[1].size() == 2 &&
+                             g_fx.shell_action_arg_lists[1][0] == dp1 &&
+                             g_fx.shell_action_arg_lists[1][1] == dp2;
+        const bool no_ui = w.page_ == page_before && g_harness_unlocker_window_calls == unlocker_before;
+        ux_check(ux, flow, "unlocker-direct-shell-actions", delete_ok && kill_ok && no_ui,
+                 "del=" + std::to_string((int)delete_ok) + " kill=" + std::to_string((int)kill_ok) +
+                     " ui=" + std::to_string((int)no_ui) + " calls=" +
+                     std::to_string(g_fx.shell_action_delete_calls + g_fx.shell_action_kill_calls));
+    }
+}
+
 int run_ux(const std::wstring& out_dir, const std::wstring& only)
 {
     std::error_code ec;
@@ -4141,6 +4845,10 @@ int run_ux(const std::wstring& out_dir, const std::wstring& only)
     if (want("features")) {
         matched = true;
         ux_flow_features(ux);
+    }
+    if (want("unlocker")) {
+        matched = true;
+        ux_flow_unlocker(ux);
     }
 
     std::printf("FLOWS_NOT_COVERED real process/service/startup/user enumeration and real mutations, UAC, live HWND inputs\n");

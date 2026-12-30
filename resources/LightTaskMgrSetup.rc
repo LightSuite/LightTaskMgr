@@ -4,6 +4,14 @@
 101 ICON "lighttaskmgr.ico"
 1 24 "../src/setup/setup.manifest"
 501 RCDATA "../build/LightTaskMgr.exe"
+502 RCDATA "../build/ltmshellext.dll"
+503 RCDATA "../resources/shellext/AppxManifest.xml"
+504 RCDATA "../resources/shellext/Assets/StoreLogo.png"
+505 RCDATA "../resources/shellext/Assets/Square150x150Logo.png"
+506 RCDATA "../resources/shellext/Assets/Square44x44Logo.png"
+507 RCDATA "../resources/shellext/Assets/Wide310x150Logo.png"
+508 RCDATA "../build/LightTaskMgr.identity.msix"
+509 RCDATA "../build/ltm-sign.cer"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION LIGHTTASKMGR_VERSION_MAJOR, LIGHTTASKMGR_VERSION_MINOR, LIGHTTASKMGR_VERSION_PATCH, 0

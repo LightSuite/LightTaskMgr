@@ -322,7 +322,9 @@ void scan_handles(const std::wstring& target_display, bool target_is_dir, const 
     std::vector<unsigned char> name_buf(4096);
     size_t scanned = 0;
     for (size_t i = 0; i < count; ++i) {
-        if ((i & 0xFF) == 0) {
+        // Check budget/cancel frequently: NtQueryObject can be slow, so a
+        // coarse 256-handle cadence could overshoot the budget on busy systems.
+        if ((i & 0xF) == 0) {
             if (is_cancelled(cancel)) {
                 result.cancelled = true;
                 break;
@@ -360,6 +362,13 @@ void scan_handles(const std::wstring& target_display, bool target_is_dir, const 
         if (!DuplicateHandle(hp, reinterpret_cast<HANDLE>(h.handle_value), GetCurrentProcess(), &dup, 0, FALSE,
                               DUPLICATE_SAME_ACCESS))
             continue;
+        // Pipes report as "File" objects but NtQueryObject(ObjectNameInformation)
+        // blocks forever on them. Only disk handles are safe to query by name;
+        // GetFileType is non-blocking, so filter with it first.
+        if (GetFileType(dup) != FILE_TYPE_DISK) {
+            CloseHandle(dup);
+            continue;
+        }
         ULONG ret_len = 0;
         bool is_file = false;
         if (NtQueryObject(dup, ObjectTypeInformation, type_buf.data(), static_cast<ULONG>(type_buf.size()), &ret_len) == 0) {

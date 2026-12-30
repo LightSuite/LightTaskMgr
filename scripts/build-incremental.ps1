@@ -5,9 +5,14 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
 
-$running = Get-Process -Name LightTaskMgr -ErrorAction SilentlyContinue
+# Only block when the running process IS this build output. The installed copy in
+# Program Files may keep running while iterating (build\LightTaskMgr.exe stays writable).
+$buildExeFull = [IO.Path]::GetFullPath((Join-Path $root 'build\LightTaskMgr.exe'))
+$running = Get-Process -Name LightTaskMgr -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and ([IO.Path]::GetFullPath($_.Path) -ieq $buildExeFull) } catch { $false }
+}
 if ($running) {
-    Write-Host "error: LightTaskMgr.exe is running (pid $($running[0].Id)). Close the app before building."
+    Write-Host "error: build\LightTaskMgr.exe is running (pid $($running[0].Id)). Close the app before building."
     exit 1
 }
 
@@ -221,7 +226,55 @@ if (Test-NeedsLink $renderExe $renderObjects @('build\LightTaskMgr.res')) {
     Write-Host 'render up to date'
 }
 
-# ---- Setup / uninstaller (embeds build\LightTaskMgr.exe as RCDATA 501) ----
+# ---- Explorer shell extension DLL (IExplorerCommand launcher only) ----
+$shellDll = 'build\ltmshellext.dll'
+$shellRes = 'build\ltmshellext.res'
+$shellResInputs = @('src\shell\ltmshellext.rc', 'src\shell\ltmshellext.manifest', 'src\app_version.h')
+$shellResStale = -not (Test-Path $shellRes)
+if (-not $shellResStale) {
+    $shellResTime = (Get-Item $shellRes).LastWriteTime
+    foreach ($inputPath in $shellResInputs) {
+        if ((Test-Path $inputPath) -and ((Get-Item $inputPath).LastWriteTime -gt $shellResTime)) {
+            $shellResStale = $true
+            break
+        }
+    }
+}
+if ($shellResStale) {
+    Write-Host '  RC src\shell\ltmshellext.rc'
+    & windres -I src -I src\shell src\shell\ltmshellext.rc -O coff -o $shellRes
+    if ($LASTEXITCODE -ne 0) { throw 'shell resource compile failed' }
+}
+if ((Test-NeedsLink $shellDll @('src\shell\ltmshellext.cpp', $shellRes) @())) {
+    Write-Host '  LINK build\ltmshellext.dll'
+    & g++ @cxxflags -Isrc\shell -shared @ldstatic '-Wl,--no-insert-timestamp' -o $shellDll `
+        src\shell\ltmshellext.cpp $shellRes `
+        -lshell32 -lole32 -loleaut32 -luuid -lshlwapi -ladvapi32 -luser32 -lgdi32
+    if ($LASTEXITCODE -ne 0) { throw 'shell dll link failed' }
+}
+
+# ---- Sparse identity package (manifest + assets only) ----
+$identityMsix = 'build\LightTaskMgr.identity.msix'
+$identityCer = 'build\ltm-sign.cer'
+$identityInputs = @(Get-ChildItem 'resources\shellext' -Recurse -File | ForEach-Object { $_.FullName }) +
+    @('scripts\make-identity.ps1')
+$identityStale = -not (Test-Path $identityMsix) -or -not (Test-Path $identityCer)
+if (-not $identityStale) {
+    $identityTime = (Get-Item $identityMsix).LastWriteTime
+    foreach ($inputPath in $identityInputs) {
+        if ((Test-Path $inputPath) -and ((Get-Item $inputPath).LastWriteTime -gt $identityTime)) {
+            $identityStale = $true
+            break
+        }
+    }
+}
+if ($identityStale) {
+    Write-Host '  IDENTITY build\LightTaskMgr.identity.msix'
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\make-identity.ps1')
+    if ($LASTEXITCODE -ne 0) { throw 'make-identity failed' }
+}
+
+# ---- Setup / uninstaller (embeds build\LightTaskMgr.exe as RCDATA 501 + shell payloads) ----
 $setupSrc = 'src\setup\setup.cpp'
 $setupObj = Get-ObjPath $setupSrc
 $setupCompiled = $false
@@ -243,7 +296,10 @@ if (Test-NeedsRebuild $setupSrc $setupObj) {
 }
 $setupRes = 'build\LightTaskMgrSetup.res'
 $setupResInputs = @('resources\LightTaskMgrSetup.rc', 'resources\lighttaskmgr.ico', 'src\setup\setup.manifest',
-                    'src\app_version.h', 'build\LightTaskMgr.exe')
+                    'src\app_version.h', 'build\LightTaskMgr.exe', 'build\ltmshellext.dll',
+                    'resources\shellext\AppxManifest.xml', 'build\LightTaskMgr.identity.msix', 'build\ltm-sign.cer',
+                    'resources\shellext\Assets\StoreLogo.png', 'resources\shellext\Assets\Square150x150Logo.png',
+                    'resources\shellext\Assets\Square44x44Logo.png', 'resources\shellext\Assets\Wide310x150Logo.png')
 $setupResStale = -not (Test-Path $setupRes)
 if (-not $setupResStale) {
     $setupResTime = (Get-Item $setupRes).LastWriteTime
@@ -276,7 +332,7 @@ if ($setupCompiled -or (Test-NeedsLink $setupExe (@($setupObj) + $setupUiObjs) @
 $objdump = Get-Command objdump -ErrorAction SilentlyContinue
 if ($objdump) {
     $forbidden = @('libwinpthread', 'libgcc', 'libstdc++')
-    foreach ($bin in @($exe, $testExe, $renderExe, $setupExe)) {
+    foreach ($bin in @($exe, $testExe, $renderExe, $setupExe, $shellDll)) {
         if (-not (Test-Path $bin)) { continue }
         $imports = & $objdump.Source -p $bin 2>$null | Select-String -Pattern 'DLL Name:' | ForEach-Object { $_.Line.Trim() }
         foreach ($line in $imports) {

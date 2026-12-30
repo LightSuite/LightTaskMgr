@@ -12,7 +12,16 @@ bool App::init(HINSTANCE instance, bool start_minimized, bool start_silent, std:
         window_.reset();
         return false;
     }
+    if (!pending_kind_.empty())
+        window_->queue_shell_request(pending_kind_, pending_action_, pending_path_);
     return true;
+}
+
+void App::set_pending_request(const std::wstring& kind, const std::wstring& action, const std::wstring& path)
+{
+    pending_kind_ = kind;
+    pending_action_ = action;
+    pending_path_ = path;
 }
 
 void App::run()

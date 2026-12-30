@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cwchar>
+#include <shellapi.h>
 #include <tlhelp32.h>
 #include <vector>
 
@@ -587,4 +588,24 @@ bool path_has_reparse_segment(const std::wstring& path)
         pos = next + 1;
     }
     return false;
+}
+
+bool open_external_url(const std::wstring& url, std::wstring& error)
+{
+    error.clear();
+    if (ltm_dev_mode()) {
+        error = L"Links are disabled in DEV mode.";
+        return false;
+    }
+    if (url.empty()) {
+        error = L"The link is empty.";
+        return false;
+    }
+    const HINSTANCE r =
+        ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(r) <= 32) {
+        error = L"Could not open the link in the default browser.";
+        return false;
+    }
+    return true;
 }

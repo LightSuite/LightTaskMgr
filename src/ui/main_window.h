@@ -54,6 +54,51 @@
 enum class ButtonKind { Neutral, Accent, Link, Danger, Ghost };
 enum class CleanerPillAction { None, Open, Boost };
 
+// Shell/CLI handoff payload delivered through WM_COPYDATA to the running
+// elevated main window. Plain fixed-size UTF-16 POD so both the app and the
+// Explorer shell extension (phase 2) can build it without shared runtime code.
+namespace shell_request {
+inline constexpr wchar_t kCopyDataId[] = L"LightTaskMgr.ShellRequest";
+struct Payload {
+    wchar_t id[48];     // kCopyDataId
+    wchar_t kind[16];   // "unlocker" | "locked"
+    wchar_t action[16]; // "delete" | "kill" | ""
+    wchar_t path[16384]; // newline-separated paths (single path = one line)
+};
+
+inline void copy_field(wchar_t* dst, size_t cap, const std::wstring& src)
+{
+    if (!dst || cap == 0)
+        return;
+    size_t n = src.size();
+    if (n >= cap)
+        n = cap - 1;
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = src[i];
+    dst[n] = L'\0';
+}
+
+inline Payload make_payload(const std::wstring& kind, const std::wstring& action, const std::wstring& path)
+{
+    Payload p{};
+    copy_field(p.id, sizeof(p.id) / sizeof(p.id[0]), kCopyDataId);
+    copy_field(p.kind, sizeof(p.kind) / sizeof(p.kind[0]), kind);
+    copy_field(p.action, sizeof(p.action) / sizeof(p.action[0]), action);
+    copy_field(p.path, sizeof(p.path) / sizeof(p.path[0]), path);
+    return p;
+}
+
+inline std::wstring field_string(const wchar_t* field, size_t cap)
+{
+    if (!field || cap == 0)
+        return std::wstring();
+    size_t n = 0;
+    while (n < cap && field[n] != L'\0')
+        ++n;
+    return std::wstring(field, field + n);
+}
+} // namespace shell_request
+
 // Service page actions passed to MainWindow::do_service_action().
 enum class ServiceAction { Start = 0, Stop = 1, Restart = 2, OpenConsole = 3 };
 
@@ -71,11 +116,18 @@ public:
     static constexpr UINT WM_APP_DEFERRED_INIT = WM_APP + 25;
     static constexpr UINT WM_APP_PERF = WM_APP + 26;
     static constexpr UINT WM_APP_SYSINFO = WM_APP + 27;
+    static constexpr UINT WM_APP_SHELL_REQUEST = WM_APP + 28;
+    static constexpr UINT WM_APP_DIRECT_ACTION = WM_APP + 29;
 
     struct FinderMessage {
         FileLockScanResult result;
         uint64_t seq = 0;
         std::wstring path;
+    };
+    struct DirectActionMessage {
+        bool ok = false;
+        std::wstring message;
+        std::wstring title;
     };
     struct SysInfoMessage {
         uint64_t services_seq = 0;
@@ -217,7 +269,7 @@ public:
 
     // ---- generic painters used by all page views
     void paint_btn(Canvas& c, RECT r, const std::wstring& label, ButtonKind kind, bool hovered,
-                   bool disabled = false);
+                   bool disabled = false, bool pressed = false, bool focused = false);
     void paint_check(Canvas& c, RECT box, bool checked, bool tri_mid = false, bool disabled = false,
                      bool hovered = false);
     void paint_check_row(Canvas& c, RECT row, RECT box, const std::wstring& label, bool checked,
@@ -293,6 +345,14 @@ public:
     void do_add_rule_for_process(uint32_t pid);
     void do_show_in_processes(uint32_t pid);
     void do_open_finder();
+    // Shell/CLI handoff: compact Unlocker window and Locked files page prefill.
+    void open_unlocker_window(const std::wstring& path, const std::wstring& action = L"");
+    void open_unlocker_window(const std::vector<std::wstring>& paths, const std::wstring& action = L"");
+    void open_locked_path(const std::wstring& path);
+    void open_locked_paths(const std::vector<std::wstring>& paths);
+    void run_direct_shell_action(const std::vector<std::wstring>& paths, const std::wstring& action);
+    void queue_shell_request(const std::wstring& kind, const std::wstring& action, const std::wstring& path);
+    void apply_pending_shell_request();
     void do_probalance_exclude(uint32_t pid);
     void reveal_process_pid(uint32_t pid);
     // Automation (persistent rules + ProBalance) evaluated on refresh ticks.
@@ -331,6 +391,12 @@ public:
     void do_cleaner_show();
     void do_taskmgr_replace(bool enable);
     void refresh_taskmgr_replace();
+    void do_autostart_toggle();
+    void refresh_autostart();
+    void refresh_shortcuts();
+    void do_shortcut_toggle(bool desktop);
+    void refresh_shell_integration();
+    void do_shell_integration_toggle();
     void refresh_services();
     void refresh_startup();
     void refresh_users();
@@ -546,6 +612,9 @@ private:
     FinderViewState finder_view_;
     std::shared_ptr<std::atomic<bool>> finder_cancel_;
     uint64_t finder_scan_seq_ = 0;
+    std::wstring pending_shell_kind_;
+    std::wstring pending_shell_action_;
+    std::wstring pending_shell_path_;
 
     // in-app update state
     UpdateUiState update_state_ = UpdateUiState::Idle;

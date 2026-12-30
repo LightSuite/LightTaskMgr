@@ -71,3 +71,7 @@ bool ltm_dev_root_resolved();
 bool ltm_dev_root_is_sandbox(const std::wstring& root);
 // True if any segment of path is a reparse point (junction/symlink/mount).
 bool path_has_reparse_segment(const std::wstring& path);
+
+// Opens an explicit user-clicked URL in the default browser via ShellExecute.
+// Blocked in DEV mode.
+bool open_external_url(const std::wstring& url, std::wstring& error);

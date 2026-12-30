@@ -45,6 +45,19 @@
 namespace {
 
 constexpr UINT kPayloadResource = 501;
+constexpr UINT kPayloadShellDll = 502;
+constexpr UINT kPayloadManifest = 503;
+constexpr UINT kPayloadLogoStore = 504;
+constexpr UINT kPayloadLogo150 = 505;
+constexpr UINT kPayloadLogo44 = 506;
+constexpr UINT kPayloadLogoWide = 507;
+constexpr UINT kPayloadIdentityMsix = 508;
+constexpr UINT kPayloadIdentityCer = 509;
+constexpr wchar_t kApprovedKey[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved";
+// Fixed CLSID of ltmshellext.dll (must match the sparse package manifest).
+constexpr wchar_t kClsidString[] = L"{B7E4F2A1-6C3D-4F8E-9A2B-5D1C7E8F3A64}";
+constexpr wchar_t kPackageName[] = L"LightTaskMgr.ShellExtension";
 constexpr wchar_t kAppName[] = L"LightTaskMgr";
 constexpr wchar_t kPublisher[] = L"Daniel Khadour";
 constexpr wchar_t kRepoUrl[] = L"https://github.com/LightSuite/LightTaskMgr";
@@ -69,6 +82,7 @@ struct Options {
     bool uninstall_remove_data = false;
     bool uninstall_continue = false;
     bool auto_go = false;
+    int startup = -1; // -1 preserve existing task, 0 off, 1 on (--startup/--no-startup)
 };
 
 Options g_opt;
@@ -81,6 +95,7 @@ struct SetupState {
     bool opt_desktop = true;
     bool opt_start_menu = true;
     bool opt_launch = true;
+    bool opt_start_windows = false;
     bool opt_remove_data = false;
     bool installed_before = false;
     bool install_ok = false;
@@ -92,7 +107,7 @@ struct SetupState {
     UiFonts fonts;
     int dpi = 96;
     HICON icon = nullptr;
-    RECT rc_opt1{}, rc_opt2{}, rc_opt3{}, rc_primary{}, rc_secondary{};
+    RECT rc_opt1{}, rc_opt2{}, rc_opt3{}, rc_opt4{}, rc_primary{}, rc_secondary{};
     bool hover_primary = false, hover_secondary = false;
     int s(int v) const { return MulDiv(v, dpi, 96); }
 };
@@ -100,7 +115,7 @@ struct SetupState {
 #ifdef LIGHTTASKMGR_UX_HARNESS
 // Tests-only seams (render/UX harness; never compiled into the app). When set,
 // they replace the real install / uninstall / launch side effects.
-bool (*g_ux_setup_install)(SetupState&, const std::wstring&, bool, bool, bool, std::wstring&, bool&) = nullptr;
+bool (*g_ux_setup_install)(SetupState&, const std::wstring&, bool, bool, bool, bool, std::wstring&, bool&) = nullptr;
 bool (*g_ux_setup_uninstall)(SetupState&) = nullptr;
 void (*g_ux_setup_launch)(const std::wstring&) = nullptr;
 #endif
@@ -244,18 +259,20 @@ bool delete_file_if_exists(const std::wstring& path)
     return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
 }
 
-bool write_payload(const std::wstring& target, std::wstring& error)
+bool write_resource(UINT res_id, const std::wstring& target, std::wstring& error, bool required = true)
 {
     HINSTANCE inst = GetModuleHandleW(nullptr);
-    HRSRC res = FindResourceW(inst, MAKEINTRESOURCEW(kPayloadResource), RT_RCDATA);
+    HRSRC res = FindResourceW(inst, MAKEINTRESOURCEW(res_id), RT_RCDATA);
     if (!res) {
-        error = L"The installer payload is missing.";
-        return false;
+        if (required)
+            error = L"The installer payload is missing.";
+        return !required;
     }
     DWORD size = SizeofResource(inst, res);
     const void* data = LockResource(LoadResource(inst, res));
     if (!data || size == 0) {
-        error = L"Could not read the installer payload.";
+        if (required)
+            error = L"Could not read the installer payload.";
         return false;
     }
     HANDLE f = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
@@ -285,6 +302,61 @@ bool write_payload(const std::wstring& target, std::wstring& error)
         return false;
     }
     return true;
+}
+
+bool write_payload(const std::wstring& target, std::wstring& error)
+{
+    return write_resource(kPayloadResource, target, error, true);
+}
+
+std::wstring shell_log_path()
+{
+    const std::wstring local = known_folder(FOLDERID_LocalAppData);
+    if (local.empty())
+        return std::wstring();
+    return join_ws(join_ws(local, kAppName), L"shell-package.log");
+}
+
+void log_shell_package(const wchar_t* what, DWORD exit_code)
+{
+    const std::wstring path = shell_log_path();
+    if (path.empty())
+        return;
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos)
+        SHCreateDirectoryExW(nullptr, path.substr(0, slash).c_str(), nullptr);
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    wchar_t line[256] = L"";
+    swprintf(line, std::size(line), L"%ls exit=%lu\r\n", what, exit_code);
+    DWORD wrote = 0;
+    WriteFile(f, line, static_cast<DWORD>(wcslen(line) * sizeof(wchar_t)), &wrote, nullptr);
+    CloseHandle(f);
+}
+
+// Best-effort: runs a PowerShell script hidden and waits for it. Never fatal.
+DWORD run_powershell(const std::wstring& script)
+{
+    const std::wstring cmdline = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" +
+                                 script + L"\"";
+    std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+    mutable_cmd.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                        &si, &pi))
+        return ERROR_FILE_NOT_FOUND;
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return code;
 }
 
 bool reg_set_string(HKEY root, const wchar_t* subkey, const wchar_t* name, const std::wstring& value)
@@ -322,6 +394,56 @@ void reg_delete_value(HKEY root, const wchar_t* subkey, const wchar_t* name)
         RegDeleteValueW(key, name);
         RegCloseKey(key);
     }
+}
+
+void register_shell(const std::wstring& dir)
+{
+    const std::wstring dll = join_ws(dir, L"ltmshellext.dll");
+    const std::wstring clsid_key = std::wstring(L"Software\\Classes\\CLSID\\") + kClsidString;
+    reg_set_string(HKEY_LOCAL_MACHINE, clsid_key.c_str(), nullptr, L"LightTaskMgr");
+    reg_set_string(HKEY_LOCAL_MACHINE, (clsid_key + L"\\InprocServer32").c_str(), nullptr, dll);
+    reg_set_string(HKEY_LOCAL_MACHINE, (clsid_key + L"\\InprocServer32").c_str(), L"ThreadingModel",
+                   L"Apartment");
+    reg_set_string(HKEY_LOCAL_MACHINE, kApprovedKey, kClsidString, L"LightTaskMgr");
+
+    // Sparse identity package (signed .msix + -ExternalLocation). Files live
+    // at the install root = external location. Best-effort: trust the signing
+    // cert (user + machine stores), register, and on 0x80073CFB (same version
+    // already registered) remove + retry.
+    const std::wstring ext_dir = dir;
+    const std::wstring msix = join_ws(ext_dir, L"LightTaskMgr.identity.msix");
+    const std::wstring cer = join_ws(ext_dir, L"ltm-sign.cer");
+    std::wstring err;
+    const bool have_msix = write_resource(kPayloadIdentityMsix, msix, err, false) &&
+                           GetFileAttributesW(msix.c_str()) != INVALID_FILE_ATTRIBUTES;
+    write_resource(kPayloadIdentityCer, cer, err, false);
+    if (have_msix) {
+        const std::wstring script =
+            L"Import-Certificate -FilePath '" + cer +
+            L"' -CertStoreLocation 'Cert:\\CurrentUser\\TrustedPeople' -ErrorAction SilentlyContinue | Out-Null; "
+            L"Import-Certificate -FilePath '" + cer +
+            L"' -CertStoreLocation 'Cert:\\LocalMachine\\TrustedPeople' -ErrorAction SilentlyContinue | Out-Null; "
+            L"try { Add-AppxPackage -Path '" + msix + L"' -ExternalLocation '" + ext_dir +
+            L"' -ErrorAction Stop } catch { "
+            L"if ($_.Exception.Message -match '80073CFB') { "
+            L"Get-AppxPackage -Name '" + std::wstring(kPackageName) +
+            L"' | Remove-AppxPackage -ErrorAction SilentlyContinue; "
+            L"Add-AppxPackage -Path '" + msix + L"' -ExternalLocation '" + ext_dir +
+            L"' -ErrorAction Stop } else { exit 1 } }";
+        log_shell_package(L"register-sparse-signed", run_powershell(script));
+    } else {
+        log_shell_package(L"register-sparse-missing-payload", 0);
+    }
+}
+
+void unregister_shell()
+{
+    const std::wstring script = L"$p = Get-AppxPackage -Name '" + std::wstring(kPackageName) +
+                                L"' -ErrorAction SilentlyContinue; "
+                                L"if ($p) { Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue }";
+    log_shell_package(L"deregister-sparse", run_powershell(script));
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, (std::wstring(L"Software\\Classes\\CLSID\\") + kClsidString).c_str());
+    reg_delete_value(HKEY_LOCAL_MACHINE, kApprovedKey, kClsidString);
 }
 
 // Uninstall cleanup for the opt-in Task Manager IFEO redirect: remove the
@@ -433,6 +555,25 @@ void close_running_app()
     PostMessageW(w, kMsgQuitApp, 0, 0);
     for (int i = 0; i < 20 && IsWindow(w); ++i)
         Sleep(100);
+}
+
+// Explorer's packaged COM surrogate (dllhost.exe) keeps ltmshellext.dll loaded
+// after the context menu is used; the file is locked against overwrite. Stop
+// only the surrogate hosting our shell extension (never explorer.exe).
+void stop_shell_surrogate()
+{
+    wchar_t cmd[] = L"taskkill.exe /F /FI \"MODULES eq ltmshellext.dll\" /IM dllhost.exe";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Sleep(150);
 }
 
 bool ensure_launch_task(const std::wstring& exe, const std::wstring& workdir)
@@ -563,8 +704,214 @@ bool ensure_launch_task(const std::wstring& exe, const std::wstring& workdir)
     return finish(SUCCEEDED(hr));
 }
 
+bool autostart_task_exists()
+{
+    ITaskService* service = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService,
+                                  reinterpret_cast<void**>(&service));
+    if (FAILED(hr) || !service)
+        return false;
+    VARIANT empty;
+    VariantInit(&empty);
+    hr = service->Connect(empty, empty, empty, empty);
+    ITaskFolder* folder = nullptr;
+    if (SUCCEEDED(hr)) {
+        BSTR root = SysAllocString(L"\\");
+        if (root) {
+            hr = service->GetFolder(root, &folder);
+            SysFreeString(root);
+        }
+    }
+    service->Release();
+    if (FAILED(hr) || !folder)
+        return false;
+    BSTR name = SysAllocString(L"LightTaskMgr Autostart");
+    IRegisteredTask* task = nullptr;
+    hr = name ? folder->GetTask(name, &task) : E_OUTOFMEMORY;
+    if (name)
+        SysFreeString(name);
+    if (task)
+        task->Release();
+    folder->Release();
+    return SUCCEEDED(hr) && task != nullptr;
+}
+
+bool ensure_autostart_task(bool enable, const std::wstring& exe, const std::wstring& workdir)
+{
+    ITaskService* service = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService,
+                                  reinterpret_cast<void**>(&service));
+    if (FAILED(hr) || !service)
+        return false;
+    VARIANT empty;
+    VariantInit(&empty);
+    hr = service->Connect(empty, empty, empty, empty);
+    if (FAILED(hr)) {
+        service->Release();
+        return false;
+    }
+    ITaskFolder* folder = nullptr;
+    BSTR root_path = SysAllocString(L"\\");
+    hr = root_path ? service->GetFolder(root_path, &folder) : E_OUTOFMEMORY;
+    if (root_path)
+        SysFreeString(root_path);
+    service->Release();
+    if (FAILED(hr) || !folder)
+        return false;
+    BSTR task_name = SysAllocString(L"LightTaskMgr Autostart");
+    if (!task_name) {
+        folder->Release();
+        return false;
+    }
+    if (!enable) {
+        hr = folder->DeleteTask(task_name, 0);
+        const bool ok = SUCCEEDED(hr) || HRESULT_FACILITY(hr) == FACILITY_WIN32;
+        SysFreeString(task_name);
+        folder->Release();
+        return ok;
+    }
+    ITaskDefinition* def = nullptr;
+    hr = service ? S_OK : E_FAIL;
+    // Re-create the service just to create the definition (ITaskService::NewTask).
+    ITaskService* svc2 = nullptr;
+    hr = CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER, IID_ITaskService,
+                          reinterpret_cast<void**>(&svc2));
+    if (FAILED(hr) || !svc2) {
+        SysFreeString(task_name);
+        folder->Release();
+        return false;
+    }
+    VariantInit(&empty);
+    if (FAILED(svc2->Connect(empty, empty, empty, empty)) || FAILED(svc2->NewTask(0, &def)) || !def) {
+        svc2->Release();
+        SysFreeString(task_name);
+        folder->Release();
+        return false;
+    }
+    svc2->Release();
+    auto finish = [&](bool result) {
+        if (def)
+            def->Release();
+        SysFreeString(task_name);
+        folder->Release();
+        return result;
+    };
+    IPrincipal* principal = nullptr;
+    if (SUCCEEDED(def->get_Principal(&principal)) && principal) {
+        principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN);
+        principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
+        principal->Release();
+    }
+    ITaskSettings* settings = nullptr;
+    if (SUCCEEDED(def->get_Settings(&settings)) && settings) {
+        settings->put_Enabled(VARIANT_TRUE);
+        settings->put_AllowDemandStart(VARIANT_TRUE);
+        settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
+        settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+        settings->put_StartWhenAvailable(VARIANT_TRUE);
+        settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+        BSTR no_limit = SysAllocString(L"PT0S");
+        if (no_limit) {
+            settings->put_ExecutionTimeLimit(no_limit);
+            SysFreeString(no_limit);
+        }
+        settings->Release();
+    }
+    ITriggerCollection* triggers = nullptr;
+    if (FAILED(def->get_Triggers(&triggers)) || !triggers)
+        return finish(false);
+    ITrigger* trigger = nullptr;
+    hr = triggers->Create(TASK_TRIGGER_LOGON, &trigger);
+    triggers->Release();
+    if (FAILED(hr) || !trigger)
+        return finish(false);
+    ILogonTrigger* logon = nullptr;
+    hr = trigger->QueryInterface(IID_ILogonTrigger, reinterpret_cast<void**>(&logon));
+    trigger->Release();
+    if (FAILED(hr) || !logon)
+        return finish(false);
+    wchar_t user_buf[256] = L"";
+    DWORD user_len = 256;
+    if (GetUserNameW(user_buf, &user_len)) {
+        BSTR user = SysAllocString(user_buf);
+        if (user) {
+            logon->put_UserId(user);
+            SysFreeString(user);
+        }
+    }
+    BSTR delay = SysAllocString(L"PT5S");
+    if (delay) {
+        logon->put_Delay(delay);
+        SysFreeString(delay);
+    }
+    logon->Release();
+    IActionCollection* actions = nullptr;
+    if (FAILED(def->get_Actions(&actions)) || !actions)
+        return finish(false);
+    IAction* action = nullptr;
+    hr = actions->Create(TASK_ACTION_EXEC, &action);
+    actions->Release();
+    if (FAILED(hr) || !action)
+        return finish(false);
+    IExecAction* exec = nullptr;
+    hr = action->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(&exec));
+    action->Release();
+    if (FAILED(hr) || !exec)
+        return finish(false);
+    BSTR path = SysAllocString(exe.c_str());
+    if (path) {
+        exec->put_Path(path);
+        SysFreeString(path);
+    }
+    BSTR args = SysAllocString(L"--minimized");
+    if (args) {
+        exec->put_Arguments(args);
+        SysFreeString(args);
+    }
+    if (!workdir.empty()) {
+        BSTR wd = SysAllocString(workdir.c_str());
+        if (wd) {
+            exec->put_WorkingDirectory(wd);
+            SysFreeString(wd);
+        }
+    }
+    exec->Release();
+
+    folder->DeleteTask(task_name, 0);
+    VARIANT user;
+    VARIANT password;
+    VARIANT sddl;
+    VariantInit(&user);
+    VariantInit(&password);
+    VariantInit(&sddl);
+    IRegisteredTask* registered = nullptr;
+    hr = folder->RegisterTaskDefinition(task_name, def, TASK_CREATE_OR_UPDATE, user, password,
+                                        TASK_LOGON_INTERACTIVE_TOKEN, sddl, &registered);
+    if (FAILED(hr)) {
+        wchar_t user_buf[256] = L"";
+        DWORD user_len = 256;
+        if (GetUserNameW(user_buf, &user_len)) {
+            VARIANT named_user;
+            VariantInit(&named_user);
+            named_user.vt = VT_BSTR;
+            named_user.bstrVal = SysAllocString(user_buf);
+            if (named_user.bstrVal) {
+                VariantInit(&password);
+                VariantInit(&sddl);
+                hr = folder->RegisterTaskDefinition(task_name, def, TASK_CREATE_OR_UPDATE, named_user,
+                                                    password, TASK_LOGON_INTERACTIVE_TOKEN, sddl,
+                                                    &registered);
+                VariantClear(&named_user);
+            }
+        }
+    }
+    if (registered)
+        registered->Release();
+    return finish(SUCCEEDED(hr));
+}
+
 bool install_product(const std::wstring& dir, bool create_desktop, bool create_startmenu,
-                     bool elevated_allowed_system, std::wstring& status, bool& error)
+                     bool start_with_windows, bool elevated_allowed_system, std::wstring& status, bool& error)
 {
     error = false;
     auto fail = [&](const std::wstring& msg) {
@@ -578,8 +925,12 @@ bool install_product(const std::wstring& dir, bool create_desktop, bool create_s
     const std::wstring exe = join_ws(dir, L"LightTaskMgr.exe");
     const std::wstring uninst = join_ws(dir, L"Uninstall.exe");
     close_running_app();
+    stop_shell_surrogate();
     std::wstring werr;
     if (!write_payload(exe, werr))
+        return fail(werr);
+    const std::wstring shell_dll = join_ws(dir, L"ltmshellext.dll");
+    if (!write_resource(kPayloadShellDll, shell_dll, werr, true))
         return fail(werr);
     const std::wstring self = module_path();
     if (lower_ws(self) != lower_ws(uninst)) {
@@ -613,6 +964,18 @@ bool install_product(const std::wstring& dir, bool create_desktop, bool create_s
     }
     if (elevated_allowed_system) {
         ensure_launch_task(exe, dir);
+        ensure_autostart_task(start_with_windows, exe, dir);
+        // Explorer shell integration: manifest + Assets at the install root
+        // (external package location), COM registration and sparse package.
+        std::wstring serr;
+        write_resource(kPayloadManifest, join_ws(dir, L"AppxManifest.xml"), serr, false);
+        const std::wstring assets = join_ws(dir, L"Assets");
+        SHCreateDirectoryExW(nullptr, assets.c_str(), nullptr);
+        write_resource(kPayloadLogoStore, join_ws(assets, L"StoreLogo.png"), serr, false);
+        write_resource(kPayloadLogo150, join_ws(assets, L"Square150x150Logo.png"), serr, false);
+        write_resource(kPayloadLogo44, join_ws(assets, L"Square44x44Logo.png"), serr, false);
+        write_resource(kPayloadLogoWide, join_ws(assets, L"Wide310x150Logo.png"), serr, false);
+        register_shell(dir);
         wchar_t date[16] = L"";
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -740,6 +1103,7 @@ bool delete_own_scheduled_tasks()
 bool uninstall_cleanup(const std::wstring& dir, bool remove_data, bool remove_system, std::wstring& status)
 {
     close_running_app();
+    stop_shell_surrogate();
     bool files_ok = true;
     auto remove_lnk = [&](const std::wstring& path) {
         if (path.empty())
@@ -761,6 +1125,7 @@ bool uninstall_cleanup(const std::wstring& dir, bool remove_data, bool remove_sy
         if (!delete_own_scheduled_tasks())
             tasks_ok = false;
         cleanup_taskmgr_ifeo(dir);
+        unregister_shell();
         reg_delete_tree(HKEY_LOCAL_MACHINE, kUninstallKey);
     }
     if (remove_data) {
@@ -1119,6 +1484,9 @@ void paint_setup(SetupState& st, HDC dc, int w, int h)
     y += st.s(30);
     st.rc_opt3 = RECT{ left, y, right, y + st.s(26) };
     checkbox(st.rc_opt3, L"Launch LightTaskMgr after installing", st.opt_launch);
+    y += st.s(30);
+    st.rc_opt4 = RECT{ left, y, right, y + st.s(26) };
+    checkbox(st.rc_opt4, L"Start with Windows (minimized to tray)", st.opt_start_windows);
     y += st.s(34);
     if (!st.status.empty()) {
         draw_wrapped(c, st.fonts.small_strong, st.status, RECT{ left, y, right, y + st.s(44) },
@@ -1145,7 +1513,8 @@ void do_install(SetupState& st)
 #ifdef LIGHTTASKMGR_UX_HARNESS
     if (g_ux_setup_install) {
         const bool fake_ok = g_ux_setup_install(st, st.install_dir, st.opt_desktop, st.opt_start_menu,
-                                                st.opt_launch, st.status, st.status_error);
+                                                st.opt_launch, st.opt_start_windows, st.status,
+                                                st.status_error);
         st.install_ok = fake_ok;
         st.stage = SetupState::Stage::Done;
         InvalidateRect(st.hwnd, nullptr, FALSE);
@@ -1153,8 +1522,8 @@ void do_install(SetupState& st)
     }
 #endif
     const bool system = !g_opt.no_system && g_opt.elevated;
-    const bool ok = install_product(st.install_dir, st.opt_desktop, st.opt_start_menu, system, st.status,
-                                    st.status_error);
+    const bool ok = install_product(st.install_dir, st.opt_desktop, st.opt_start_menu,
+                                    st.opt_start_windows, system, st.status, st.status_error);
     st.install_ok = ok;
     st.stage = SetupState::Stage::Done;
     InvalidateRect(st.hwnd, nullptr, FALSE);
@@ -1276,6 +1645,11 @@ LRESULT CALLBACK setup_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
+            if (in_row(st->rc_opt4)) {
+                st->opt_start_windows = !st->opt_start_windows;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (in(st->rc_primary)) {
                 if (!g_opt.elevated && !g_opt.no_system) {
                     std::wstring extra;
@@ -1285,6 +1659,7 @@ LRESULT CALLBACK setup_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                         extra += L" --no-startmenu";
                     if (!st->opt_launch)
                         extra += L" --no-launch";
+                    extra += st->opt_start_windows ? L" --startup" : L" --no-startup";
                     if (!g_opt.dir_override.empty())
                         extra += L" --dir \"" + g_opt.dir_override + L"\"";
                     extra += L" --auto";
@@ -1356,6 +1731,10 @@ Options parse_options()
             o.no_startmenu = true;
         else if (a == L"--no-launch")
             o.no_launch = true;
+        else if (a == L"--startup")
+            o.startup = 1;
+        else if (a == L"--no-startup")
+            o.startup = 0;
         else if (a == L"--remove-data")
             o.uninstall_remove_data = true;
         else if (a == L"--auto")
@@ -1427,7 +1806,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         const std::wstring dir = g_opt.dir_override.empty() ? default_install_dir() : g_opt.dir_override;
         std::wstring status;
         bool error = false;
-        const bool ok = install_product(dir, !g_opt.no_shortcuts, !g_opt.no_shortcuts,
+        const bool start_windows = g_opt.startup >= 0 ? g_opt.startup == 1 : autostart_task_exists();
+        const bool ok = install_product(dir, !g_opt.no_shortcuts, !g_opt.no_shortcuts, start_windows,
                                         !g_opt.no_system && g_opt.elevated, status, error);
         if (ok && !g_opt.no_launch)
             launch_app_after_install(join_ws(dir, L"LightTaskMgr.exe"));
@@ -1458,6 +1838,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         st->opt_desktop = !g_opt.no_desktop && !g_opt.no_shortcuts;
         st->opt_start_menu = !g_opt.no_startmenu && !g_opt.no_shortcuts;
         st->opt_launch = !g_opt.no_launch;
+        st->opt_start_windows = g_opt.startup >= 0 ? g_opt.startup == 1 : autostart_task_exists();
     }
     st->opt_remove_data = g_opt.uninstall_remove_data;
 
@@ -1472,7 +1853,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     wc.lpszClassName = L"LightTaskMgr.Setup";
     RegisterClassExW(&wc);
 
-    const int cw = st->s(560), ch = st->s(396);
+    const int cw = st->s(560), ch = st->s(432);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;

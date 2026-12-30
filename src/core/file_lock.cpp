@@ -172,4 +172,77 @@ void file_lock_dedupe_sort(std::vector<FileLockEntry>& entries, size_t cap)
         entries.resize(cap);
 }
 
+std::wstring file_lock_join_paths(const std::vector<std::wstring>& paths)
+{
+    std::wstring out;
+    bool first = true;
+    for (const std::wstring& raw : paths) {
+        const std::wstring shown = file_lock_display_path(raw);
+        if (shown.empty())
+            continue;
+        if (!first)
+            out += L"\r\n";
+        out += shown;
+        first = false;
+    }
+    return out;
+}
+
+std::vector<std::wstring> file_lock_split_paths(const std::wstring& lines)
+{
+    std::vector<std::wstring> out;
+    constexpr size_t kMaxPaths = 1024;
+    size_t start = 0;
+    while (start <= lines.size()) {
+        size_t end = lines.find_first_of(L"\r\n", start);
+        if (end == std::wstring::npos)
+            end = lines.size();
+        const std::wstring shown = file_lock_display_path(lines.substr(start, end - start));
+        if (!shown.empty()) {
+            bool duplicate = false;
+            for (const std::wstring& existing : out) {
+                if (file_lock_paths_equal(existing, shown)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate && out.size() < kMaxPaths)
+                out.push_back(shown);
+        }
+        if (end >= lines.size())
+            break;
+        start = end + 1;
+    }
+    return out;
+}
+
+std::wstring file_lock_unlocker_status(size_t process_count, size_t path_count, bool truncated,
+                                       bool needs_admin_hint)
+{
+    const size_t paths = path_count == 0 ? 1 : path_count;
+    std::wstring line;
+    if (paths > 1) {
+        if (process_count == 0) {
+            line = L"No processes are locking these paths.";
+        } else {
+            line = std::to_wstring(process_count) +
+                   (process_count == 1 ? L" process is locking " : L" processes are locking ") +
+                   std::to_wstring(paths) + L" paths.";
+        }
+    } else if (process_count == 0) {
+        line = needs_admin_hint ? L"No processes are locking this path. Run as administrator to see more handles."
+                                : L"No processes are locking this path.";
+    } else {
+        line = std::to_wstring(process_count) +
+               (process_count == 1 ? L" process is locking this path." : L" processes are locking this path.");
+    }
+    if (process_count > 0) {
+        if (truncated)
+            line += L" Results limited.";
+        if (needs_admin_hint)
+            line += L" Run as administrator to see more.";
+    }
+    return line;
+}
+
 } // namespace core
