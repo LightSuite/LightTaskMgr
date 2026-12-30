@@ -30,19 +30,50 @@ if (-not $makeAppx -or -not $signTool) {
 }
 
 $subject = "CN=Daniel Khadour"
-$cert = Get-ChildItem Cert:\CurrentUser\My -ErrorAction SilentlyContinue |
-    Where-Object Subject -eq $subject | Select-Object -First 1
+# Use X509Store/.NET directly instead of Cert:\ / New-SelfSignedCertificate: some CI
+# Windows PowerShell images lack the Certificate provider (Cert: drive), which broke
+# Release/CI builds with "Cannot find drive. A drive with the name 'Cert' does not exist."
+$store = New-Object System.Security.Cryptography.X509Certificates.X509Store("My", "CurrentUser")
+$store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+try {
+    $cert = $store.Certificates |
+        Where-Object Subject -eq $subject |
+        Sort-Object NotAfter -Descending |
+        Select-Object -First 1
+} finally {
+    $store.Close()
+}
 if (-not $cert) {
-    $cert = New-SelfSignedCertificate -Type Custom -Subject $subject `
-        -KeyUsage DigitalSignature -CertStoreLocation "Cert:\CurrentUser\My" `
-        -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
-        -HashAlgorithm SHA256 -KeyAlgorithm RSA -KeyLength 2048 `
-        -NotAfter (Get-Date).AddYears(10)
+    $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+    $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest(
+        $subject, $rsa,
+        [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+        [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $oids = New-Object System.Security.Cryptography.OidCollection
+    [void]$oids.Add((New-Object System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.3")))
+    $req.CertificateExtensions.Add(
+        (New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($oids, $false)))
+    $req.CertificateExtensions.Add(
+        (New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($false, $false, 0, $false)))
+    $created = $req.CreateSelfSigned([DateTimeOffset]::Now.AddDays(-1), [DateTimeOffset]::Now.AddYears(10))
+    $pfx = $created.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, "ltmdev")
+    $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet -bor
+             [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet -bor
+             [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, "ltmdev", $flags)
+    $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("My", "CurrentUser")
+    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+    try {
+        $store.Add($cert)
+    } finally {
+        $store.Close()
+    }
     Write-Host "make-identity: created signing cert $($cert.Thumbprint)"
 }
-$pwd = ConvertTo-SecureString "ltmdev" -Force -AsPlainText
-Export-PfxCertificate -Cert $cert -FilePath "build\ltm-sign.pfx" -Password $pwd | Out-Null
-Export-Certificate -Cert $cert -FilePath "build\ltm-sign.cer" | Out-Null
+$pfxBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, "ltmdev")
+[System.IO.File]::WriteAllBytes((Join-Path $root "build\ltm-sign.pfx"), $pfxBytes)
+$cerBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+[System.IO.File]::WriteAllBytes((Join-Path $root "build\ltm-sign.cer"), $cerBytes)
 
 & $makeAppx pack /o /d "resources\shellext" /nv /p "build\LightTaskMgr.identity.msix"
 if ($LASTEXITCODE -ne 0) { throw "makeappx failed" }
