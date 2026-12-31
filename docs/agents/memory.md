@@ -1,4 +1,8 @@
-# LightTaskMgr — Agent Memory
+# LightTaskMgr - Agent Memory
+
+2026-12-31 | Release v1.3.3 | Version bump 1.3.2→1.3.3 (`app_version.h`, `app.manifest`, `setup.manifest`, `resources/shellext/AppxManifest.xml`, test expectation); includes issue #7 themed tray menu cursor guards (WM_NCHITTEST→HTCLIENT, WM_SETCURSOR→IDC_ARROW); TEST_OK 714, zip sha256 6d0b7525…, setup db7bd118…; installed exe 6A6164DC…==build, PID 20916 | pending
+
+2026-12-31 | Issue #7 tray menu cursor guard | themed_menu popup returns HTCLIENT on WM_NCHITTEST and forces IDC_ARROW on WM_SETCURSOR (matches tray flyout guards); TEST_OK 714, release-local 1.3.2, installed hash 6197792175192AD454BF385FDDB748B86B22A23A4F82E44986AC3FE9378DA548 == build, PID 16560 | pending
 
 2026-12-31 | Document local production release workflow | README documents `scripts\release-local-run.ps1` for build, install, SHA-256 verification, and launch | pending
 

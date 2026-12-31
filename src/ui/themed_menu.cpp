@@ -226,6 +226,11 @@ LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     if (!st)
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     switch (msg) {
+    case WM_NCHITTEST:
+        return HTCLIENT;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
