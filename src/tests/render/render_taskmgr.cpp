@@ -4852,7 +4852,7 @@ int run_ux(const std::wstring& out_dir, const std::wstring& only)
     }
 
     std::printf("FLOWS_NOT_COVERED real process/service/startup/user enumeration and real mutations, UAC, live HWND inputs\n");
-    std::printf("FLOWS_NOT_COVERED right-click column header popup (native TrackPopupMenu needs HWND), real mouse capture/WM_SETCURSOR sizing cursor\n");
+    std::printf("FLOWS_NOT_COVERED right-click column header popup (custom WS_POPUP themed menu needs HWND), real mouse capture/WM_SETCURSOR sizing cursor\n");
     std::printf("FLOWS_NOT_COVERED modal dialog HWND loop, real tray flyout window (WM_ACTIVATE/capture/live refresh; quick panel render + hit-test covered), LightLink publish, CSV file dialog\n");
     std::printf("FLOWS_NOT_COVERED real HKLM IFEO Task Manager registry writes (DEV blocked; manual admin smoke)\n");
     if (!matched) {

@@ -1389,11 +1389,6 @@ LRESULT CALLBACK unlocker_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
-    case WM_MEASUREITEM:
-    case WM_DRAWITEM:
-        if (themed_menu_handle_message(hwnd, msg, wp, lp, st->theme, st->fonts, st->dpi))
-            return TRUE;
-        break;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
             POINT pt{};

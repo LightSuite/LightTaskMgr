@@ -502,11 +502,6 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
                 on_theme_changed();
         }
         return 0;
-    case WM_MEASUREITEM:
-    case WM_DRAWITEM:
-        if (themed_menu_handle_message(hwnd_, msg, wparam, lparam, theme_, fonts_, dpi_))
-            return TRUE;
-        break;
     case WM_SETCURSOR:
         if (LOWORD(lparam) == HTCLIENT && on_setcursor())
             return TRUE;

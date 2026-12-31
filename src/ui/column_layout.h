@@ -7,12 +7,15 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+#include "themed_menu.h"
 
 namespace collayout {
 
@@ -50,30 +53,23 @@ inline int divider_at(const int* xs, int count, int x, int grab_px)
     return best;
 }
 
-// Native popup listing every column (checked = visible; Name always checked and
-// disabled), then Auto-fit all columns and Reset columns to default.
-inline int columns_popup_menu(HWND hwnd, const wchar_t* const* labels, int count, uint32_t mask, POINT screen_pt)
+// Custom Win11 popup listing every column (checked = visible; Name always
+// checked and disabled), then Auto-fit all columns and Reset columns to default.
+inline int columns_popup_menu(HWND hwnd, const Theme& theme, const UiFonts& fonts, int dpi,
+                              const wchar_t* const* labels, int count, uint32_t mask, POINT screen_pt)
 {
     if (!hwnd)
         return 0;
-    HMENU menu = CreatePopupMenu();
-    if (!menu)
-        return 0;
+    std::vector<ThemedMenuSpec> specs;
+    specs.reserve(static_cast<size_t>(count) + 3);
     for (int i = 0; i < count; ++i) {
-        UINT flags = MF_STRING;
-        if ((mask & (1u << i)) != 0)
-            flags |= MF_CHECKED;
-        if (i == 0)
-            flags |= MF_GRAYED; // Name is always visible
-        AppendMenuW(menu, flags, kMenuColBase + static_cast<UINT>(i), labels[i]);
+        specs.emplace_back(labels[i], static_cast<int>(kMenuColBase) + i, false,
+                           (mask & (1u << i)) != 0, i != 0);
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kMenuAutoFitAll, L"Auto-fit all columns");
-    AppendMenuW(menu, MF_STRING, kMenuResetDefaults, L"Reset columns to default");
-    const int cmd = static_cast<int>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                                                    screen_pt.x, screen_pt.y, 0, hwnd, nullptr));
-    DestroyMenu(menu);
-    return cmd;
+    specs.emplace_back(L"", 0, true);
+    specs.emplace_back(L"Auto-fit all columns", static_cast<int>(kMenuAutoFitAll));
+    specs.emplace_back(L"Reset columns to default", static_cast<int>(kMenuResetDefaults));
+    return show_themed_menu(hwnd, theme, fonts, dpi, screen_pt, specs);
 }
 
 inline uint32_t sanitize_mask(uint32_t mask, uint32_t default_mask, int count)

@@ -28,7 +28,7 @@ Items intentionally not faked in v1; documented honestly until implemented:
 - Optional "Open Windows Task Manager" native bypass (launching Windows `taskmgr.exe` while
   the IFEO hook is enabled) and per-user vs per-machine IFEO scope detection in Settings.
 - Interactive verification of the column header right-click popup and the live
-  `IDC_SIZEWE` cursor/drag with real mouse capture (native `TrackPopupMenu`/`WM_SETCURSOR`
+  `IDC_SIZEWE` cursor/drag with real mouse capture (custom popup themed menu/`WM_SETCURSOR`
   need a real HWND; headless flows cover divider drag, double-click auto-fit, hide/show and
   reset through the same handlers).
 - Column auto-fit width for Details `Path` is clamped to the remaining table width (Path is

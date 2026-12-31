@@ -1284,7 +1284,8 @@ void procs_show_columns_menu(MainWindow& w, ProcessesViewState& st, POINT screen
     HWND hwnd = w.hwnd();
     if (!hwnd)
         return;
-    const int cmd = collayout::columns_popup_menu(hwnd, kProcsMenuLabels, kProcsColCount, st.col_mask, screen_pt);
+    const int cmd = collayout::columns_popup_menu(hwnd, w.theme(), w.fonts(), w.dpi(), kProcsMenuLabels,
+                                                  kProcsColCount, st.col_mask, screen_pt);
     if (cmd == 0)
         return;
     if (cmd >= static_cast<int>(collayout::kMenuColBase) && cmd < static_cast<int>(collayout::kMenuColBase) + kProcsColCount) {
@@ -1750,45 +1751,34 @@ void procs_show_popup(MainWindow& w, ProcessesViewState& st, POINT screen_pt)
             any_actionable = true;
     }
     const bool all_protected = list.empty() ? true : !any_actionable;
-    HMENU menu = CreatePopupMenu();
-    if (!menu)
-        return;
+    const bool prot = sel.valid && all_protected;
+    const bool has_window = procs_has_window(w, list);
+    std::vector<ThemedMenuSpec> specs;
     if (sel.valid) {
-        AppendMenuW(menu, MF_STRING, 1, sel.suspended ? L"Resume" : L"Suspend");
-        HMENU prio = CreatePopupMenu();
-        if (prio) {
-            AppendMenuW(prio, MF_STRING, 21, L"Normal");
-            AppendMenuW(prio, MF_STRING, 22, L"Below normal");
-            AppendMenuW(prio, MF_STRING, 23, L"High");
-            AppendMenuW(prio, MF_STRING, 24, L"Idle");
-            AppendMenuW(prio, MF_STRING, 25, L"Above normal");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(prio), L"Priority");
-        }
-        AppendMenuW(menu, MF_STRING, 10, L"End task");
-        AppendMenuW(menu, MF_STRING, 3, L"End process tree");
-        AppendMenuW(menu, MF_STRING, 11, L"Restart process");
-        AppendMenuW(menu, MF_STRING, 12, procs_has_window(w, list) ? L"Bring to front" : L"Bring to front (no window)");
-        AppendMenuW(menu, MF_STRING, 13, L"Always for this app\u2026");
-        AppendMenuW(menu, MF_STRING, 4, L"Create dump");
-        AppendMenuW(menu, MF_STRING, 5, L"Analyze wait chain");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING, 6, L"Open file location");
-        AppendMenuW(menu, MF_STRING, 7, L"Properties");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        specs.emplace_back(sel.suspended ? L"Resume" : L"Suspend", 1, false, false, !prot);
+        std::vector<ThemedMenuSpec> prio;
+        prio.emplace_back(L"Normal", 21);
+        prio.emplace_back(L"Below normal", 22);
+        prio.emplace_back(L"High", 23);
+        prio.emplace_back(L"Idle", 24);
+        prio.emplace_back(L"Above normal", 25);
+        specs.emplace_back(L"Priority", 0);
+        specs.back().submenu = std::move(prio);
+        specs.emplace_back(L"End task", 10, false, false, !prot);
+        specs.emplace_back(L"End process tree", 3, false, false, !prot);
+        specs.emplace_back(L"Restart process", 11, false, false, !prot);
+        specs.emplace_back(has_window ? L"Bring to front" : L"Bring to front (no window)", 12,
+                           false, false, has_window);
+        specs.emplace_back(L"Always for this app\u2026", 13);
+        specs.emplace_back(L"Create dump", 4, false, false, !prot);
+        specs.emplace_back(L"Analyze wait chain", 5);
+        specs.emplace_back(L"", 0, true);
+        specs.emplace_back(L"Open file location", 6);
+        specs.emplace_back(L"Properties", 7);
+        specs.emplace_back(L"", 0, true);
     }
-    AppendMenuW(menu, MF_STRING, 8, L"Export CSV");
-    if (sel.valid && all_protected) {
-        EnableMenuItem(menu, 1, MF_BYCOMMAND | MF_GRAYED);
-        EnableMenuItem(menu, 3, MF_BYCOMMAND | MF_GRAYED);
-        EnableMenuItem(menu, 10, MF_BYCOMMAND | MF_GRAYED);
-        EnableMenuItem(menu, 11, MF_BYCOMMAND | MF_GRAYED);
-        EnableMenuItem(menu, 4, MF_BYCOMMAND | MF_GRAYED);
-    }
-    if (sel.valid && !procs_has_window(w, list))
-        EnableMenuItem(menu, 12, MF_BYCOMMAND | MF_GRAYED);
-    const int cmd = static_cast<int>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                                                    screen_pt.x, screen_pt.y, 0, hwnd, nullptr));
-    DestroyMenu(menu);
+    specs.emplace_back(L"Export CSV", 8);
+    const int cmd = show_themed_menu(hwnd, w.theme(), w.fonts(), w.dpi(), screen_pt, specs);
     if (cmd != 0)
         procs_handle_action(w, st, cmd, sel, &list);
 }
