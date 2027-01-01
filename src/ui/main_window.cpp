@@ -641,6 +641,22 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         }
         return 0;
     }
+    case WM_APP_SHELL_TOGGLE: {
+        std::unique_ptr<ShellToggleMessage> msg(reinterpret_cast<ShellToggleMessage*>(lparam));
+        shell_toggle_busy_ = false;
+        if (msg) {
+            if (msg->ok)
+                set_status(msg->target
+                               ? L"Explorer integration enabled. Restart Explorer to refresh the menu."
+                               : L"Explorer integration disabled.");
+            else
+                set_status(msg->error.empty() ? L"Could not change Explorer integration." : msg->error);
+            refresh_shell_integration();
+            if (hwnd_)
+                InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    }
     case WM_DROPFILES: {
         HDROP drop = reinterpret_cast<HDROP>(wparam);
         wchar_t buf[1024] = {};
@@ -2634,17 +2650,38 @@ void MainWindow::refresh_shell_integration()
 
 void MainWindow::do_shell_integration_toggle()
 {
+    if (shell_toggle_busy_)
+        return;
     const bool target = !settings_view_.shell_integration_enabled;
-    std::wstring err;
-    const bool ok = shell_integration_set_enabled(target, exe_path(), err);
-    if (ok)
-        set_status(target ? L"Explorer integration enabled. Restart Explorer to refresh the menu."
-                          : L"Explorer integration disabled.");
-    else
-        set_status(err.empty() ? L"Could not change Explorer integration." : err);
-    refresh_shell_integration();
+    const std::wstring exe = exe_path();
+    if (!hwnd_) {
+        // Windowless harness/test seam: synchronous, no message loop.
+        std::wstring err;
+        const bool ok = shell_integration_set_enabled(target, exe, err);
+        if (ok)
+            set_status(target ? L"Explorer integration enabled. Restart Explorer to refresh the menu."
+                              : L"Explorer integration disabled.");
+        else
+            set_status(err.empty() ? L"Could not change Explorer integration." : err);
+        refresh_shell_integration();
+        return;
+    }
+    // Sparse-package registration runs hidden PowerShell (can take seconds):
+    // keep the UI responsive and settle through WM_APP_SHELL_TOGGLE.
+    shell_toggle_busy_ = true;
+    set_status(target ? L"Enabling Explorer integration\u2026"
+                      : L"Disabling Explorer integration\u2026");
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
+    const HWND hwnd = hwnd_;
+    std::thread([hwnd, target, exe]() {
+        std::wstring err;
+        const bool ok = shell_integration_set_enabled(target, exe, err);
+        auto* msg = new ShellToggleMessage{ ok, target, std::move(err) };
+        if (!hwnd || !PostMessageW(hwnd, MainWindow::WM_APP_SHELL_TOGGLE, 0,
+                                   reinterpret_cast<LPARAM>(msg)))
+            delete msg;
+    }).detach();
 }
 
 void MainWindow::refresh_services()

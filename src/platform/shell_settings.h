@@ -22,3 +22,10 @@ struct ShellIntegrationState {
 ShellIntegrationState shell_integration_query(const std::wstring& exe_path);
 
 bool shell_integration_set_enabled(bool enable, const std::wstring& exe_path, std::wstring& error);
+
+// Pure package-identity helpers (unit tested without registry access).
+// Sparse package full name starts with the exact installed app version:
+// LightTaskMgr.ShellExtension_<major>.<minor>.<patch>.0_...
+std::wstring shell_package_name_prefix_for(const std::wstring& version);
+bool shell_package_name_matches_version(const std::wstring& name, const std::wstring& version);
+bool shell_package_root_matches(const std::wstring& root, const std::wstring& dir);

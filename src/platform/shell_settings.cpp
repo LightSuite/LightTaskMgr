@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "../app_version.h"
 #include "util.h"
 
 namespace {
@@ -115,7 +116,7 @@ bool approved_value_exists()
                         &size) == ERROR_SUCCESS;
 }
 
-bool package_registered()
+bool package_registered_any()
 {
     const wchar_t* path =
         L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
@@ -133,6 +134,41 @@ bool package_registered()
         if (rc == ERROR_SUCCESS &&
             _wcsnicmp(name, L"LightTaskMgr.ShellExtension_",
                       std::size(L"LightTaskMgr.ShellExtension_") - 1) == 0) {
+            found = true;
+            break;
+        }
+    }
+    RegCloseKey(key);
+    return found;
+}
+
+bool package_registered_for(const std::wstring& dir)
+{
+    const wchar_t* path =
+        L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_READ, &key) != ERROR_SUCCESS)
+        return false;
+    bool found = false;
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[512] = L"";
+        DWORD len = static_cast<DWORD>(std::size(name));
+        const LSTATUS rc =
+            RegEnumKeyExW(key, index, name, &len, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS)
+            break;
+        if (rc != ERROR_SUCCESS ||
+            !shell_package_name_matches_version(name, LIGHTTASKMGR_VERSION_WIDE))
+            continue;
+        if (dir.empty()) {
+            found = true;
+            break;
+        }
+        std::wstring root;
+        if (!reg_get_string(HKEY_CURRENT_USER, (std::wstring(path) + L"\\" + name).c_str(),
+                            L"PackageRootFolder", root))
+            continue;
+        if (shell_package_root_matches(root, dir)) {
             found = true;
             break;
         }
@@ -222,19 +258,49 @@ std::wstring dll_path_for(const std::wstring& dir)
 
 } // namespace
 
+std::wstring shell_package_name_prefix_for(const std::wstring& version)
+{
+    return L"LightTaskMgr.ShellExtension_" + version + L".0_";
+}
+
+bool shell_package_name_matches_version(const std::wstring& name, const std::wstring& version)
+{
+    const std::wstring prefix = shell_package_name_prefix_for(version);
+    return name.size() >= prefix.size() &&
+           _wcsnicmp(name.c_str(), prefix.c_str(), prefix.size()) == 0;
+}
+
+bool shell_package_root_matches(const std::wstring& root, const std::wstring& dir)
+{
+    auto normalize = [](std::wstring s) {
+        for (wchar_t& c : s) {
+            if (c == L'/')
+                c = L'\\';
+        }
+        while (s.size() > 1 && s.back() == L'\\')
+            s.pop_back();
+        return s;
+    };
+    const std::wstring a = normalize(root);
+    const std::wstring b = normalize(dir);
+    return !a.empty() && !b.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
 ShellIntegrationState shell_integration_query(const std::wstring& exe_path)
 {
     ShellIntegrationState st;
     const std::wstring dir = ext_dir_for(exe_path);
     const std::wstring dll = dll_path_for(dir);
     st.files_present = file_exists(dll);
-    st.package_registered = package_registered();
+    st.package_registered = package_registered_for(dir);
     st.clsid_registered = clsid_points_to(dll);
     st.approved = approved_value_exists();
     st.enabled = st.package_registered && st.clsid_registered && st.approved;
     if (!st.enabled) {
         if (!st.files_present)
             st.detail = L"Shell extension files are missing next to LightTaskMgr.";
+        else if (!st.package_registered && st.clsid_registered && st.approved)
+            st.detail = L"Explorer integration update required.";
         else if (!st.package_registered || !st.clsid_registered || !st.approved)
             st.detail = L"Explorer integration is off.";
         else
@@ -278,7 +344,7 @@ bool shell_integration_set_enabled(bool enable, const std::wstring& exe_path, st
             error = L"Could not register the Explorer shell extension keys.";
             return false;
         }
-        if (!package_registered()) {
+        if (!package_registered_for(dir)) {
             const std::wstring msix = join_path(dir, L"LightTaskMgr.identity.msix");
             const std::wstring cer = join_path(dir, L"ltm-sign.cer");
             if (!file_exists(msix)) {
@@ -312,7 +378,7 @@ bool shell_integration_set_enabled(bool enable, const std::wstring& exe_path, st
     }
 
     bool ok = true;
-    if (package_registered()) {
+    if (package_registered_any()) {
         const std::wstring script =
             L"$p = Get-AppxPackage -Name '" + std::wstring(kPackageName) +
             L"' -ErrorAction SilentlyContinue; "

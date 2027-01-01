@@ -118,6 +118,7 @@ public:
     static constexpr UINT WM_APP_SYSINFO = WM_APP + 27;
     static constexpr UINT WM_APP_SHELL_REQUEST = WM_APP + 28;
     static constexpr UINT WM_APP_DIRECT_ACTION = WM_APP + 29;
+    static constexpr UINT WM_APP_SHELL_TOGGLE = WM_APP + 30;
 
     struct FinderMessage {
         FileLockScanResult result;
@@ -128,6 +129,11 @@ public:
         bool ok = false;
         std::wstring message;
         std::wstring title;
+    };
+    struct ShellToggleMessage {
+        bool ok = false;
+        bool target = false;
+        std::wstring error;
     };
     struct SysInfoMessage {
         uint64_t services_seq = 0;
@@ -584,6 +590,7 @@ private:
     core::ProBalanceConfig probalance_cfg_;
     std::wstring probalance_notice_;
     uint32_t probalance_notice_pid_ = 0;
+    bool shell_toggle_busy_ = false;
     bool boost_pending_ = false;
     bool boost_seen_busy_ = false;
     ULONGLONG boost_request_tick_ = 0;
