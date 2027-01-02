@@ -71,7 +71,7 @@ static core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* n
 static void test_identity_and_dev()
 {
     // Version single source.
-    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.3.4");
+    CHECK(std::string(LIGHTTASKMGR_VERSION_ANSI) == "1.3.5");
 
     // DEV exe name detection.
     CHECK(ltm_exe_name_is_dev(L"C:\\Apps\\LightTaskMgr-DEV.exe"));
@@ -2058,15 +2058,15 @@ int main()
     test_process_icons();
     test_taskmgr_cli_and_shortcuts();
     // Shell package identity helpers: version-exact prefix + external root.
-    CHECK(shell_package_name_prefix_for(L"1.3.4") ==
-          L"LightTaskMgr.ShellExtension_1.3.4.0_");
+    CHECK(shell_package_name_prefix_for(L"1.3.5") ==
+          L"LightTaskMgr.ShellExtension_1.3.5.0_");
     CHECK(shell_package_name_matches_version(
-        L"LightTaskMgr.ShellExtension_1.3.4.0_x64__dzx76phksm21m", L"1.3.4"));
+        L"LightTaskMgr.ShellExtension_1.3.5.0_x64__dzx76phksm21m", L"1.3.5"));
     CHECK(!shell_package_name_matches_version(
-        L"LightTaskMgr.ShellExtension_1.3.3.0_x64__dzx76phksm21m", L"1.3.4"));
+        L"LightTaskMgr.ShellExtension_1.3.4.0_x64__dzx76phksm21m", L"1.3.5"));
     CHECK(!shell_package_name_matches_version(
-        L"LightTaskMgr.ShellExtension_1.3.40.0_x64__x", L"1.3.4"));
-    CHECK(!shell_package_name_matches_version(L"Other_1.3.4.0_x64", L"1.3.4"));
+        L"LightTaskMgr.ShellExtension_1.3.50.0_x64__x", L"1.3.5"));
+    CHECK(!shell_package_name_matches_version(L"Other_1.3.5.0_x64", L"1.3.5"));
     CHECK(shell_package_root_matches(L"C:\\Program Files\\LightTaskMgr\\",
                                      L"c:/program files/lighttaskmgr"));
     CHECK(!shell_package_root_matches(L"C:\\Program Files\\Other",
