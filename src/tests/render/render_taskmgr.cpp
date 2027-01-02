@@ -888,6 +888,9 @@ core::ProcessInfo make_proc(uint32_t pid, uint32_t ppid, const wchar_t* name, co
     p.user = user;
     p.cmdline = std::wstring(L"\"") + path + L"\"";
     p.working_set = mem_mb * kMB;
+    // Deterministic lifetime peak above the current working set so the Peak
+    // usage column differs from Memory in renders/flows.
+    p.peak_working_set = (mem_mb + 12 + (pid % 9)) * kMB;
     p.private_bytes = (mem_mb * 3 / 4) * kMB;
     p.cpu_percent = cpu;
     p.cpu_time_100ns = (static_cast<uint64_t>(pid) * 1234567ULL) + 42000000ULL;
@@ -1440,6 +1443,8 @@ const struct {
     { L"settings-probalance", MainWindow::PageSettings },
     { L"perf-percore", MainWindow::PagePerformance },
     { L"perf-single-core", MainWindow::PagePerformance },
+    { L"performance-all", MainWindow::PagePerformance },
+    { L"performance-all-scrolled", MainWindow::PagePerformance },
     { L"header-busy", MainWindow::PageProcesses },
     { L"rules", MainWindow::PageRules },
     { L"finder", MainWindow::PageFinder },
@@ -1485,6 +1490,7 @@ void init_window(RenderWindow& ctx, bool dark, int dpi)
     w.search_edit_ = TextEdit{};
     w.status_.clear();
     w.status_sticky_ = false;
+    w.caret_blink_ = CaretBlink{};
     w.processes_view_ = ProcessesViewState{};
     w.performance_view_ = PerformanceViewState{};
     w.history_view_ = HistoryViewState{};
@@ -1583,6 +1589,18 @@ void apply_main_case(RenderWindow& ctx, const wchar_t* screen)
         w.performance_view_.selected_kind = 0;
         w.settings_.perf_cpu_mode = 2;
         w.settings_.perf_cpu_core = 5;
+    }
+    if (wcscmp(screen, L"performance-all") == 0 || wcscmp(screen, L"performance-all-scrolled") == 0) {
+        w.settings_.perf_all_graphs = true;
+        if (wcscmp(screen, L"performance-all-scrolled") == 0) {
+            const platform::DiskPerf d0 = w.perf_data_.disks.empty() ? platform::DiskPerf{} : w.perf_data_.disks[0];
+            const platform::GpuPerf g0 = w.perf_data_.gpus.empty() ? platform::GpuPerf{} : w.perf_data_.gpus[0];
+            for (int i = 0; i < 6; ++i)
+                w.perf_data_.disks.push_back(d0);
+            for (int i = 0; i < 2; ++i)
+                w.perf_data_.gpus.push_back(g0);
+            w.performance_view_.all_scroll = w.s(300);
+        }
     }
     if (wcscmp(screen, L"header-busy") == 0) {
         w.cleaner_.running = true;
@@ -2280,14 +2298,18 @@ void ux_click_point(MainWindow& w, POINT pt)
 
 void ux_type_search(MainWindow& w, const std::wstring& text)
 {
-    ux_click(w, w.lt_.search); // focus the search box and select all existing text
+    // Click focuses the field; double click selects all existing text (single
+    // click only places the caret), so typing replaces the old filter.
+    ux_click(w, w.lt_.search);
+    w.on_lbutton_dblclk(center_of(w.lt_.search));
     for (wchar_t ch : text)
         w.on_char(ch);
 }
 
 void ux_clear_search(MainWindow& w)
 {
-    ux_click(w, w.lt_.search); // select all
+    ux_click(w, w.lt_.search);
+    w.on_lbutton_dblclk(center_of(w.lt_.search));
     w.on_key_down(VK_BACK);
 }
 
@@ -2535,7 +2557,7 @@ void ux_flow_processes(UxCtx& ux)
             w.on_mouse_move(POINT{ p.x + 1, p.y });
             w.on_lbutton_up(p);
             bool zero_widths = true;
-            for (int i = 0; i < 7; ++i)
+            for (int i = 0; i < 9; ++i)
                 if (st.col_widths[i] != 0 || w.settings().process_col_widths[i] != 0)
                     zero_widths = false;
             const int name_click = static_cast<int>(st.col_rects[0].right - st.col_rects[0].left);
@@ -2602,14 +2624,14 @@ void ux_flow_processes(UxCtx& ux)
         }
     }
 
-    // Double-click on the Status divider auto-fits the Status column (clamped).
+    // Double-click on the Peak usage divider auto-fits that column (clamped).
     {
         ProcessesViewState& st = w.processes_view_;
         int di = -1;
         for (int i = 0; i < st.divider_count; ++i)
-            if (st.divider_col[i] == 1)
+            if (st.divider_col[i] == 7)
                 di = i;
-        const int before = di >= 0 ? static_cast<int>(st.col_rects[1].right - st.col_rects[1].left) : 0;
+        const int before = di >= 0 ? static_cast<int>(st.col_rects[7].right - st.col_rects[7].left) : 0;
         if (di >= 0) {
             const POINT p{ st.divider_x[di], (st.header_row.top + st.header_row.bottom) / 2 };
             w.on_mouse_move(p);
@@ -2618,12 +2640,12 @@ void ux_flow_processes(UxCtx& ux)
             w.on_mouse_move(p);
             w.on_lbutton_down(p);
             w.on_lbutton_up(p);
-            const int after = static_cast<int>(st.col_rects[1].right - st.col_rects[1].left);
-            const int logical = w.settings().process_col_widths[1];
-            const bool ok = before > 0 && after != before && logical >= kProcsMinWidths[1] && logical <= 600 &&
+            const int after = static_cast<int>(st.col_rects[7].right - st.col_rects[7].left);
+            const int logical = w.settings().process_col_widths[7];
+            const bool ok = before > 0 && after != before && logical >= kProcsMinWidths[7] && logical <= 600 &&
                             std::abs(after - w.s(logical)) <= 1 && !st.drag_resize;
             ux_check(ux, flow, "column-autofit-dblclick", ok,
-                     "status_px=" + std::to_string(before) + "->" + std::to_string(after) + " logical=" +
+                     "peak_px=" + std::to_string(before) + "->" + std::to_string(after) + " logical=" +
                          std::to_string(logical));
         } else {
             ux_check(ux, flow, "column-autofit-dblclick", false, "divider not found");
@@ -2641,25 +2663,91 @@ void ux_flow_processes(UxCtx& ux)
         const bool shown = (w.settings().process_col_mask & (1u << 3)) != 0 && st.col_rects[3].right > st.col_rects[3].left;
         procs_autofit_all(w, st);
         bool fit_ok = true;
-        for (int i = 1; i < 7; ++i) {
+        for (int i = 1; i < 9; ++i) {
+            if (i == 1)
+                continue; // retired Status slot
             if (w.settings().process_col_widths[i] < kProcsMinWidths[i] ||
                 w.settings().process_col_widths[i] > collayout::kMaxWidthLogical)
                 fit_ok = false;
         }
         procs_reset_columns(w, st);
         bool reset_ok = st.col_mask == kProcsDefaultMask && w.settings().process_col_mask == kProcsDefaultMask;
-        for (int i = 0; i < 7; ++i) {
+        reset_ok = reset_ok && (st.col_mask & (1u << 1)) == 0 && st.col_rects[1].right == st.col_rects[1].left;
+        for (int i = 0; i < 9; ++i) {
             if (st.col_widths[i] != 0 || w.settings().process_col_widths[i] != 0)
                 reset_ok = false;
         }
-        const int exp[6] = { 96, 64, 104, 84, 76, 58 };
-        for (int i = 1; i < 7; ++i) {
-            if (static_cast<int>(st.col_rects[i].right - st.col_rects[i].left) != w.s(exp[i - 1]))
+        const int exp[9] = { 0, 0, 64, 104, 84, 76, 58, 92, 84 };
+        for (int i = 2; i < 9; ++i) {
+            if (static_cast<int>(st.col_rects[i].right - st.col_rects[i].left) != w.s(exp[i]))
                 reset_ok = false;
         }
         ux_check(ux, flow, "column-visibility-reset", hidden && shown && fit_ok && reset_ok,
                  "hidden=" + std::to_string((int)hidden) + " shown=" + std::to_string((int)shown) +
                      " fit=" + std::to_string((int)fit_ok) + " reset=" + std::to_string((int)reset_ok));
+    }
+    // New columns: Peak usage (max) + CPU time (sum) visible by default, Status
+    // gone from headers/menu/mask, formatted cells, sortable headers, hide/show.
+    {
+        ProcessesViewState& st = w.processes_view_;
+        procs_build(w, st);
+        const bool defaults_ok = st.col_mask == kProcsDefaultMask && (st.col_mask & (1u << 1)) == 0 &&
+                                 (st.col_mask & ((1u << 7) | (1u << 8))) == ((1u << 7) | (1u << 8)) &&
+                                 st.visible_count == 8 && kProcsHeaders[1][0] == L'\0' &&
+                                 kProcsMenuLabels[1][0] == L'\0' &&
+                                 st.col_rects[7].right > st.col_rects[7].left &&
+                                 st.col_rects[8].right > st.col_rects[8].left;
+        const core::ProcessInfo* p4100 = core::find_process(w.snapshot_, 4100);
+        const core::ProcessInfo* p4120 = core::find_process(w.snapshot_, 4120);
+        const core::AppGroup* edge = nullptr;
+        for (const core::AppGroup& g : st.display_groups) {
+            if (g.main_pid == 4100)
+                edge = &g;
+        }
+        bool cells_ok = false, agg_ok = false;
+        if (p4100 && p4120 && edge) {
+            const std::wstring peak_txt = procs_proc_cell(w, *p4100, 7).text;
+            const std::wstring cpu_txt = procs_proc_cell(w, *p4120, 8).text;
+            cells_ok = peak_txt == core::format_bytes(p4100->peak_working_set) &&
+                       peak_txt != core::format_bytes(p4100->working_set) &&
+                       cpu_txt == core::format_cpu_time(p4120->cpu_time_100ns) &&
+                       procs_group_cell(w, *edge, false, 7).text == core::format_bytes(edge->aggregate.peak_working_set) &&
+                       procs_group_cell(w, *edge, false, 8).text == core::format_cpu_time(edge->aggregate.cpu_time_100ns);
+            const uint64_t exp_peak = std::max(p4100->peak_working_set, p4120->peak_working_set);
+            const uint64_t exp_cpu = p4100->cpu_time_100ns + p4120->cpu_time_100ns;
+            agg_ok = edge->aggregate.peak_working_set == exp_peak && edge->aggregate.cpu_time_100ns == exp_cpu &&
+                     edge->pids.size() == 2;
+        }
+        ux_click(w, st.col_rects[7]);
+        const bool peak_sort = st.sort_key == core::ProcessSortKey::PeakWorkingSet && st.sort_desc;
+        ux_click(w, st.col_rects[8]);
+        const bool cpu_sort = st.sort_key == core::ProcessSortKey::CpuTime && st.sort_desc;
+        procs_toggle_column(w, st, 8);
+        const bool hidden_new = (st.col_mask & (1u << 8)) == 0 && st.col_rects[8].right <= st.col_rects[8].left &&
+                                (w.settings().process_col_mask & (1u << 8)) == 0;
+        procs_toggle_column(w, st, 8);
+        const bool shown_new = (st.col_mask & (1u << 8)) != 0 && st.col_rects[8].right > st.col_rects[8].left;
+        procs_toggle_column(w, st, 1); // retired Status cannot be turned on
+        const bool status_off = (st.col_mask & (1u << 1)) == 0 && (w.settings().process_col_mask & (1u << 1)) == 0;
+        procs_reset_columns(w, st);
+        // Restore default CPU-desc sort expected by later steps.
+        ux_click(w, st.col_rects[2]);
+        if (!(st.sort_key == core::ProcessSortKey::Cpu && st.sort_desc)) {
+            st.sort_key = core::ProcessSortKey::Cpu;
+            st.sort_desc = true;
+            w.settings().process_sort_key = static_cast<int>(core::ProcessSortKey::Cpu);
+            w.settings().process_sort_desc = true;
+            w.settings().process_sort_explicit = true;
+            procs_build(w, st);
+        }
+        ux_check(ux, flow, "peak-cpu-time-columns",
+                 defaults_ok && cells_ok && agg_ok && peak_sort && cpu_sort && hidden_new && shown_new &&
+                     status_off,
+                 "defaults=" + std::to_string((int)defaults_ok) + " cells=" + std::to_string((int)cells_ok) +
+                     " agg=" + std::to_string((int)agg_ok) + " sort=" + std::to_string((int)peak_sort) +
+                     "/" + std::to_string((int)cpu_sort) + " hide=" + std::to_string((int)hidden_new) +
+                     " show=" + std::to_string((int)shown_new) + " status_off=" +
+                     std::to_string((int)status_off));
     }
 
     // Hold-and-drag a column header horizontally reorders the columns (live).
@@ -2674,13 +2762,69 @@ void ux_flow_processes(UxCtx& ux)
         w.on_mouse_move(pl);
         const bool dragging = st.reorder_drag_col == 2;
         w.on_lbutton_up(pl);
-        const bool reordered = st.col_order[0] == 2 && st.col_order[1] == 0 &&
+        // Slot 1 is retired Status (hidden), so visible order is [CPU, Name, ...]
+        // while col_order keeps the hidden slot in place.
+        const bool reordered = st.col_order[0] == 2 && st.col_order[2] == 0 && st.col_order[1] == 1 &&
                                w.settings().process_col_order[0] == 2 && st.reorder_drag_col < 0;
         procs_reset_columns(w, st);
         const bool reset_order = st.col_order[0] == 0 && w.settings().process_col_order[0] == 0;
         ux_check(ux, flow, "column-reorder-drag", dragging && reordered && reset_order,
                  "drag=" + std::to_string((int)dragging) + " order0=" + std::to_string(st.col_order[0]) +
                      " reset=" + std::to_string((int)reset_order));
+    }
+
+    // Editable search field: single click places the caret under the pointer
+    // and arms visible blinking immediately, double click selects all, single
+    // click after selection clears it, typing replaces the selection.
+    {
+        w.search_edit_.set(L"abcdefgh");
+        w.search_edit_.active = false;
+        w.focus_ = MainWindow::FocusNone;
+        w.sync_caret_blink(false);
+        const int mid_y = (w.lt_.search.top + w.lt_.search.bottom) / 2;
+        const int inner_l = w.lt_.search.left + w.s(10);
+        const POINT pr{ w.lt_.search.right - w.s(6), mid_y };
+        w.on_mouse_move(pr);
+        w.on_lbutton_down(pr);
+        w.on_lbutton_up(pr);
+        const bool click_right = w.focus_ == MainWindow::FocusSearch && w.search_edit_.active &&
+                                 w.search_edit_.caret == 8 && !w.search_edit_.has_selection();
+        const bool blink_on = w.caret_blink_.active && w.caret_blink_.visible &&
+                              w.caret_blink_.interval_ms > 0;
+        const int x3 = inner_l + static_cast<int>(text_measure(w.fonts().body, L"abc").cx);
+        w.on_lbutton_down(POINT{ x3, mid_y });
+        w.on_lbutton_up(POINT{ x3, mid_y });
+        const bool click_mid = w.search_edit_.caret == 3 && w.search_edit_.anchor == 3 &&
+                               !w.search_edit_.has_selection();
+        const bool dbl = w.on_lbutton_dblclk(POINT{ x3, mid_y });
+        const bool dbl_sel = dbl && w.search_edit_.has_selection() && w.search_edit_.caret == 8 &&
+                             w.search_edit_.anchor == 0 && w.caret_blink_.active && w.caret_blink_.visible;
+        w.on_lbutton_down(POINT{ inner_l, mid_y });
+        w.on_lbutton_up(POINT{ inner_l, mid_y });
+        const bool clear_sel = !w.search_edit_.has_selection() && w.search_edit_.caret == 0 &&
+                               w.search_edit_.anchor == 0 && w.caret_blink_.active && w.caret_blink_.visible;
+        w.on_lbutton_dblclk(POINT{ inner_l, mid_y });
+        w.on_char(L'x');
+        const bool replace = w.search_edit_.text == L"x" && w.search_edit_.caret == 1 &&
+                             w.search_edit_.anchor == 1;
+        // Blink timer phase flips on advance, stays visible/reset on input.
+        w.caret_blink_.advance(nullptr, 0);
+        const bool phase_off = !w.caret_blink_.visible;
+        w.sync_caret_blink(true);
+        const bool phase_reset = w.caret_blink_.visible;
+        w.on_lbutton_dblclk(POINT{ inner_l, mid_y });
+        w.search_edit_.clear();
+        w.search_edit_.active = false;
+        w.focus_ = MainWindow::FocusNone;
+        w.sync_caret_blink(false);
+        ux_check(ux, flow, "search-caret-click-dblclick",
+                 click_right && blink_on && click_mid && dbl_sel && clear_sel && replace &&
+                     phase_off && phase_reset,
+                 "click=" + std::to_string((int)click_right) + " blink=" + std::to_string((int)blink_on) +
+                     " mid=" + std::to_string((int)click_mid) + " dbl=" + std::to_string((int)dbl_sel) +
+                     " clear=" + std::to_string((int)clear_sel) + " replace=" +
+                     std::to_string((int)replace) + " phase=" + std::to_string((int)phase_off) +
+                     "/" + std::to_string((int)phase_reset));
     }
 
     // Free-text search "edge": Microsoft Edge + the PC Manager group's matching
@@ -2876,6 +3020,47 @@ void ux_flow_processes(UxCtx& ux)
         ux_check(ux, flow, "end-task", row >= 0 && selected && acted && w.status_ == L"Ended Spotify.",
                  "selected=" + std::to_string(w.processes_view_.selected_pid) + " calls=" +
                      std::to_string(g_fx.action_log.size() - log_before));
+    }
+
+    // More menu: Always on top page toggle (checked state, persistence, default off).
+    {
+        ProcessesViewState& st = w.processes_view_;
+        const ProcsSel sel = procs_resolve_selection(w, st);
+        const std::vector<ProcsSel> list = procs_resolve_selection_list(w, st);
+        auto find_item = [](const std::vector<ThemedMenuSpec>& specs, int id) -> const ThemedMenuSpec* {
+            for (const ThemedMenuSpec& e : specs) {
+                if (!e.separator && e.id == id)
+                    return &e;
+            }
+            return nullptr;
+        };
+        const int writes0 = g_fx.writes;
+        const std::vector<ThemedMenuSpec> specs = procs_menu_specs(w, sel, list);
+        const ThemedMenuSpec* item = find_item(specs, 30);
+        const bool default_off = item && item->text == L"Always on top" && !item->checked && item->enabled;
+        procs_handle_action(w, st, 30, sel, &list);
+        const bool on_ok = w.settings_.always_on_top && w.status_ == L"Always on top enabled." &&
+                           g_fx.writes == writes0 + 1 &&
+                           g_fx.last_written_text.find(L"always_on_top=1") != std::wstring::npos;
+        const std::vector<ThemedMenuSpec> specs_on = procs_menu_specs(w, sel, list);
+        const ThemedMenuSpec* item_on = find_item(specs_on, 30);
+        const bool checked_ok = item_on && item_on->checked;
+        procs_handle_action(w, st, 30, sel, &list);
+        const bool off_ok = !w.settings_.always_on_top && w.status_ == L"Always on top disabled." &&
+                            g_fx.writes == writes0 + 2 &&
+                            g_fx.last_written_text.find(L"always_on_top=0") != std::wstring::npos;
+        const std::vector<ThemedMenuSpec> specs_off = procs_menu_specs(w, sel, list);
+        const ThemedMenuSpec* item_off = find_item(specs_off, 30);
+        ProcsSel none;
+        std::vector<ProcsSel> no_list;
+        const std::vector<ThemedMenuSpec> specs_empty = procs_menu_specs(w, none, no_list);
+        const bool empty_ok = find_item(specs_empty, 30) != nullptr &&
+                              !specs_empty.empty() && !specs_empty.front().separator;
+        ux_check(ux, flow, "more-always-on-top",
+                 default_off && on_ok && checked_ok && off_ok && item_off && !item_off->checked && empty_ok,
+                 "default=" + std::to_string((int)default_off) + " on=" + std::to_string((int)on_ok) +
+                     " checked=" + std::to_string((int)checked_ok) + " off=" + std::to_string((int)off_ok) +
+                     " empty=" + std::to_string((int)empty_ok));
     }
 }
 
@@ -3660,6 +3845,42 @@ void ux_flow_features(UxCtx& ux)
             w.on_char(ch);
         ux_check(ux, flow, "rules-add-form", rs.form_active && rs.match_edit.text == L"notepad.exe",
                  "form=" + std::to_string((int)rs.form_active) + " text=" + std::to_string(rs.match_edit.text.size()));
+        // Rules match/affinity fields: single click caret under pointer,
+        // double click select all, visible blink armed immediately.
+        {
+            const int my = (rs.field_match.top + rs.field_match.bottom) / 2;
+            const POINT mp{ rs.field_match.left + w.s(10) +
+                                static_cast<int>(text_measure(w.fonts().body, L"note").cx),
+                            my };
+            w.on_mouse_move(mp);
+            w.on_lbutton_down(mp);
+            w.on_lbutton_up(mp);
+            const bool m_click = rs.form_focus == 0 && rs.match_edit.active && rs.match_edit.caret == 4 &&
+                                 !rs.match_edit.has_selection() && w.caret_blink_.active &&
+                                 w.caret_blink_.visible;
+            const bool m_dbl = w.on_lbutton_dblclk(mp) && rs.match_edit.caret == rs.match_edit.text.size() &&
+                               rs.match_edit.anchor == 0 && rs.match_edit.has_selection();
+            rs.affinity_edit.set(L"0xFF");
+            const int ay = (rs.field_affinity.top + rs.field_affinity.bottom) / 2;
+            const POINT ap{ rs.field_affinity.left + w.s(10), ay };
+            w.on_mouse_move(ap);
+            w.on_lbutton_down(ap);
+            w.on_lbutton_up(ap);
+            const bool a_click = rs.form_focus == 1 && rs.affinity_edit.active &&
+                                 rs.affinity_edit.caret == 0 && !rs.affinity_edit.has_selection() &&
+                                 w.caret_blink_.active && w.caret_blink_.visible;
+            const bool a_dbl = w.on_lbutton_dblclk(ap) && rs.affinity_edit.caret == 4 &&
+                               rs.affinity_edit.anchor == 0 && rs.affinity_edit.has_selection();
+            rs.affinity_edit.clear();
+            rs.form_focus = 0;
+            rs.match_edit.active = true;
+            rs.affinity_edit.active = false;
+            rs.match_edit.anchor = rs.match_edit.caret = rs.match_edit.text.size();
+            ux_check(ux, flow, "rules-fields-caret-click-dblclick",
+                     m_click && m_dbl && a_click && a_dbl,
+                     "match=" + std::to_string((int)m_click) + "/" + std::to_string((int)m_dbl) +
+                         " affinity=" + std::to_string((int)a_click) + "/" + std::to_string((int)a_dbl));
+        }
         ux_click(w, rs.btn_save);
         const bool added = w.settings_.rules.size() == 1 && w.settings_.rules[0].match == L"notepad.exe" &&
                            w.settings_.rules[0].enabled && w.settings_.rules[0].watchdog_enabled == false;
@@ -3853,6 +4074,42 @@ void ux_flow_features(UxCtx& ux)
         const bool opened = nav_ok && w.page_ == MainWindow::PageFinder && w.finder_view_.path_focused;
         ux_check(ux, flow, "finder-open", opened,
                  "page=" + std::to_string(w.page_) + " focused=" + std::to_string((int)w.finder_view_.path_focused));
+    }
+    {
+        // Finder path field: click caret respects horizontal scroll at the
+        // scrolled end, double click selects all, click after clears selection.
+        FinderViewState& fv = w.finder_view_;
+        const std::wstring longp =
+            L"C:\\Users\\Tester\\Documents\\Quarterly Reports\\Very Long Folder Name For Scrolling\\Final Budget 2026 - Approved Copy.xlsx";
+        fv.path_edit.set(longp);
+        fv.path_focused = true;
+        fv.path_edit.active = true;
+        const int py = (fv.path_field.top + fv.path_field.bottom) / 2;
+        const POINT pr{ fv.path_field.right - w.s(8), py };
+        w.on_mouse_move(pr);
+        w.on_lbutton_down(pr);
+        w.on_lbutton_up(pr);
+        const bool right_ok = fv.path_focused && fv.path_edit.active &&
+                              fv.path_edit.caret == longp.size() && !fv.path_edit.has_selection();
+        const POINT pl{ fv.path_field.left + w.s(11), py };
+        w.on_mouse_move(pl);
+        w.on_lbutton_down(pl);
+        w.on_lbutton_up(pl);
+        const size_t left_idx = fv.path_edit.caret;
+        const bool left_scrolled = left_idx > 0 && left_idx < longp.size() &&
+                                   !fv.path_edit.has_selection() && w.caret_blink_.active &&
+                                   w.caret_blink_.visible;
+        const bool dbl = w.on_lbutton_dblclk(pr) && fv.path_edit.anchor == 0 &&
+                         fv.path_edit.caret == longp.size() && fv.path_edit.has_selection() &&
+                         w.caret_blink_.active && w.caret_blink_.visible;
+        w.on_lbutton_down(pl);
+        w.on_lbutton_up(pl);
+        const bool cleared = !fv.path_edit.has_selection() && fv.path_edit.caret == left_idx;
+        ux_check(ux, flow, "finder-path-caret-click-dblclick",
+                 right_ok && left_scrolled && dbl && cleared,
+                 "right=" + std::to_string((int)right_ok) + " left_idx=" +
+                     std::to_string(left_idx) + "/" + std::to_string(longp.size()) +
+                     " dbl=" + std::to_string((int)dbl) + " cleared=" + std::to_string((int)cleared));
     }
     {
         FinderViewState& fv = w.finder_view_;
@@ -4791,6 +5048,166 @@ void ux_flow_unlocker(UxCtx& ux)
     }
 }
 
+void ux_flow_performance(UxCtx& ux)
+{
+    const std::string flow = "performance";
+    MainWindow& w = ux.rw.w;
+    init_window(ux.rw, false, 96);
+    ux_click(w, w.nav_item_rect(MainWindow::PagePerformance));
+    PerformanceViewState& st = w.performance_view_;
+    perfs_build(w, st);
+    const RECT page = w.lt_.page_area;
+
+    // 1) Default OFF: unchanged normal layout (left list + selected detail),
+    // header toggle present with standard button geometry, CPU right-click works.
+    {
+        const bool off_default = !w.settings_.perf_all_graphs;
+        const int btn_w = static_cast<int>(st.all_btn.right - st.all_btn.left);
+        const int btn_h = static_cast<int>(st.all_btn.bottom - st.all_btn.top);
+        const bool btn_geom = btn_h == w.s(32) && btn_w >= w.s(96) &&
+                              st.all_btn.right <= static_cast<int>(w.lt_.cleaner_pill.left) &&
+                              st.all_btn.left >= static_cast<int>(page.left) &&
+                              st.all_btn.top >= 0 && st.all_btn.bottom <= w.s(60);
+        const bool normal = st.list_rect.right - st.list_rect.left == w.s(260) && st.cards.size() == 7 &&
+                            st.all_tiles.empty() && st.main_rect.left == st.list_rect.right + w.s(12);
+        ux_check(ux, flow, "all-graphs-default-normal", off_default && btn_geom && normal,
+                 "off=" + std::to_string((int)off_default) + " btn=" + std::to_string(btn_w) + "x" +
+                     std::to_string(btn_h) + " cards=" + std::to_string(st.cards.size()));
+    }
+
+    // 2) Click toggles ON: persisted, full-width tile grid (CPU, Memory, 3 disks,
+    // GPU = 6 tiles), stats cards below, no overlap, fits default window.
+    bool persisted_on = false;
+    {
+        // The previous capture painted the normal layout, so the CPU graph
+        // right-click target is populated; it must remain active when OFF.
+        const bool cpu_rc = w.mouse_performance_down(center_of(st.cpu_graph_rect), true);
+        ux_click(w, st.all_btn);
+        persisted_on = w.settings_.perf_all_graphs &&
+                       g_fx.config_text.find(L"perf_all_graphs=1") != std::wstring::npos;
+        perfs_build(w, st);
+        bool tiles_ok = st.all_tiles.size() == 6;
+        const int expect_kinds[6] = { 0, 1, 2, 2, 2, 4 };
+        int max_tile_bottom = page.top;
+        for (size_t i = 0; i < st.all_tiles.size(); ++i) {
+            const auto& t = st.all_tiles[i];
+            if (i < 6 && t.kind != expect_kinds[i])
+                tiles_ok = false;
+            if (t.rect.left < page.left || t.rect.right > page.right || t.rect.top < page.top ||
+                t.rect.bottom > page.bottom)
+                tiles_ok = false;
+            max_tile_bottom = std::max(max_tile_bottom, static_cast<int>(t.rect.bottom));
+            for (size_t j = 0; j < i; ++j) {
+                const RECT& o = st.all_tiles[j].rect;
+                if (t.rect.left < o.right && o.left < t.rect.right && t.rect.top < o.bottom && o.top < t.rect.bottom)
+                    tiles_ok = false;
+            }
+        }
+        const bool stats_ok = st.all_cpu_stats.top >= max_tile_bottom + w.s(8) &&
+                              st.all_mem_stats.top == st.all_cpu_stats.top &&
+                              st.all_cpu_stats.right <= st.all_mem_stats.left &&
+                              st.all_disk_stats.top >= st.all_cpu_stats.bottom + w.s(8) &&
+                              st.all_gpu_stats.top == st.all_disk_stats.top &&
+                              st.all_gpu_stats.right == page.right &&
+                              st.all_content_h <= st.all_view_h &&
+                              st.all_track.right <= st.all_track.left;
+        const bool right_ignored = !w.mouse_performance_down(center_of(st.all_tiles[0].rect), true);
+        ux_check(ux, flow, "all-graphs-toggle-on",
+                 persisted_on && tiles_ok && stats_ok && right_ignored && cpu_rc &&
+                     st.list_rect.right <= st.list_rect.left,
+                 "tiles=" + std::to_string(st.all_tiles.size()) + " content_h=" +
+                     std::to_string(st.all_content_h) + " view_h=" + std::to_string(st.all_view_h) +
+                     " persisted=" + std::to_string((int)persisted_on) + " stats=" +
+                     std::to_string((int)stats_ok) + " cpu_rc=" + std::to_string((int)cpu_rc));
+    }
+
+    // 3) Click again toggles OFF: exact normal layout restored, persisted 0.
+    {
+        ux_click(w, st.all_btn);
+        const bool off = !w.settings_.perf_all_graphs &&
+                         g_fx.config_text.find(L"perf_all_graphs=0") != std::wstring::npos;
+        perfs_build(w, st);
+        const bool normal_restored = off && st.all_tiles.empty() && st.cards.size() == 7 &&
+                                     st.list_rect.right - st.list_rect.left == w.s(260) &&
+                                     st.main_rect.left == st.list_rect.right + w.s(12) &&
+                                     st.main_rect.right == page.right;
+        ux_check(ux, flow, "all-graphs-toggle-off", normal_restored && persisted_on,
+                 "off=" + std::to_string((int)off) + " cards=" + std::to_string(st.cards.size()) +
+                     " restored=" + std::to_string((int)normal_restored));
+    }
+
+    // 4) Keyboard: Tab focuses the toggle (focus ring), Enter/Space toggles,
+    // Escape clears focus; focus click clears it.
+    {
+        w.on_key_down(VK_TAB);
+        const bool focused = st.all_btn_focus;
+        w.on_key_down(VK_RETURN);
+        perfs_build(w, st);
+        const bool on_key = w.settings_.perf_all_graphs && st.all_tiles.size() == 6;
+        w.on_key_down(VK_SPACE);
+        perfs_build(w, st);
+        const bool off_key = !w.settings_.perf_all_graphs && st.cards.size() == 7;
+        w.on_key_down(VK_ESCAPE);
+        const bool cleared = !st.all_btn_focus;
+        ux_check(ux, flow, "all-graphs-keyboard", focused && on_key && off_key && cleared,
+                 "focus=" + std::to_string((int)focused) + " on=" + std::to_string((int)on_key) +
+                     " off=" + std::to_string((int)off_key) + " cleared=" + std::to_string((int)cleared));
+    }
+
+    // 5) Edge data: 0 disks/0 GPUs + NPU present, then many disks/GPUs with
+    // vertical scroll (wheel + track); tile/stats geometry stays ordered.
+    {
+        const platform::PerformanceData base = w.perf_data_;
+        platform::PerformanceData minimal;
+        minimal.cpu_percent = 12.0;
+        minimal.mem_total = base.mem_total;
+        minimal.mem_used = base.mem_used;
+        minimal.mem_used_percent = base.mem_used_percent;
+        minimal.npu_present = true;
+        minimal.npu_percent = 42.0;
+        w.perf_data_ = minimal;
+        w.settings_.perf_all_graphs = true;
+        st.all_scroll = 0;
+        perfs_build(w, st);
+        const size_t minimal_tiles = st.all_tiles.size();
+        const bool minimal_ok = minimal_tiles == 3 && st.all_tiles[0].kind == 0 &&
+                                st.all_tiles[1].kind == 1 && st.all_tiles[2].kind == 5 &&
+                                st.all_content_h <= st.all_view_h;
+        platform::PerformanceData many = base;
+        for (int i = 0; i < 3; ++i) {
+            many.disks.push_back(base.disks[static_cast<size_t>(i % base.disks.size())]);
+            many.disks.back().label = L"Disk " + std::to_wstring(many.disks.size() - 1);
+        }
+        many.gpus.push_back(base.gpus[0]);
+        many.gpus.back().name = L"GPU B";
+        w.perf_data_ = many;
+        st.all_scroll = 0;
+        perfs_build(w, st);
+        const size_t expect_tiles = 2 + many.disks.size() + many.gpus.size();
+        const size_t many_tiles = st.all_tiles.size();
+        const int many_content_h = st.all_content_h;
+        const int many_view_h = st.all_view_h;
+        const bool many_layout = many_tiles == expect_tiles && st.all_content_h > st.all_view_h &&
+                                 st.all_track.right > st.all_track.left &&
+                                 st.all_gpu_stats.bottom == page.top + st.all_content_h &&
+                                 st.all_gpu_stats.top >= st.all_cpu_stats.bottom;
+        const bool wheel_ok = w.wheel_performance(-WHEEL_DELTA, center_of(page)) && st.all_scroll > 0;
+        const int max_off = scroll_max(st.all_content_h, st.all_view_h);
+        const bool clamp_ok = w.wheel_performance(-WHEEL_DELTA * 100, center_of(page)) &&
+                              st.all_scroll == max_off;
+        w.perf_data_ = base;
+        w.settings_.perf_all_graphs = false;
+        st.all_scroll = 0;
+        perfs_build(w, st);
+        ux_check(ux, flow, "all-graphs-edge-devices",
+                 minimal_ok && many_layout && wheel_ok && clamp_ok,
+                 "minimal=" + std::to_string(minimal_tiles) + " many_tiles=" +
+                     std::to_string(many_tiles) + " content_h=" + std::to_string(many_content_h) +
+                     " view_h=" + std::to_string(many_view_h) +
+                     " wheel=" + std::to_string((int)wheel_ok));
+    }
+}
+
 int run_ux(const std::wstring& out_dir, const std::wstring& only)
 {
     std::error_code ec;
@@ -4849,6 +5266,10 @@ int run_ux(const std::wstring& out_dir, const std::wstring& only)
     if (want("unlocker")) {
         matched = true;
         ux_flow_unlocker(ux);
+    }
+    if (want("performance")) {
+        matched = true;
+        ux_flow_performance(ux);
     }
 
     std::printf("FLOWS_NOT_COVERED real process/service/startup/user enumeration and real mutations, UAC, live HWND inputs\n");

@@ -7,9 +7,11 @@
 
 #include "../app_version.h"
 #include "../core/alerts.h"
+#include "../core/caret_blink.h"
 #include "../core/file_lock.h"
 #include "../core/filter.h"
 #include "../core/format.h"
+#include "../core/memory_trim.h"
 #include "../core/history.h"
 #include "../core/icon_cache.h"
 #include "../core/probalance.h"
@@ -411,6 +413,79 @@ static void test_process_identity_and_status_sort()
     CHECK(tree.nodes[static_cast<size_t>(tree.rows[3].node)].pid == 13);
 }
 
+static void test_peak_and_cpu_time()
+{
+    // Peak usage and CPU time: per-process values sort, group/tree aggregates
+    // keep peak as the group maximum and CPU time as the member sum.
+    core::Snapshot s;
+    core::ProcessInfo root = make_proc(100, 0, L"app.exe");
+    root.display_name = L"App";
+    root.path = L"C:\\Apps\\app.exe";
+    root.session = 1;
+    root.peak_working_set = 300ULL * 1024 * 1024;
+    root.cpu_time_100ns = 120000000ULL; // 12 s
+    core::ProcessInfo child = make_proc(101, 100, L"app.exe");
+    child.display_name = L"App";
+    child.path = L"C:\\Apps\\app.exe";
+    child.session = 1;
+    child.peak_working_set = 500ULL * 1024 * 1024;
+    child.cpu_time_100ns = 300000000ULL; // 30 s
+    core::ProcessInfo other = make_proc(200, 0, L"other.exe");
+    other.peak_working_set = 200ULL * 1024 * 1024;
+    other.cpu_time_100ns = 500000000ULL; // 50 s
+    s.processes = { root, child, other };
+    core::WindowInfo wi;
+    wi.pid = 100;
+    wi.title = L"App Window";
+    s.windows.push_back(wi);
+    core::rebuild_groups(s);
+    const core::AppGroup* app = nullptr;
+    for (const core::AppGroup& g : s.groups) {
+        if (g.name == L"App")
+            app = &g;
+    }
+    CHECK(app != nullptr && app->pids.size() == 2);
+    if (app) {
+        CHECK(app->aggregate.peak_working_set == 500ULL * 1024 * 1024); // max, not sum
+        CHECK(app->aggregate.cpu_time_100ns == 420000000ULL);           // sum of members
+    }
+    CHECK(s.totals.peak_working_set == 500ULL * 1024 * 1024);
+    CHECK(s.totals.cpu_time_100ns == 920000000ULL);
+
+    std::vector<core::ProcessInfo> procs = s.processes;
+    core::sort_processes(procs, core::ProcessSortKey::PeakWorkingSet, true);
+    CHECK(procs[0].pid == 101 && procs[1].pid == 100 && procs[2].pid == 200);
+    core::sort_processes(procs, core::ProcessSortKey::PeakWorkingSet, false);
+    CHECK(procs[0].pid == 200 && procs[2].pid == 101);
+    core::sort_processes(procs, core::ProcessSortKey::CpuTime, true);
+    CHECK(procs[0].pid == 200 && procs[1].pid == 101 && procs[2].pid == 100);
+    core::sort_processes(procs, core::ProcessSortKey::CpuTime, false);
+    CHECK(procs[0].pid == 100 && procs[2].pid == 200);
+
+    std::vector<core::AppGroup> groups = s.groups;
+    core::sort_groups(groups, core::ProcessSortKey::PeakWorkingSet, true);
+    CHECK(groups.front().name == L"App"); // 500 MB peak beats other's 200 MB
+    core::sort_groups(groups, core::ProcessSortKey::CpuTime, true);
+    CHECK(groups.front().name == L"other.exe"); // 50 s > App 42 s sum
+
+    core::ProcessTree tree;
+    core::build_process_tree(s, {}, tree);
+    const core::TreeNode* root_node = nullptr;
+    for (const core::TreeNode& n : tree.nodes) {
+        if (n.pid == 100)
+            root_node = &n;
+    }
+    CHECK(root_node != nullptr);
+    if (root_node) {
+        CHECK(root_node->aggregate.peak_working_set == 500ULL * 1024 * 1024);
+        CHECK(root_node->aggregate.cpu_time_100ns == 420000000ULL);
+    }
+    core::sort_process_tree(tree, s, core::ProcessSortKey::PeakWorkingSet, false);
+    CHECK(tree.nodes[static_cast<size_t>(tree.rows.front().node)].pid == 200);
+    core::sort_process_tree(tree, s, core::ProcessSortKey::CpuTime, true);
+    CHECK(tree.nodes[static_cast<size_t>(tree.rows.front().node)].pid == 200);
+}
+
 static void test_filter()
 {
     ProcessFilter empty = parse_filter(L"   ");
@@ -715,6 +790,7 @@ static void test_settings()
     original.minimize_to_tray = false;
     original.show_tray = false;
     original.alerts_enabled = false;
+    original.always_on_top = true;
     original.window_w = 1500;
     original.window_h = 900;
     original.nav_page = 5;
@@ -724,10 +800,14 @@ static void test_settings()
     original.detail_sort_key = 6;
     original.detail_sort_desc = true;
     original.perf_show_kernel = true;
-    original.process_col_mask = 0x5Bu; // Name + Status + Disk + Network
-    const int pw[7] = { 0, 120, 70, 0, 90, 0, 60 };
-    for (int i = 0; i < 7; ++i)
+    original.perf_all_graphs = true;
+    original.process_col_mask = 0x1D5u; // Name + CPU + Disk + GPU + Peak + CPU time
+    const int pw[9] = { 0, 0, 70, 0, 90, 0, 60, 88, 76 };
+    for (int i = 0; i < 9; ++i)
         original.process_col_widths[i] = pw[i];
+    const int po[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    for (int i = 0; i < 9; ++i)
+        original.process_col_order[i] = po[i];
     original.detail_col_mask = 0x1A55u;
     const int dw[13] = { 150, 40, 0, 0, 36, 0, 0, 0, 0, 0, 0, 88, 0 };
     for (int i = 0; i < 13; ++i)
@@ -742,6 +822,7 @@ static void test_settings()
     CHECK(parsed.minimize_to_tray == original.minimize_to_tray);
     CHECK(parsed.show_tray == original.show_tray);
     CHECK(parsed.alerts_enabled == original.alerts_enabled);
+    CHECK(parsed.always_on_top == original.always_on_top);
     CHECK(parsed.window_w == original.window_w);
     CHECK(parsed.window_h == original.window_h);
     CHECK(parsed.nav_page == original.nav_page);
@@ -751,25 +832,76 @@ static void test_settings()
     CHECK(parsed.detail_sort_key == original.detail_sort_key);
     CHECK(parsed.detail_sort_desc == original.detail_sort_desc);
     CHECK(parsed.perf_show_kernel == original.perf_show_kernel);
+    CHECK(parsed.perf_all_graphs == original.perf_all_graphs);
     CHECK(parsed.process_col_mask == original.process_col_mask);
     CHECK(parsed.detail_col_mask == original.detail_col_mask);
-    for (int i = 0; i < 7; ++i)
+    for (int i = 0; i < 9; ++i) {
         CHECK(parsed.process_col_widths[i] == pw[i]);
+        CHECK(parsed.process_col_order[i] == po[i]);
+    }
     for (int i = 0; i < 13; ++i)
         CHECK(parsed.detail_col_widths[i] == dw[i]);
 
     // Column layout parsing validation: Name bit is forced on; malformed lists keep defaults.
     core::Settings defaults;
+    CHECK(!defaults.always_on_top); // default off
+    CHECK(!defaults.perf_all_graphs); // performance combined view default off
+    core::Settings allgraphs;
+    CHECK(core::settings_parse(L"perf_all_graphs=yes\r\n", allgraphs));
+    CHECK(allgraphs.perf_all_graphs);
+    core::Settings allgraphs_off;
+    allgraphs_off.perf_all_graphs = true;
+    CHECK(core::settings_parse(L"perf_all_graphs=0\r\n", allgraphs_off));
+    CHECK(!allgraphs_off.perf_all_graphs);
+    core::Settings allgraphs_bad;
+    CHECK(!core::settings_parse(L"perf_all_graphs=maybe\r\n", allgraphs_bad));
+    CHECK(!allgraphs_bad.perf_all_graphs);
+    core::Settings atop;
+    CHECK(core::settings_parse(L"always_on_top=yes\r\n", atop));
+    CHECK(atop.always_on_top);
+    core::Settings atop_bad;
+    CHECK(!core::settings_parse(L"always_on_top=maybe\r\n", atop_bad));
+    CHECK(!atop_bad.always_on_top);
+    // Legacy 7-column Processes layout migrates: old Status bit (bit 1) is
+    // dropped, widths/order remap to the stable 9-slot ids and the two new
+    // columns (Peak usage bit 7, CPU time bit 8) start visible.
+    CHECK(defaults.process_col_mask == 0x1FDu);
+    CHECK((defaults.process_col_mask & (1u << 1)) == 0);
+    CHECK((defaults.process_col_mask & (1u << 7)) != 0);
+    CHECK((defaults.process_col_mask & (1u << 8)) != 0);
     core::Settings cols = defaults;
     CHECK(core::settings_parse(L"process_col_mask=6\r\ndetail_col_mask=8190\r\n"
-                               L"process_col_widths=0,120,64,104,84,76,58\r\ndetail_col_widths=1,2,3\r\n",
+                               L"process_col_widths=0,120,64,104,84,76,58\r\n"
+                               L"process_col_order=0,2,1,3,4,5,6\r\n"
+                               L"detail_col_widths=1,2,3\r\n",
                                cols));
     CHECK((cols.process_col_mask & 1u) != 0);
-    CHECK(cols.process_col_mask == 7u);
+    CHECK((cols.process_col_mask & (1u << 1)) == 0);
+    CHECK((cols.process_col_mask & (1u << 2)) != 0);
+    CHECK((cols.process_col_mask & ((1u << 7) | (1u << 8))) == ((1u << 7) | (1u << 8)));
+    CHECK(cols.process_col_mask == ((1u << 0) | (1u << 2) | (1u << 7) | (1u << 8)));
     CHECK((cols.detail_col_mask & 1u) != 0);
     CHECK(cols.detail_col_mask == 0x1FFFu);
-    CHECK(cols.process_col_widths[1] == 120);
+    CHECK(cols.process_col_widths[0] == 0 && cols.process_col_widths[1] == 0);
+    CHECK(cols.process_col_widths[2] == 64 && cols.process_col_widths[3] == 104);
+    CHECK(cols.process_col_widths[6] == 58 && cols.process_col_widths[7] == 0 &&
+          cols.process_col_widths[8] == 0);
+    CHECK(cols.process_col_order[0] == 0 && cols.process_col_order[1] == 2 &&
+          cols.process_col_order[2] == 1 && cols.process_col_order[6] == 6 &&
+          cols.process_col_order[7] == 7 && cols.process_col_order[8] == 8);
     CHECK(cols.detail_col_widths[0] == 0 && cols.detail_col_widths[12] == 0);
+    // A current 9-slot layout preserves user-hidden Peak/CPU time and still
+    // forces Status off even if an old mask bit sneaks in.
+    core::Settings current;
+    CHECK(core::settings_parse(L"process_col_mask=7\r\n"
+                               L"process_col_widths=0,0,64,104,84,76,58,92,84\r\n"
+                               L"process_col_order=0,1,2,3,4,5,6,7,8\r\n",
+                               current));
+    CHECK(current.process_col_mask == 0x5u); // Name + CPU; Status cleared, new cols stay hidden
+    core::Settings legacy_mask_only = defaults;
+    CHECK(core::settings_parse(L"process_col_mask=3\r\n", legacy_mask_only));
+    CHECK((legacy_mask_only.process_col_mask & (1u << 1)) == 0);
+    CHECK((legacy_mask_only.process_col_mask & ((1u << 7) | (1u << 8))) == ((1u << 7) | (1u << 8)));
     core::Settings bad_cols = defaults;
     CHECK(!core::settings_parse(L"process_col_mask=0\r\nprocess_col_widths=0,1,2\r\ndetail_col_widths=0,1,2,3,4,5,6,7,8,9,10,11,abc\r\n",
                                 bad_cols));
@@ -798,6 +930,44 @@ static void test_settings()
     CHECK(!tolerant.show_tray);
     CHECK(!tolerant.minimize_to_tray);
     CHECK(!tolerant.alerts_enabled);
+}
+
+static void test_memory_trim()
+{
+    using namespace core;
+    CHECK(kTrimHiddenQuietMs == 3000);
+    CHECK(kTrimVisibleQuietMs == 15000);
+    CHECK(kTrimMinIntervalMs == 30000);
+    // Visible window: requires 15 s without input.
+    CHECK(!should_trim_working_set(24999, 10000, 0, false, false));
+    CHECK(should_trim_working_set(25000, 10000, 0, false, false));
+    // Hidden/minimized window: requires only 3 s.
+    CHECK(!should_trim_working_set(12999, 10000, 0, true, false));
+    CHECK(should_trim_working_set(13000, 10000, 0, true, false));
+    // Busy (scan/action/dialog/update) always blocks trimming.
+    CHECK(!should_trim_working_set(100000, 0, 0, true, true));
+    CHECK(!should_trim_working_set(100000, 0, 0, false, true));
+    // At most one trim per 30 s.
+    CHECK(should_trim_working_set(100000, 0, 0, true, false));
+    CHECK(!should_trim_working_set(129999, 0, 100000, true, false));
+    CHECK(should_trim_working_set(130000, 0, 100000, true, false));
+    // Fresh activity restarts the quiet period, even after a previous trim.
+    CHECK(!should_trim_working_set(130000, 129000, 0, true, false));
+    // Future timestamps fail closed instead of trimming immediately.
+    CHECK(!should_trim_working_set(5000, 6000, 0, true, false));
+    CHECK(!should_trim_working_set(5000, 0, 6000, true, false));
+}
+
+static void test_caret_blink()
+{
+    // System caret blink mapping: positive values pass through, failures (0)
+    // and INFINITE fall back to the shared default.
+    CHECK(core::kDefaultCaretBlinkMs == 500);
+    CHECK(core::caret_blink_interval_ms(0) == 500);
+    CHECK(core::caret_blink_interval_ms(0xFFFFFFFFu) == 500);
+    CHECK(core::caret_blink_interval_ms(530) == 530);
+    CHECK(core::caret_blink_interval_ms(1200) == 1200);
+    CHECK(core::caret_blink_interval_ms(200) == 200);
 }
 
 static void test_dev_walls()
@@ -2041,11 +2211,14 @@ int main()
     test_identity_and_dev();
     test_process_model();
     test_process_identity_and_status_sort();
+    test_peak_and_cpu_time();
     test_filter();
     test_format();
     test_history();
     test_alerts();
     test_settings();
+    test_memory_trim();
+    test_caret_blink();
     test_dev_walls();
     test_taskmgr_replace();
     test_update_core();

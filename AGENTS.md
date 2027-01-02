@@ -50,15 +50,16 @@ Known visual gaps (seen in screenshots; some captures were mid-edit: confirm in 
 - Harness (windowless, injected fake data; never enumerates or mutates real
   processes/services/startup/users, never shows dialogs):
   - `build\LightTaskMgr-render.exe --render <out_dir> [screen|all]` (default lean light-96;
-    `all` = light/dark x 96/144). Screens: `processes`, `performance`, `history`, `startup`,
-    `users`, `details`, `services`, `cleaner`, `settings`.
+    `all` = light/dark x 96/144). Screens: `processes`, `performance`, `performance-all`,
+    `history`, `startup`, `users`, `details`, `services`, `cleaner`, `settings`.
   - `build\LightTaskMgr-render.exe --flows <out_dir> [flow|all]` (alias `--ux`). Flows: `nav`
     (sidebar nav across 9 pages, search visibility, fake LightCleaner pill click),
     `processes` (expand group, sort headers, column divider drag/auto-fit/visibility/reset,
     search/filter, Efficiency mode, End task), `details` (default columns, divider drag,
     auto-fit, hide Path, reset), `pages` (history sort/delete, startup toggle, services
     Stop/Open Services, cleaner Boost/Analyze/Open, settings update check/available/install,
-    theme/refresh/toggles/Task Manager IFEO checkbox).
+    theme/refresh/toggles/Task Manager IFEO checkbox), `performance` (All graphs toggle
+    on/off, persistence, keyboard, edge device layouts/scroll).
   - Outputs `RENDER_DONE written=<n> failures=<n>`, `FLOWS_DONE failures=<n> steps=<n>`;
     exit code non-zero on failures; no `--qa` flag.
 - `scripts\release-local.ps1` stops the app, builds full, stages, packages `dist\`
