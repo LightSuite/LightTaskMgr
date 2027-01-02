@@ -162,6 +162,7 @@ bool Canvas::begin(HDC target, int width, int height, COLORREF background, int d
     oy_ = origin_y;
     dpi_ = dpi > 0 ? dpi : 96;
     has_clip_ = false;
+    clip_depth_ = 0;
 
     ThreadSurfaceCache& cache = thread_cache();
     if (!cache.in_use) {
@@ -235,6 +236,35 @@ void Canvas::set_clip(int l, int t, int r, int b)
 void Canvas::clear_clip()
 {
     has_clip_ = false;
+}
+
+void Canvas::push_clip(int l, int t, int r, int b)
+{
+    if (clip_depth_ >= kClipStackMax) {
+        set_clip(l, t, r, b);
+        return;
+    }
+    clip_stack_[clip_depth_++] = ClipSave{ clip_, has_clip_ };
+    RECT next{ l - ox_, t - oy_, r - ox_, b - oy_ };
+    if (has_clip_) {
+        next.left = std::max(next.left, clip_.left);
+        next.top = std::max(next.top, clip_.top);
+        next.right = std::min(next.right, clip_.right);
+        next.bottom = std::min(next.bottom, clip_.bottom);
+    }
+    clip_ = next;
+    has_clip_ = true;
+}
+
+void Canvas::pop_clip()
+{
+    if (clip_depth_ <= 0) {
+        has_clip_ = false;
+        return;
+    }
+    const ClipSave saved = clip_stack_[--clip_depth_];
+    clip_ = saved.clip;
+    has_clip_ = saved.has;
 }
 
 void Canvas::fill_rect(int l, int t, int r, int b, COLORREF color)

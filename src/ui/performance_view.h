@@ -32,4 +32,25 @@ struct PerformanceViewState {
     std::vector<CardHit> cards;
     int content_h = 0;
     int view_h = 0;
+
+    // ---- combined "All graphs" mode (settings.perf_all_graphs)
+    RECT all_btn{}; // header toggle button (shared by paint + hit-test)
+    bool all_btn_pressed = false;
+    bool all_btn_focus = false;
+    struct AllTile {
+        int kind = 0;
+        int index = 0;
+        RECT rect{};
+    };
+    std::vector<AllTile> all_tiles;
+    RECT all_cpu_stats{};
+    RECT all_mem_stats{};
+    RECT all_disk_stats{};
+    RECT all_gpu_stats{};
+    int all_content_h = 0;
+    int all_view_h = 0;
+    int all_scroll = 0;
+    RECT all_track{};
+    bool all_drag_scroll = false;
+    int all_drag_offset = 0;
 };

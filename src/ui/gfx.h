@@ -44,6 +44,10 @@ public:
 
     void set_clip(int l, int t, int r, int b);
     void clear_clip();
+    // Nested clipping: push intersects with the current clip and pop restores
+    // the previous one, so helpers never wipe an outer page clip.
+    void push_clip(int l, int t, int r, int b);
+    void pop_clip();
 
     void fill_rect(int l, int t, int r, int b, COLORREF color);
     void round_fill(int l, int t, int r, int b, int radius, COLORREF color);
@@ -80,4 +84,8 @@ private:
     bool owns_surface_ = false;
     RECT clip_{ 0, 0, 0, 0 };
     bool has_clip_ = false;
+    struct ClipSave { RECT clip; bool has; };
+    static constexpr int kClipStackMax = 16;
+    ClipSave clip_stack_[kClipStackMax]{};
+    int clip_depth_ = 0;
 };

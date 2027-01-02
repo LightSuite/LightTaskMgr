@@ -148,10 +148,12 @@ bool parse_luid_key(const std::wstring& instance, uint64_t& key)
     if (end[0] != L'_' || end[1] != L'0' || (end[2] != L'x' && end[2] != L'X'))
         return false;
     wchar_t* end2 = nullptr;
-    const unsigned long long high_part = std::wcstoull(end + 3, &end2, 16);
+    const unsigned long long second = std::wcstoull(end + 3, &end2, 16);
     if (end2 == end + 3)
         return false;
-    key = ((high_part & 0xffffffffULL) << 32) | (low_part & 0xffffffffULL);
+    // PDH instance names print the LUID as 0x<HighPart>_0x<LowPart>, while
+    // DXGI exposes LowPart/HighPart separately; key them as High<<32|Low.
+    key = ((low_part & 0xffffffffULL) << 32) | (second & 0xffffffffULL);
     return true;
 }
 
@@ -1129,11 +1131,93 @@ struct PerformanceSampler::Impl {
         return out;
     }
 
+    static std::wstring parse_pci_location_value(const std::wstring& raw)
+    {
+        // Example: "@System32\drivers\pci.sys,#65536;PCI bus %1, device %2, function %3;(12,0,0)"
+        const size_t l = raw.rfind(L'(');
+        const size_t r = raw.rfind(L')');
+        if (l == std::wstring::npos || r == std::wstring::npos || r <= l)
+            return std::wstring();
+        int bus = -1, dev = -1, fn = -1;
+        if (swscanf(raw.c_str() + l + 1, L"%d,%d,%d", &bus, &dev, &fn) != 3 || bus < 0 || dev < 0 || fn < 0)
+            return std::wstring();
+        wchar_t out[96];
+        swprintf(out, 96, L"PCI bus %d, device %d, function %d", bus, dev, fn);
+        return out;
+    }
+
+    static std::wstring read_gpu_pci_location(const std::wstring& class_subkey)
+    {
+        const std::wstring dev_id = reg_read_string(HKEY_LOCAL_MACHINE, class_subkey.c_str(),
+                                                    L"MatchingDeviceId");
+        if (dev_id.empty())
+            return std::wstring();
+        const wchar_t* leaf = wcsrchr(class_subkey.c_str(), L'\\');
+        const std::wstring expected_driver =
+            std::wstring(L"{4d36e968-e325-11ce-bfc1-08002be10318}\\") + (leaf ? leaf + 1 : L"");
+        const std::wstring enum_root = L"SYSTEM\\CurrentControlSet\\Enum\\" + dev_id;
+        HKEY root = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, enum_root.c_str(), 0, KEY_READ, &root) != ERROR_SUCCESS || !root)
+            return std::wstring();
+        std::wstring fallback;
+        std::wstring result;
+        for (DWORD idx = 0;; ++idx) {
+            wchar_t name[256] = {};
+            DWORD len = 256;
+            if (RegEnumKeyExW(root, idx, name, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+                break;
+            const std::wstring inst = enum_root + L"\\" + name;
+            const std::wstring loc = reg_read_string(HKEY_LOCAL_MACHINE, inst.c_str(),
+                                                     L"LocationInformation");
+            if (loc.empty())
+                continue;
+            const std::wstring parsed = parse_pci_location_value(loc);
+            if (parsed.empty())
+                continue;
+            if (fallback.empty())
+                fallback = parsed;
+            const std::wstring drv = reg_read_string(HKEY_LOCAL_MACHINE, inst.c_str(), L"Driver");
+            if (!drv.empty() && _wcsicmp(drv.c_str(), expected_driver.c_str()) == 0) {
+                result = parsed;
+                break;
+            }
+        }
+        RegCloseKey(root);
+        return !result.empty() ? result : fallback;
+    }
+
+    static std::wstring read_gpu_directx_version()
+    {
+        const uint32_t d3d12 = reg_read_dword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\DirectX",
+                                              L"D3D12MaxFeatureLevel", 0);
+        const uint32_t max_fl = reg_read_dword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\DirectX",
+                                               L"MaxFeatureLevel", 0);
+        const uint32_t fl = d3d12 ? d3d12 : max_fl;
+        if (fl == 0)
+            return std::wstring();
+        auto fmt = [](const wchar_t* major, const wchar_t* fl_text) {
+            return std::wstring(major) + L" (FL " + fl_text + L")";
+        };
+        switch (fl) {
+        case 0xC200: return fmt(L"12", L"12.2");
+        case 0xC100: return fmt(L"12", L"12.1");
+        case 0xC000: return fmt(L"12", L"12.0");
+        case 0xB100: return fmt(L"11", L"11.1");
+        case 0xB000: return fmt(L"11", L"11.0");
+        case 0xA100: return fmt(L"10", L"10.1");
+        case 0xA000: return fmt(L"10", L"10.0");
+        case 0x9300: return fmt(L"9", L"9.3");
+        case 0x9200: return fmt(L"9", L"9.2");
+        case 0x9100: return fmt(L"9", L"9.1");
+        default: return std::wstring();
+        }
+    }
+
     static void read_gpu_driver_info(const std::wstring& gpu_name, std::wstring& version,
-                                     std::wstring& date)
+                                     std::wstring& date, std::wstring& pci_location)
     {
         const wchar_t* base = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}";
-        std::wstring fallback_ver, fallback_date;
+        std::wstring fallback_ver, fallback_date, fallback_sub;
         for (int i = 0; i < 32; ++i) {
             wchar_t sub[200];
             swprintf(sub, 200, L"%ls\\%04d", base, i);
@@ -1147,15 +1231,19 @@ struct PerformanceSampler::Impl {
             if (fallback_ver.empty()) {
                 fallback_ver = ver;
                 fallback_date = dt;
+                fallback_sub = sub;
             }
             if (_wcsicmp(desc.c_str(), gpu_name.c_str()) == 0) {
                 version = ver;
                 date = dt;
+                pci_location = read_gpu_pci_location(sub);
                 return;
             }
         }
         version = fallback_ver;
         date = fallback_date;
+        if (!fallback_sub.empty())
+            pci_location = read_gpu_pci_location(fallback_sub);
     }
 
     static int engine_order(const std::wstring& type)
@@ -1295,14 +1383,15 @@ struct PerformanceSampler::Impl {
                         if (gpu.shared_bytes > gpu.shared_total_bytes && gpu.shared_total_bytes > 0)
                             gpu.shared_bytes = gpu.shared_total_bytes;
 
-                        // Driver version/date from the display class registry key.
+                        // Driver version/date, PCI location and DirectX feature
+                        // level (same sources Windows Settings/Task Manager use).
                         std::wstring raw_date;
-                        read_gpu_driver_info(gpu.name, gpu.driver_version, raw_date);
+                        read_gpu_driver_info(gpu.name, gpu.driver_version, raw_date,
+                                             gpu.pci_location);
                         gpu.driver_date = raw_date.empty() ? std::wstring() : format_driver_date(raw_date);
-                        gpu.directx_version.clear(); // not measured
-                        gpu.pci_location.clear();    // not measured
+                        gpu.directx_version = read_gpu_directx_version();
                         gpu.hardware_reserved_bytes = 0;
-                        gpu.temperature_c = 0.0; // not measured
+                        gpu.temperature_c = 0.0; // not exposed by a stable Win32 API here
 
                         // Adapter history ring.
                         GpuHistory& gh = gpu_histories[key];

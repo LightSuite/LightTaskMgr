@@ -275,14 +275,14 @@ void perfs_draw_graph(Canvas& c, const Theme& th, const UiFonts& fonts, RECT gr,
         c.fill_rect(inner.left, bg.hgrid[i], inner.right, bg.hgrid[i] + 1, bg.grid);
     for (int j = 0; j < 5; ++j)
         c.fill_rect(bg.vgrid[j], inner.top, bg.vgrid[j] + 1, inner.bottom, bg.grid);
-    c.set_clip(inner.left, inner.top, inner.right, inner.bottom);
+    c.push_clip(inner.left, inner.top, inner.right, inner.bottom);
     for (const PerfsSeries& s : series) {
         if (s.fill)
             perfs_plot(c, bg, inner, s, true);
     }
     for (const PerfsSeries& s : series)
         perfs_plot(c, bg, inner, s, false);
-    c.clear_clip();
+    c.pop_clip();
     if (style.level_labels && style.labels && gw >= c.s(160) && gh >= c.s(140) && draw_bands) {
         const COLORREF lab = blend_color(th.text2, gbg, 0.22);
         for (int i = 1; i <= 3; ++i) {
@@ -344,11 +344,11 @@ void perfs_draw_mini(Canvas& c, const Theme& th, RECT r, const float* hist, doub
     s.color = line;
     s.fill = true;
     s.thickness = 1.0;
-    c.set_clip(inner.left, inner.top, inner.right, inner.bottom);
+    c.push_clip(inner.left, inner.top, inner.right, inner.bottom);
     perfs_plot(c, bg, inner, s, true);
     s.fill = false;
     perfs_plot(c, bg, inner, s, false);
-    c.clear_clip();
+    c.pop_clip();
 }
 
 // ---- CPU graph display modes (shared by paint, right-click menu and harness)
@@ -454,7 +454,7 @@ void perfs_draw_cpu_grid(Canvas& c, const Theme& th, const UiFonts& fonts, RECT 
     const int avail_h = std::max(1, static_cast<int>(area.bottom - area.top));
     const int tile_w = std::max(1, (avail_w - gap * (cols - 1)) / cols);
     const int tile_h = std::max(1, (avail_h - gap * (rows - 1)) / rows);
-    c.set_clip(area.left, area.top, area.right, area.bottom);
+    c.push_clip(area.left, area.top, area.right, area.bottom);
     for (int i = 0; i < n && i < platform::PerformanceData::kMaxCoreHistory; ++i) {
         const int col = i % cols;
         const int row = i / cols;
@@ -486,7 +486,7 @@ void perfs_draw_cpu_grid(Canvas& c, const Theme& th, const UiFonts& fonts, RECT 
         if (mini.right - mini.left >= c.s(8) && mini.bottom - mini.top >= c.s(8))
             perfs_draw_mini(c, th, mini, p.per_core_hist[i], 100.0, th.accent, fill);
     }
-    c.clear_clip();
+    c.pop_clip();
 }
 
 std::wstring perfs_pair_bytes(uint64_t a, uint64_t b)
@@ -578,6 +578,416 @@ void perfs_draw_stats(Canvas& c, const Theme& th, const UiFonts& fonts, RECT are
     }
 }
 
+// ---- combined "All graphs" mode --------------------------------------------
+
+const wchar_t kAllGraphsLabel[] = L"All graphs";
+
+void perfs_all_tile_info(const platform::PerformanceData& p, int kind, int index, int thick,
+                         std::wstring& title, std::wstring& value, PerfsGraphStyle& style,
+                         std::vector<PerfsSeries>& series)
+{
+    style = PerfsGraphStyle{};
+    series.clear();
+    switch (kind) {
+    case 0: // CPU
+        title = L"CPU";
+        value = core::format_percent(p.cpu_percent, 0);
+        if (p.cpu_speed_mhz > 0)
+            value += L" \u00B7 " + core::format_freq_mhz(p.cpu_speed_mhz);
+        style.unit = L"% Utilization";
+        style.max_label = L"100%";
+        series.push_back(PerfsSeries{ p.cpu_hist, 100.0, 0, true, static_cast<double>(thick) });
+        break;
+    case 1: // Memory
+        title = L"Memory";
+        value = perfs_mem_subtitle(p);
+        style.unit = L"Memory usage";
+        style.max_label = core::format_bytes(p.mem_total);
+        series.push_back(PerfsSeries{ p.mem_hist, 100.0, 0, true, static_cast<double>(thick) });
+        break;
+    case 2: // Disk
+        if (index >= 0 && index < static_cast<int>(p.disks.size())) {
+            const platform::DiskPerf& d = p.disks[static_cast<size_t>(index)];
+            title = d.label.empty() ? (L"Disk " + std::to_wstring(index)) : d.label;
+            value = core::format_percent(d.active_percent, 0);
+            style.unit = L"Active time";
+            style.max_label = L"100%";
+            series.push_back(PerfsSeries{ d.active_hist, 100.0, 0, true, static_cast<double>(thick) });
+        }
+        break;
+    case 4: // GPU
+        if (index >= 0 && index < static_cast<int>(p.gpus.size())) {
+            const platform::GpuPerf& g = p.gpus[static_cast<size_t>(index)];
+            title = L"GPU " + std::to_wstring(index);
+            value = core::format_percent(g.util_percent, 0);
+            if (g.temperature_c > 0.0) {
+                wchar_t t[24];
+                std::swprintf(t, 24, L" \u00B7 %.0f \u00B0C", g.temperature_c);
+                value += t;
+            }
+            style.unit = L"% Utilization";
+            style.max_label = L"100%";
+            series.push_back(PerfsSeries{ g.util_hist, 100.0, 0, true, static_cast<double>(thick) });
+        }
+        break;
+    case 5: // NPU
+        title = L"NPU";
+        value = core::format_percent(p.npu_percent, 0);
+        style.unit = L"Utilization";
+        style.max_label = L"100%";
+        series.push_back(PerfsSeries{ p.npu_hist, 100.0, 0, true, static_cast<double>(thick) });
+        break;
+    default:
+        break;
+    }
+}
+
+// Lays out the combined grid of resource tiles and the stats cards below it.
+// Returns total content height in physical px. Widths depend on content_right
+// (reserved scrollbar gutter when the content overflows).
+int perfs_all_layout(MainWindow& w, PerformanceViewState& st, int content_right)
+{
+    const platform::PerformanceData& p = w.perf();
+    const RECT area = w.layout().page_area;
+    const int gap = w.s(12);
+    const int width = std::max(1, content_right - static_cast<int>(area.left));
+
+    struct AllItem {
+        int kind = 0;
+        int index = 0;
+    };
+    std::vector<AllItem> items;
+    items.push_back(AllItem{ 0, 0 });
+    items.push_back(AllItem{ 1, 0 });
+    for (int i = 0; i < static_cast<int>(p.disks.size()); ++i)
+        items.push_back(AllItem{ 2, i });
+    for (int i = 0; i < static_cast<int>(p.gpus.size()); ++i)
+        items.push_back(AllItem{ 4, i });
+    if (p.npu_present)
+        items.push_back(AllItem{ 5, 0 });
+
+    const int cols = width >= w.s(2200) ? 4 : (width >= w.s(1400) ? 3 : 2);
+    const int tile_h = w.s(122);
+    const int tile_w = std::max(1, (width - gap * (cols - 1)) / cols);
+    st.all_tiles.clear();
+    st.all_tiles.reserve(items.size());
+    for (size_t i = 0; i < items.size(); ++i) {
+        const int col = static_cast<int>(i) % cols;
+        const int row = static_cast<int>(i) / cols;
+        PerformanceViewState::AllTile t;
+        t.kind = items[i].kind;
+        t.index = items[i].index;
+        const int x = area.left + col * (tile_w + gap);
+        const int y = area.top + row * (tile_h + gap);
+        t.rect = RECT{ x, y, x + tile_w, y + tile_h };
+        st.all_tiles.push_back(t);
+    }
+    const int rows = (static_cast<int>(items.size()) + cols - 1) / cols;
+    const int tiles_bottom = area.top + (rows > 0 ? rows * tile_h + (rows - 1) * gap : 0);
+    const int stats_top = tiles_bottom + w.s(16);
+
+    const int card_w = std::max(1, (width - gap) / 2);
+    const int rowB_w = std::max(1, (width - gap) * 42 / 100);
+    const int pad = w.s(12);
+    const int title_h = w.s(22);
+    const int inner_gap = w.s(4);
+    const int stats_row_h = w.s(22);
+    const int table_row_h = w.s(26);
+    const int rowA_h = pad + title_h + inner_gap + 3 * stats_row_h + w.s(10);
+    const int disk_rows = std::max(1, static_cast<int>(p.disks.size()));
+    // GPU card mirrors the CPU schema: one sub-block per adapter with the same
+    // two-column label/value stat grid.
+    const int gpu_block_title_h = w.s(20);
+    const int gpu_block_gap = w.s(10);
+    int gpu_content_h = 0;
+    for (const platform::GpuPerf& g : p.gpus) {
+        const int r0 = 4 + (g.temperature_c > 0.0 ? 1 : 0);
+        const int r1 = 4 + (g.hardware_reserved_bytes > 0 ? 1 : 0);
+        gpu_content_h += gpu_block_title_h + std::max(r0, r1) * stats_row_h + gpu_block_gap;
+    }
+    if (p.npu_present)
+        gpu_content_h += gpu_block_title_h + 2 * stats_row_h + gpu_block_gap;
+    const int disk_h = pad + title_h + inner_gap + disk_rows * table_row_h + w.s(10);
+    const int gpu_h = pad + title_h + inner_gap +
+                      (gpu_content_h > 0 ? gpu_content_h : table_row_h) + w.s(10);
+    const int rowB_h = std::max(disk_h, gpu_h);
+
+    st.all_cpu_stats = RECT{ area.left, stats_top, area.left + card_w, stats_top + rowA_h };
+    st.all_mem_stats = RECT{ area.left + card_w + gap, stats_top, content_right, stats_top + rowA_h };
+    const int rowB_top = stats_top + rowA_h + gap;
+    st.all_disk_stats = RECT{ area.left, rowB_top, area.left + rowB_w, rowB_top + rowB_h };
+    st.all_gpu_stats = RECT{ area.left + rowB_w + gap, rowB_top, content_right, rowB_top + rowB_h };
+    return rowB_top + rowB_h - area.top;
+}
+
+void perfs_build_all(MainWindow& w, PerformanceViewState& st)
+{
+    const RECT area = w.layout().page_area;
+    st.list_rect = RECT{};
+    st.main_rect = RECT{};
+    st.graph_rect = RECT{};
+    st.cpu_graph_rect = RECT{};
+    st.view_h = std::max(0, static_cast<int>(area.bottom - area.top));
+    st.all_view_h = st.view_h;
+    int content_h = perfs_all_layout(w, st, area.right);
+    const bool overflow = content_h > st.all_view_h;
+    if (overflow)
+        content_h = perfs_all_layout(w, st, area.right - w.s(kScrollContentInset));
+    st.all_content_h = content_h;
+    const int trk_r = static_cast<int>(area.right) - w.s(kScrollTrackInset);
+    const int trk_l = trk_r - w.s(kScrollTrackWidth);
+    if (overflow)
+        st.all_track = RECT{ trk_l, area.top, trk_r, area.bottom };
+    else
+        st.all_track = RECT{ area.right, area.top, area.right, area.top };
+    const int max_off = scroll_max(st.all_content_h, st.all_view_h);
+    st.all_scroll = std::max(0, std::min(st.all_scroll, max_off));
+}
+
+void perfs_all_draw_stats_card(Canvas& c, const Theme& th, const UiFonts& fonts, RECT card,
+                               const std::wstring& title, int pad, int title_h, int& body_top)
+{
+    c.boxed(card.left, card.top, card.right, card.bottom, c.s(8), th.card, th.border);
+    c.text(fonts.body_strong, title,
+           RECT{ card.left + pad, card.top + pad - c.s(1), card.right - pad, card.top + pad + title_h },
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+    body_top = static_cast<int>(card.top) + pad + title_h + c.s(4);
+}
+
+void perfs_all_draw_rows(Canvas& c, const Theme& th, const UiFonts& fonts, const RECT& card, int body_top,
+                         const std::vector<std::pair<std::wstring, std::wstring>>& rows, int row_h,
+                         const std::wstring& empty_text)
+{
+    const int pad = c.s(12);
+    const int inner_l = static_cast<int>(card.left) + pad;
+    const int inner_r = static_cast<int>(card.right) - pad;
+    const int inner_w = std::max(1, inner_r - inner_l);
+    const int label_w = inner_w * 27 / 100;
+    int y = body_top;
+    if (rows.empty()) {
+        c.text(fonts.small, empty_text, RECT{ inner_l, y, inner_r, y + row_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+        return;
+    }
+    for (const auto& row : rows) {
+        c.text(fonts.small_strong, row.first,
+               RECT{ inner_l, y, inner_l + label_w - c.s(8), y + row_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+        c.text(fonts.small, row.second, RECT{ inner_l + label_w, y, inner_r, y + row_h },
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+        y += row_h;
+    }
+}
+
+void perfs_paint_all(MainWindow& w, Canvas& c, PerformanceViewState& st, const Theme& th,
+                     const UiFonts& fonts, const platform::PerformanceData& p)
+{
+    const RECT area = w.layout().page_area;
+    if (area.right <= area.left || area.bottom <= area.top)
+        return;
+    const int scroll = st.all_scroll;
+    const POINT mp = w.mouse_pos();
+    c.push_clip(area.left, area.top, area.right, area.bottom);
+
+    // ---- graph tiles
+    for (const PerformanceViewState::AllTile& tile : st.all_tiles) {
+        RECT r = tile.rect;
+        r.top -= scroll;
+        r.bottom -= scroll;
+        if (r.bottom <= area.top || r.top >= area.bottom)
+            continue;
+        std::wstring title, value;
+        PerfsGraphStyle style;
+        std::vector<PerfsSeries> series;
+        perfs_all_tile_info(p, tile.kind, tile.index, c.s(2), title, value, style, series);
+        if (title.empty())
+            continue;
+        COLORREF line = th.accent;
+        if (tile.kind == 2)
+            line = th.good;
+        else if (tile.kind == 4)
+            line = blend_color(th.accent, th.bad, 0.5);
+        else if (tile.kind == 5)
+            line = th.text2;
+        for (PerfsSeries& s : series)
+            s.color = line;
+        const bool hover = rect_contains(r, mp);
+        const COLORREF fill = hover ? style_hover_card(th) : th.card;
+        const COLORREF edge = hover ? blend_color(th.border, th.accent, 0.55) : th.border;
+        c.boxed(r.left, r.top, r.right, r.bottom, c.s(8), fill, edge);
+        const int pad = c.s(10);
+        const int header_h = c.s(22);
+        const int header_top = static_cast<int>(r.top) + pad;
+        const int split = static_cast<int>(r.left) + static_cast<int>(r.right - r.left) * 45 / 100;
+        c.text(fonts.body_strong, title,
+               RECT{ r.left + pad, header_top, split - c.s(8), header_top + header_h },
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+        c.text(fonts.body_strong, value, RECT{ split, header_top, r.right - pad, header_top + header_h },
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
+        const RECT graph_rect{ r.left + pad, header_top + header_h + c.s(4), r.right - pad, r.bottom - pad };
+        perfs_draw_graph(c, th, fonts, graph_rect, series, style);
+    }
+
+    // ---- stats cards below the graphs
+    const int card_pad = c.s(12);
+    const int title_h = c.s(22);
+    const int row_h = c.s(22);
+    const int table_row_h = c.s(26);
+    const int col_gap = c.s(16);
+
+    RECT cpu_card = st.all_cpu_stats;
+    cpu_card.top -= scroll;
+    cpu_card.bottom -= scroll;
+    if (cpu_card.bottom > area.top && cpu_card.top < area.bottom) {
+        int body_top = 0;
+        perfs_all_draw_stats_card(c, th, fonts, cpu_card, L"CPU", card_pad, title_h, body_top);
+        std::vector<PerfsStatCol> cols(2);
+        cols[0].weight = 1;
+        cols[0].rows = {
+            { L"Utilization", core::format_percent(p.cpu_percent, 0), c.s(82) },
+            { L"Speed", p.cpu_speed_mhz > 0 ? core::format_freq_mhz(p.cpu_speed_mhz) : kDash, c.s(82) },
+            { L"Base speed", p.cpu_base_mhz > 0 ? core::format_freq_mhz(p.cpu_base_mhz) : kDash, c.s(82) },
+        };
+        cols[1].weight = 1;
+        cols[1].rows = {
+            { L"Cores", p.cores > 0 ? core::format_uint(static_cast<uint64_t>(p.cores)) : kDash, c.s(118) },
+            { L"Logical processors",
+              p.logical > 0 ? core::format_uint(static_cast<uint64_t>(p.logical)) : kDash, c.s(118) },
+            { L"Processes", core::format_uint(p.process_count), c.s(118) },
+        };
+        const RECT body{ cpu_card.left + card_pad, body_top, cpu_card.right - card_pad, cpu_card.bottom - card_pad };
+        perfs_draw_stats(c, th, fonts, body, cols, row_h, col_gap);
+    }
+
+    RECT mem_card = st.all_mem_stats;
+    mem_card.top -= scroll;
+    mem_card.bottom -= scroll;
+    if (mem_card.bottom > area.top && mem_card.top < area.bottom) {
+        int body_top = 0;
+        perfs_all_draw_stats_card(c, th, fonts, mem_card, L"Memory", card_pad, title_h, body_top);
+        std::vector<PerfsStatCol> cols(2);
+        cols[0].weight = 54;
+        std::wstring in_use = kDash;
+        if (p.mem_used > 0 || p.mem_total > 0)
+            in_use = perfs_pair_bytes(p.mem_used, p.mem_total) + L" (" +
+                     core::format_percent(p.mem_used_percent, 0) + L")";
+        cols[0].rows = {
+            { L"In use", in_use, c.s(66) },
+            { L"Committed",
+              p.mem_committed > 0 ? perfs_pair_bytes(p.mem_committed, p.mem_commit_limit) : kDash, c.s(66) },
+            { L"Available", p.mem_available > 0 ? core::format_bytes(p.mem_available) : kDash, c.s(66) },
+        };
+        cols[1].weight = 46;
+        cols[1].rows = {
+            { L"Cached", p.mem_cached > 0 ? core::format_bytes(p.mem_cached) : kDash, c.s(106) },
+            { L"Paged pool", p.mem_paged_pool > 0 ? core::format_bytes(p.mem_paged_pool) : kDash, c.s(106) },
+            { L"Non-paged pool", p.mem_nonpaged_pool > 0 ? core::format_bytes(p.mem_nonpaged_pool) : kDash,
+              c.s(106) },
+        };
+        const RECT body{ mem_card.left + card_pad, body_top, mem_card.right - card_pad, mem_card.bottom - card_pad };
+        perfs_draw_stats(c, th, fonts, body, cols, row_h, col_gap);
+    }
+
+    RECT disk_card = st.all_disk_stats;
+    disk_card.top -= scroll;
+    disk_card.bottom -= scroll;
+    if (disk_card.bottom > area.top && disk_card.top < area.bottom) {
+        int body_top = 0;
+        perfs_all_draw_stats_card(c, th, fonts, disk_card, L"Disks", card_pad, title_h, body_top);
+        std::vector<std::pair<std::wstring, std::wstring>> rows;
+        for (size_t i = 0; i < p.disks.size(); ++i) {
+            const platform::DiskPerf& d = p.disks[i];
+            const std::wstring label = d.label.empty() ? (L"Disk " + std::to_wstring(i)) : d.label;
+            std::wstring val = L"Active " + core::format_percent(d.active_percent, 0) + L" \u00B7 Read " +
+                               core::format_rate(d.read_bps) + L" \u00B7 Write " + core::format_rate(d.write_bps);
+            rows.emplace_back(label, val);
+        }
+        perfs_all_draw_rows(c, th, fonts, disk_card, body_top, rows, table_row_h, L"No disks detected");
+    }
+
+    RECT gpu_card = st.all_gpu_stats;
+    gpu_card.top -= scroll;
+    gpu_card.bottom -= scroll;
+    if (gpu_card.bottom > area.top && gpu_card.top < area.bottom) {
+        int body_top = 0;
+        perfs_all_draw_stats_card(c, th, fonts, gpu_card, L"GPUs", card_pad, title_h, body_top);
+        const int gx0 = static_cast<int>(gpu_card.left) + card_pad;
+        const int gx1 = static_cast<int>(gpu_card.right) - card_pad;
+        const int block_title_h = c.s(20);
+        const int block_gap = c.s(10);
+        const int label_w = c.s(112);
+        if (p.gpus.empty() && !p.npu_present) {
+            perfs_all_draw_rows(c, th, fonts, gpu_card, body_top, {}, table_row_h, L"No GPUs detected");
+        }
+        for (size_t i = 0; i < p.gpus.size(); ++i) {
+            const platform::GpuPerf& g = p.gpus[i];
+            std::wstring heading = L"GPU " + std::to_wstring(i);
+            if (!g.name.empty())
+                heading += L" \u00B7 " + g.name;
+            c.text(fonts.body_strong, heading,
+                   RECT{ gx0, body_top, gx1, body_top + block_title_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
+            body_top += block_title_h;
+            const uint64_t used = g.dedicated_bytes + g.shared_bytes;
+            const uint64_t total = g.dedicated_total_bytes + g.shared_total_bytes;
+            std::wstring mem_pair = perfs_pair_bytes(used, total);
+            if (total > 0) {
+                const double pct = static_cast<double>(used) * 100.0 / static_cast<double>(total);
+                mem_pair += L" (" + core::format_percent(pct, 0) + L")";
+            }
+            std::vector<PerfsStatCol> cols(2);
+            cols[0].weight = 1;
+            cols[0].rows = {
+                { L"Utilization", core::format_percent(g.util_percent, 0), label_w },
+                { L"GPU memory", mem_pair, label_w },
+                { L"Dedicated memory",
+                  perfs_pair_bytes(g.dedicated_bytes, g.dedicated_total_bytes), label_w },
+                { L"Shared memory",
+                  perfs_pair_bytes(g.shared_bytes, g.shared_total_bytes), label_w },
+            };
+            if (g.temperature_c > 0.0) {
+                wchar_t t[32];
+                std::swprintf(t, 32, L"%.0f \u00B0C", g.temperature_c);
+                cols[0].rows.push_back({ L"Temperature", t, label_w });
+            }
+            cols[1].weight = 1;
+            cols[1].rows = {
+                { L"Driver version", perfs_dash(g.driver_version), label_w },
+                { L"Driver date", perfs_dash(g.driver_date), label_w },
+                { L"DirectX version", perfs_dash(g.directx_version), label_w },
+                { L"Physical location", perfs_dash(g.pci_location), label_w },
+            };
+            if (g.hardware_reserved_bytes > 0)
+                cols[1].rows.push_back({ L"Hardware reserved",
+                                         core::format_bytes(g.hardware_reserved_bytes), label_w });
+            const int rows_h = perfs_stats_height(cols, row_h, 0);
+            perfs_draw_stats(c, th, fonts, RECT{ gx0, body_top, gx1, body_top + rows_h }, cols, row_h,
+                             col_gap);
+            body_top += rows_h + block_gap;
+            if (i + 1 < p.gpus.size() || p.npu_present) {
+                const int sep = body_top - block_gap / 2;
+                c.fill_rect(gx0, sep, gx1, sep + std::max(1, c.s(1)), th.border);
+            }
+        }
+        if (p.npu_present) {
+            c.text(fonts.body_strong, L"NPU",
+                   RECT{ gx0, body_top, gx1, body_top + block_title_h },
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, th.text);
+            body_top += block_title_h;
+            std::vector<PerfsStatCol> cols(2);
+            cols[0].weight = 1;
+            cols[0].rows = { { L"Utilization", core::format_percent(p.npu_percent, 0), label_w } };
+            cols[1].weight = 1;
+            cols[1].rows = { { L"Device", L"NPU", label_w } };
+            const int rows_h = perfs_stats_height(cols, row_h, 0);
+            perfs_draw_stats(c, th, fonts, RECT{ gx0, body_top, gx1, body_top + rows_h }, cols, row_h,
+                             col_gap);
+        }
+    }
+
+    c.pop_clip();
+}
+
 // ---- left resource card list ------------------------------------------------
 
 int perfs_card_h(const MainWindow& w) { return w.s(74); }
@@ -603,6 +1013,30 @@ void perfs_build(MainWindow& w, PerformanceViewState& st)
     const platform::PerformanceData& p = w.perf();
     const RECT area = w.layout().page_area;
     const int gap = w.s(12);
+
+    // Header toggle button (32 px tall, max(96, text+24) wide, right aligned
+    // next to the cleaner pill); shared by paint and hit-test in both modes.
+    const int btn_h = w.s(32);
+    const int btn_text_w = static_cast<int>(text_measure(w.fonts().button, kAllGraphsLabel).cx);
+    const int btn_w = std::max(w.s(96), btn_text_w + w.s(24));
+    const RECT pill = w.layout().cleaner_pill;
+    const int btn_right = static_cast<int>(pill.left > 0 ? pill.left : area.right) - w.s(8);
+    const int btn_top = (static_cast<int>(pill.bottom) + static_cast<int>(pill.top)) / 2 - btn_h / 2;
+    st.all_btn = RECT{ btn_right - btn_w, btn_top, btn_right, btn_top + btn_h };
+
+    if (w.settings().perf_all_graphs) {
+        st.cards.clear();
+        st.hover_kind = -1;
+        st.hover_index = -1;
+        perfs_build_all(w, st);
+        return;
+    }
+    st.all_tiles.clear();
+    st.all_content_h = 0;
+    st.all_view_h = 0;
+    st.all_track = RECT{};
+    st.all_scroll = 0;
+
     const int list_w = w.s(260);
     st.list_rect = RECT{ area.left, area.top, area.left + list_w, area.bottom };
     st.main_rect = RECT{ area.left + list_w + gap, area.top, area.right, area.bottom };
@@ -681,6 +1115,37 @@ void perfs_build(MainWindow& w, PerformanceViewState& st)
     }
 }
 
+void perfs_apply_all_graphs(MainWindow& w, PerformanceViewState& st, bool on)
+{
+    if (w.settings().perf_all_graphs == on)
+        return;
+    w.settings().perf_all_graphs = on;
+    st.all_scroll = 0;
+    st.all_drag_scroll = false;
+    w.persist_settings();
+}
+
+void perfs_all_drag_to(MainWindow& w, PerformanceViewState& st, POINT pt)
+{
+    const RECT area = w.layout().page_area;
+    const int view_h = std::max(1, static_cast<int>(area.bottom - area.top));
+    if (st.all_content_h <= view_h)
+        return;
+    const int track_h = static_cast<int>(st.all_track.bottom - st.all_track.top);
+    const RECT thumb0 = scrollbar_thumb_rect(st.all_track, st.all_content_h, view_h, 0);
+    const int thumb_h = static_cast<int>(thumb0.bottom - thumb0.top);
+    const int usable = track_h - thumb_h;
+    if (usable <= 0)
+        return;
+    const int max_off = st.all_content_h - view_h;
+    int off = std::max(0, std::min(usable, static_cast<int>(pt.y - st.all_drag_offset - st.all_track.top)));
+    st.all_scroll = static_cast<int>(static_cast<long long>(off) * max_off / usable);
+    if (st.all_scroll < 0)
+        st.all_scroll = 0;
+    if (st.all_scroll > max_off)
+        st.all_scroll = max_off;
+}
+
 } // namespace
 
 void MainWindow::paint_performance(Canvas& c)
@@ -690,8 +1155,26 @@ void MainWindow::paint_performance(Canvas& c)
     const Theme& th = theme_;
     const platform::PerformanceData& p = perf_data_;
 
+    // ---- All graphs toggle (header, right aligned before the cleaner pill)
+    {
+        const bool hover = rect_contains(st.all_btn, mouse_pos());
+        const bool active = settings_.perf_all_graphs;
+        paint_btn(c, st.all_btn, kAllGraphsLabel, active ? ButtonKind::Accent : ButtonKind::Neutral, hover,
+                  false, hover && st.all_btn_pressed, st.all_btn_focus);
+    }
+    if (settings_.perf_all_graphs) {
+        perfs_paint_all(*this, c, st, th, fonts_, p);
+        if (st.all_content_h > st.all_view_h) {
+            const bool bar_hover = mouse_.x >= st.all_track.left - s(4) && mouse_.x <= lt_.page_area.right &&
+                                   mouse_.y >= st.all_track.top && mouse_.y <= st.all_track.bottom;
+            draw_scrollbar(c, st.all_track, st.all_content_h, st.all_view_h, st.all_scroll, bar_hover,
+                           st.all_drag_scroll, th);
+        }
+        return;
+    }
+
     // ---- left resource cards (only fully visible cards; the rest is clipped)
-    c.set_clip(st.list_rect.left, st.list_rect.top, st.list_rect.right, st.list_rect.bottom);
+    c.push_clip(st.list_rect.left, st.list_rect.top, st.list_rect.right, st.list_rect.bottom);
     const int card_h = perfs_card_h(*this);
     for (const PerformanceViewState::CardHit& card : st.cards) {
         if (card.rect.top < st.list_rect.top || card.rect.bottom > st.list_rect.bottom)
@@ -798,7 +1281,7 @@ void MainWindow::paint_performance(Canvas& c)
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text2);
         }
     }
-    c.clear_clip();
+    c.pop_clip();
     if (st.content_h > st.view_h) {
         const bool bar_hover = mouse_.x >= st.track.left - s(4) && mouse_.x <= st.list_rect.right &&
                                mouse_.y >= st.track.top && mouse_.y <= st.track.bottom;
@@ -985,12 +1468,12 @@ void MainWindow::paint_performance(Canvas& c)
             const int cached_w = static_cast<int>((static_cast<double>(cached) / static_cast<double>(p.mem_total)) * bw);
             const COLORREF c_used = th.dark ? blend_color(th.card, th.accent, 0.62) : blend_color(th.card, th.accent, 0.42);
             const COLORREF c_cached = th.dark ? blend_color(th.card, th.accent, 0.30) : blend_color(th.card, th.accent, 0.18);
-            c.set_clip(bar.left + 1, bar.top + 1, bar.right - 1, bar.bottom - 1);
+            c.push_clip(bar.left + 1, bar.top + 1, bar.right - 1, bar.bottom - 1);
             if (used_w > 0)
                 c.fill_rect(x0, bar.top + 1, x0 + used_w, bar.bottom - 1, c_used);
             if (cached_w > 0)
                 c.fill_rect(x0 + used_w, bar.top + 1, x0 + used_w + cached_w, bar.bottom - 1, c_cached);
-            c.clear_clip();
+            c.pop_clip();
         }
         perfs_draw_stats(c, th, fonts_, RECT{ inner_l, stats_top + s(10), inner_r, stats_top + stats_h }, cols,
                          row_h, s(20));
@@ -1242,8 +1725,11 @@ void MainWindow::paint_performance(Canvas& c)
 bool MainWindow::mouse_performance_down(POINT pt, bool right_button)
 {
     auto& st = performance_view_;
+    perfs_build(*this, st);
     if (right_button) {
-        perfs_build(*this, st);
+        // Right-click CPU menu belongs to the normal detail layout only.
+        if (settings_.perf_all_graphs)
+            return false;
         if (st.selected_kind != 0)
             return false;
         const RECT target = st.cpu_graph_rect;
@@ -1260,7 +1746,30 @@ bool MainWindow::mouse_performance_down(POINT pt, bool right_button)
         }
         return true;
     }
-    perfs_build(*this, st);
+    st.all_btn_focus = false;
+    if (st.all_btn.right > st.all_btn.left && rect_contains(st.all_btn, pt)) {
+        st.all_btn_pressed = true;
+        return true;
+    }
+    st.all_btn_pressed = false;
+    if (settings_.perf_all_graphs) {
+        const RECT area = lt_.page_area;
+        const int view_h = std::max(1, static_cast<int>(area.bottom - area.top));
+        if (st.all_content_h > view_h && pt.x >= st.all_track.left - s(4) && pt.x <= area.right &&
+            pt.y >= st.all_track.top && pt.y <= st.all_track.bottom) {
+            const RECT thumb = scrollbar_thumb_rect(st.all_track, st.all_content_h, view_h, st.all_scroll);
+            if (rect_contains(thumb, pt)) {
+                st.all_drag_offset = pt.y - static_cast<int>(thumb.top);
+            } else {
+                st.all_scroll = scrollbar_offset_from_point(st.all_track, pt, st.all_content_h, view_h, st.all_scroll);
+                const RECT nt = scrollbar_thumb_rect(st.all_track, st.all_content_h, view_h, st.all_scroll);
+                st.all_drag_offset = pt.y - static_cast<int>(nt.top);
+            }
+            st.all_drag_scroll = true;
+            return true;
+        }
+        return false;
+    }
     if (!rect_contains(st.list_rect, pt))
         return false;
     if (st.content_h > st.view_h && pt.x >= st.track.left - s(4) && pt.x <= st.list_rect.right && pt.y >= st.track.top &&
@@ -1290,8 +1799,22 @@ bool MainWindow::mouse_performance_down(POINT pt, bool right_button)
 
 bool MainWindow::mouse_performance_up(POINT pt)
 {
-    (void)pt;
     auto& st = performance_view_;
+    if (st.all_btn_pressed) {
+        st.all_btn_pressed = false;
+        if (st.all_btn.right > st.all_btn.left && rect_contains(st.all_btn, pt)) {
+            perfs_apply_all_graphs(*this, st, !settings_.perf_all_graphs);
+            return true;
+        }
+        return false;
+    }
+    if (settings_.perf_all_graphs) {
+        if (st.all_drag_scroll) {
+            st.all_drag_scroll = false;
+            return true;
+        }
+        return false;
+    }
     if (st.drag_scroll) {
         st.drag_scroll = false;
         const int pitch = perfs_card_h(*this) + perfs_card_gap(*this);
@@ -1307,6 +1830,14 @@ bool MainWindow::mouse_performance_up(POINT pt)
 bool MainWindow::mouse_performance_move(POINT pt)
 {
     auto& st = performance_view_;
+    if (settings_.perf_all_graphs) {
+        if (!st.all_drag_scroll)
+            return false;
+        perfs_build(*this, st);
+        const int before = st.all_scroll;
+        perfs_all_drag_to(*this, st, pt);
+        return st.all_scroll != before;
+    }
     if (!st.drag_scroll)
         return false;
     perfs_build(*this, st);
@@ -1339,6 +1870,21 @@ bool MainWindow::wheel_performance(int delta, POINT pt)
     perfs_build(*this, st);
     if (!rect_contains(lt_.page_area, pt))
         return false;
+    if (settings_.perf_all_graphs) {
+        const int max_off = scroll_max(st.all_content_h, st.all_view_h);
+        if (max_off <= 0)
+            return false;
+        const int steps = delta / WHEEL_DELTA;
+        int off = st.all_scroll - steps * s(96);
+        if (off < 0)
+            off = 0;
+        if (off > max_off)
+            off = max_off;
+        if (off == st.all_scroll)
+            return false;
+        st.all_scroll = off;
+        return true;
+    }
     const int max_off = scroll_max(st.content_h, st.view_h);
     if (max_off <= 0)
         return false;
@@ -1361,6 +1907,57 @@ bool MainWindow::key_performance_down(UINT vk, bool ctrl, bool shift)
     (void)shift;
     auto& st = performance_view_;
     perfs_build(*this, st);
+    if (vk == VK_TAB && !st.all_btn_focus) {
+        st.all_btn_focus = true;
+        return true;
+    }
+    if (vk == VK_ESCAPE) {
+        if (st.all_btn_focus) {
+            st.all_btn_focus = false;
+            return true;
+        }
+        return false;
+    }
+    if ((vk == VK_RETURN || vk == VK_SPACE) && (st.all_btn_focus || !settings_.perf_all_graphs)) {
+        // Keyboard activation of the focused header toggle (Tab focuses it);
+        // Enter/Space on the normal layout also toggles the combined view.
+        perfs_apply_all_graphs(*this, st, !settings_.perf_all_graphs);
+        return true;
+    }
+    if (settings_.perf_all_graphs) {
+        const int max_off = scroll_max(st.all_content_h, st.all_view_h);
+        if (max_off <= 0)
+            return false;
+        const int page = std::max(s(120), st.all_view_h - s(48));
+        int off = st.all_scroll;
+        switch (vk) {
+        case VK_DOWN:
+            off += s(96);
+            break;
+        case VK_UP:
+            off -= s(96);
+            break;
+        case VK_NEXT:
+            off += page;
+            break;
+        case VK_PRIOR:
+            off -= page;
+            break;
+        case VK_HOME:
+            off = 0;
+            break;
+        case VK_END:
+            off = max_off;
+            break;
+        default:
+            return false;
+        }
+        off = std::max(0, std::min(off, max_off));
+        if (off == st.all_scroll)
+            return false;
+        st.all_scroll = off;
+        return true;
+    }
     if (st.cards.empty())
         return false;
     int cur = -1;
