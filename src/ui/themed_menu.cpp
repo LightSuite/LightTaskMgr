@@ -257,6 +257,8 @@ LRESULT CALLBACK menu_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_MOUSEMOVE: {
+        // Mouse capture suppresses WM_SETCURSOR, so keep the arrow pinned here too.
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         if (st->child_open)
             return 0;
         POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
@@ -455,6 +457,9 @@ int run_menu(HWND owner, const Theme& theme, const UiFont& label_font, const UiF
     }
     SetCapture(hwnd);
     SetFocus(hwnd);
+    // WM_SETCURSOR is not sent while mouse input is captured; pin the arrow now
+    // so the popup cannot inherit a stale wait/resize cursor from the thread.
+    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     MSG msg{};
     while (!st.done && IsWindow(hwnd)) {
         const BOOL got = GetMessageW(&msg, nullptr, 0, 0);

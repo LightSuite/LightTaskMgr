@@ -1,5 +1,7 @@
 # LightTaskMgr - Agent Memory
 
+2027-01-01 | Tray menu stale cursor fix (capture suppresses WM_SETCURSOR) | themed_menu pins IDC_ARROW right after SetCapture/SetFocus and at top of WM_MOUSEMOVE; quick_panel applies its own hit-test cursor (hand/arrow) after SetCapture and on WM_MOUSEMOVE; pre-fix DEV repro (tray callback + capture) kept SIZENS border cursor while popup open, post-fix shows ARROW; TEST_OK 722, BUILD_OK; real installed delivery pending | pending
+
 2027-01-01 | Stable shell integration toggle | Shell package probe now requires exact app version prefix + PackageRootFolder == exe dir (outdated package reports "update required"); pure helpers shell_package_name_prefix_for/matches_version/root_matches unit-tested; Options toggle runs handle registration/removal on a worker thread (WM_APP_SHELL_TOGGLE) instead of blocking PowerShell on the UI thread (harness sync seam kept); disable removes any-version package; v1.3.4; TEST_OK 722, flows 131/0, settings render 1/0 | pending
 
 2026-12-31 | Release v1.3.3 | Version bump 1.3.2â†’1.3.3 (`app_version.h`, `app.manifest`, `setup.manifest`, `resources/shellext/AppxManifest.xml`, test expectation); includes issue #7 themed tray menu cursor guards (WM_NCHITTESTâ†’HTCLIENT, WM_SETCURSORâ†’IDC_ARROW); TEST_OK 714, zip sha256 6d0b7525â€¦, setup db7bd118â€¦; installed exe 6A6164DCâ€¦==build, PID 20916 | pending

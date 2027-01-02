@@ -242,6 +242,8 @@ LRESULT CALLBACK qp_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_MOUSEMOVE: {
         POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         const int hit = quick_panel_hit(st->layout, pt);
+        // Mouse capture suppresses WM_SETCURSOR; keep the hit-test cursor live.
+        SetCursor(LoadCursorW(nullptr, hit != QPHit_None ? IDC_HAND : IDC_ARROW));
         if (hit != st->hover) {
             st->hover = hit;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -608,6 +610,15 @@ void show_quick_panel(HWND owner, HICON icon, const Theme& theme, const UiFonts&
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
     SetCapture(hwnd);
+    {
+        // WM_SETCURSOR is not sent while mouse input is captured; apply the same
+        // hit-test cursor now so we never inherit the thread's stale cursor.
+        POINT cur{};
+        GetCursorPos(&cur);
+        ScreenToClient(hwnd, &cur);
+        const int hit = quick_panel_hit(st.layout, cur);
+        SetCursor(LoadCursorW(nullptr, hit != QPHit_None ? IDC_HAND : IDC_ARROW));
+    }
     st.armed = true;
     SetTimer(hwnd, 1, 250, nullptr);
     InvalidateRect(hwnd, nullptr, FALSE);
