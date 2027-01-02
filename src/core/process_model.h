@@ -27,8 +27,9 @@ struct ProcessInfo {
     std::wstring company;
     std::wstring user;         // DOMAIN\User or L"SYSTEM"
     std::wstring cmdline;
-    uint64_t working_set = 0;    // bytes
-    uint64_t private_bytes = 0;  // bytes (private working set / commit)
+    uint64_t working_set = 0;       // bytes
+    uint64_t peak_working_set = 0;  // bytes, lifetime peak working set (0 = unavailable)
+    uint64_t private_bytes = 0;     // bytes (private working set / commit)
     double cpu_percent = 0.0;    // 0..100 * logical cores normalized to total CPU
     uint64_t cpu_time_100ns = 0; // cumulative kernel + user time
     uint64_t disk_read_bps = 0;  // bytes/sec
@@ -60,6 +61,8 @@ struct Agg {
     double gpu_percent = 0.0;
     double npu_percent = 0.0;
     bool npu_known = false;
+    uint64_t peak_working_set = 0; // max member lifetime peak working set (bytes)
+    uint64_t cpu_time_100ns = 0;   // sum of member cumulative kernel + user time
     uint32_t process_count = 0;
     uint32_t thread_count = 0;
     uint32_t handle_count = 0;
@@ -128,7 +131,9 @@ enum class ProcessSortKey {
     Threads,
     Handles,
     Priority,
-    Path
+    Path,
+    PeakWorkingSet,
+    CpuTime
 };
 
 // True for system-protected processes that must never be terminated/suspended

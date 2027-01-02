@@ -24,7 +24,7 @@ struct TreeNode {
     int subtree_count = 1;  // self + all descendants
     bool keep = false;      // matches filter or has a matching descendant
     bool has_children = false;
-    Agg aggregate;          // self + all descendants (CPU/Mem/Disk/Net/GPU)
+    Agg aggregate;          // self + all descendants (CPU/Mem/Disk/Net/GPU/CPU time/peak max)
     uint32_t status_flags = 0;
     bool net_known = false;
 };

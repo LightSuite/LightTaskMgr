@@ -251,6 +251,8 @@ void history_trim(std::vector<HistoryEntry>& entries, size_t max_entries)
         return a.first_seen_ms > b.first_seen_ms;
     });
     entries.resize(max_entries);
+    if (entries.capacity() > entries.size() * 2 + 32)
+        entries.shrink_to_fit();
 }
 
 } // namespace core

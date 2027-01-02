@@ -38,17 +38,20 @@ struct ProcessesViewState {
     RECT header_row{};
     RECT list_area{};
     RECT track{};
-    RECT col_rects[7]{};
+    RECT col_rects[9]{};
     // Column layout state (additive): visibility mask, logical-px width
     // overrides (0 = default), divider geometry shared by paint + hit-test.
-    uint32_t col_mask = 0x7Fu;
-    int col_widths[7] = { 0, 0, 0, 0, 0, 0, 0 };
-    int col_order[7] = { 0, 1, 2, 3, 4, 5, 6 }; // left-to-right column ids
-    bool widths_custom = false;                  // explicit widths (flow layout, no fill)
-    int visible_order[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    // Slot 1 is the retired Status column (kept so persisted IDs stay stable;
+    // its mask bit is always clear and it is never rendered or offered in the
+    // column menu).
+    uint32_t col_mask = 0x1FDu;
+    int col_widths[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    int col_order[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 }; // left-to-right column ids
+    bool widths_custom = false;                       // explicit widths (flow layout, no fill)
+    int visible_order[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     int visible_count = 0;
-    int divider_x[7] = { 0, 0, 0, 0, 0, 0, 0 };   // pixel x of each column's right edge
-    int divider_col[7] = { 0, 0, 0, 0, 0, 0, 0 }; // column resized by that divider
+    int divider_x[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };   // pixel x of each column's right edge
+    int divider_col[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // column resized by that divider
     int divider_count = 0;
     int hover_divider = -1; // index into divider_* (-1 none)
     bool cursor_sizewe = false;
@@ -56,7 +59,7 @@ struct ProcessesViewState {
     bool drag_moved = false;
     int drag_divider = -1;
     int drag_start_x = 0;
-    int drag_base_col_px[7] = {};
+    int drag_base_col_px[9] = {};
     uint64_t last_divider_click_ms = 0;
     int last_divider_click_col = -1;
     // Header column reordering (press, drag horizontally, release) vs click-sort.

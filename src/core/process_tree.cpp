@@ -76,6 +76,8 @@ int compare_process(const ProcessInfo& a, const ProcessInfo& b, ProcessSortKey k
     case ProcessSortKey::Handles: return compare_values(a.handles, b.handles);
     case ProcessSortKey::Priority: return compare_values(priority_rank(a.priority_class), priority_rank(b.priority_class));
     case ProcessSortKey::Path: return icompare(a.path, b.path);
+    case ProcessSortKey::PeakWorkingSet: return compare_values(a.peak_working_set, b.peak_working_set);
+    case ProcessSortKey::CpuTime: return compare_values(a.cpu_time_100ns, b.cpu_time_100ns);
     }
     return 0;
 }
@@ -156,6 +158,8 @@ void build_process_tree(const Snapshot& snap, const std::vector<bool>& matches, 
         node.aggregate.process_count = 1;
         node.aggregate.thread_count = p.threads;
         node.aggregate.handle_count = p.handles;
+        node.aggregate.cpu_time_100ns = p.cpu_time_100ns;
+        node.aggregate.peak_working_set = p.peak_working_set;
         node.status_flags = p.flags;
         node.net_known = p.net_known;
         const auto it = by_pid.find(p.ppid);
@@ -238,6 +242,8 @@ void build_process_tree(const Snapshot& snap, const std::vector<bool>& matches, 
         par.aggregate.process_count += node.aggregate.process_count;
         par.aggregate.thread_count += node.aggregate.thread_count;
         par.aggregate.handle_count += node.aggregate.handle_count;
+        par.aggregate.cpu_time_100ns += node.aggregate.cpu_time_100ns;
+        par.aggregate.peak_working_set = std::max(par.aggregate.peak_working_set, node.aggregate.peak_working_set);
         par.status_flags |= node.status_flags;
         par.net_known = par.net_known || node.net_known;
         // Filter context: keep a non-matching ancestor only when it is the

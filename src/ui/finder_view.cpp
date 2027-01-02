@@ -361,8 +361,13 @@ void MainWindow::finder_finish_batch()
     FinderViewState& st = finder_view_;
     finder_cancel_.reset();
     st.busy = false;
+    // Release large transient scan vectors once the batch completes.
+    if (st.queue.capacity() > 64)
+        st.queue.shrink_to_fit();
     st.queue.clear();
     st.scanning_path.clear();
+    if (st.entries.capacity() > st.entries.size() * 2 + 256)
+        st.entries.shrink_to_fit();
     st.searched = true;
     for (FinderPathState& g : st.paths)
         g.scanning = false;
@@ -604,7 +609,8 @@ void MainWindow::paint_finder(Canvas& c)
     st.path_field = RECT{ inner_l, row_top, st.btn_add.left - s(8), row_top + bh };
     draw_text_edit(c, fonts().body, st.path_edit, st.path_field, th.text, th.text2,
                    L"Paste or type a file or folder path (Ctrl+V), or drop a file here",
-                   st.path_focused, th.control, st.path_focused ? th.accent : th.border, th.accent);
+                   st.path_focused, th.control, st.path_focused ? th.accent : th.border, th.accent,
+                   caret_blink_.visible);
     paint_btn(c, st.btn_add, add_label, ButtonKind::Neutral, rect_contains(st.btn_add, mouse_pos()), false);
     paint_btn(c, st.btn_search, search_label, ButtonKind::Accent,
               rect_contains(st.btn_search, mouse_pos()) && !st.busy, st.busy);
@@ -890,7 +896,11 @@ bool MainWindow::mouse_finder_down(POINT pt, bool right_button)
     if (hit(st.path_field)) {
         st.path_focused = true;
         st.path_edit.active = true;
-        st.path_edit.select_all_text();
+        // Single click places the caret under the pointer; double click
+        // selects the whole path (MainWindow::on_lbutton_dblclk).
+        const size_t c = text_edit_caret_from_x(fonts().body, st.path_edit, st.path_field, pt.x, dpi_);
+        st.path_edit.caret = st.path_edit.anchor = c;
+        sync_caret_blink(true);
         return true;
     }
     if (st.path_focused && !hit(st.path_field)) {

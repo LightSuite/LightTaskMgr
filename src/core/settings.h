@@ -29,6 +29,7 @@ struct Settings {
     bool minimize_to_tray = true;
     bool show_tray = true;
     bool alerts_enabled = true;
+    bool always_on_top = false;
     int window_w = kDefaultWindowW;
     int window_h = kDefaultWindowH;
     int window_x = 0; // normal outer rect, logical px (valid when window_position_set)
@@ -48,13 +49,19 @@ struct Settings {
     // grid, 2 single logical processor (perf_cpu_core = 0-based index).
     int perf_cpu_mode = 0;
     int perf_cpu_core = 0;
+    // Performance page: show all resource graphs + stats together (default off
+    // keeps the resource list + selected detail layout).
+    bool perf_all_graphs = false;
 
     // Table column layout (persisted additively): bit i = column i visible
-    // (bit 0 / Name is always visible); widths are logical-px overrides per
-    // column (0 = default layout).
-    uint32_t process_col_mask = 0x7Fu;
-    int process_col_widths[7] = { 0, 0, 0, 0, 0, 0, 0 };
-    int process_col_order[7] = { 0, 1, 2, 3, 4, 5, 6 };
+    // (bit 0 / Name is always visible; bit 1 is the retired Status slot and
+    // must stay clear; bits 7/8 = Peak usage / CPU time); widths are
+    // logical-px overrides per column (0 = default layout). Legacy files with
+    // 7-entry layouts are migrated so Status disappears and the two new
+    // columns start visible.
+    uint32_t process_col_mask = 0x1FDu;
+    int process_col_widths[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    int process_col_order[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
     uint32_t detail_col_mask = 0x1FFFu;
     int detail_col_widths[13] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     int detail_col_order[13] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };

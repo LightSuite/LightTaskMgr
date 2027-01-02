@@ -4,6 +4,7 @@
 
 #include <windowsx.h>
 
+#include "caret_blink.h"
 #include "gfx.h"
 #include "text.h"
 #include "ui_style.h"
@@ -70,7 +71,7 @@ struct DialogState {
     int result = -1;
     bool done = false;
     bool editing = false;
-    bool caret_on = true;
+    CaretBlink caret;
     Theme theme;
     UiFonts fonts;
     int dpi = 96;
@@ -192,12 +193,9 @@ void paint_dialog(DialogState& st, HDC target, int w, int h)
         y += st.s(18) + st.s(6);
         st.rc_field = RECT{ pad, y, w - pad, y + st.s(34) };
         draw_text_edit(c, st.fonts.body, st.edit, st.rc_field, st.theme.text, st.theme.text2,
-                       st.has_placeholder ? st.placeholder : L"", true, st.theme.bg, st.theme.border,
-                       st.theme.accent);
-        if (st.editing && st.caret_on) {
-            // Caret drawn by draw_text_edit only when focused; blinking handled
-            // by the timer invalidating the field (second overlay skipped).
-        }
+                       st.has_placeholder ? st.placeholder : L"", st.editing, st.theme.bg,
+                       st.editing ? st.theme.accent : st.theme.border, st.theme.accent,
+                       st.caret.visible);
     }
     place_buttons(st, c, w, h);
     for (size_t i = 0; i < st.buttons.size(); ++i) {
@@ -222,7 +220,7 @@ void finish_dialog(DialogState& st, int result)
     st.result = result;
     st.done = true;
     st.editing = false;
-    KillTimer(st.hwnd, kCaretTimer);
+    st.caret.disarm(st.hwnd, kCaretTimer);
     PostMessageW(st.hwnd, WM_CLOSE, 0, 0);
 }
 
@@ -269,11 +267,35 @@ LRESULT CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             st->editing = in;
             SetFocus(hwnd);
             if (in) {
-                st->edit.caret = st->edit.anchor = st->edit.text.size();
+                // Single click places the caret under the pointer and starts
+                // the visible blink phase immediately; double click selects all.
+                const size_t c =
+                    text_edit_caret_from_x(st->fonts.body, st->edit, st->rc_field, pt.x, st->dpi);
+                st->edit.caret = st->edit.anchor = c;
+                st->caret.arm(hwnd, kCaretTimer);
+            } else {
+                st->caret.disarm(hwnd, kCaretTimer);
             }
         }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        if (st->prompt) {
+            POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+            SetFocus(hwnd);
+            if (rect_contains(st->rc_field, pt)) {
+                st->editing = true;
+                st->edit.select_all_text();
+                st->caret.arm(hwnd, kCaretTimer);
+            } else {
+                st->editing = false;
+                st->caret.disarm(hwnd, kCaretTimer);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        break;
     }
     case WM_KEYDOWN: {
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -303,6 +325,7 @@ LRESULT CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                     single.push_back(ch);
                 }
                 st->edit.insert(single);
+                st->caret.arm(hwnd, kCaretTimer);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -313,12 +336,14 @@ LRESULT CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                         clipboard_set_text(st->edit.text.substr(lo, hi - lo));
                     } else {
                         st->edit.insert(L"");
+                        st->caret.arm(hwnd, kCaretTimer);
                     }
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
             }
             if (st->edit.handle_key(static_cast<UINT>(wparam), ctrl, shift)) {
+                st->caret.arm(hwnd, kCaretTimer);
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -329,13 +354,17 @@ LRESULT CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         wchar_t ch = static_cast<wchar_t>(wparam);
         if (st->prompt && st->editing && ch >= 0x20 && ch != 0x7F) {
             st->edit.handle_char(ch, 1024);
+            st->caret.arm(hwnd, kCaretTimer);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
+    case WM_SETTINGCHANGE:
+        st->caret.sync_setting(hwnd, kCaretTimer);
+        return 0;
     case WM_TIMER:
         if (wparam == kCaretTimer) {
-            st->caret_on = !st->caret_on;
+            st->caret.advance(hwnd, kCaretTimer);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -350,6 +379,7 @@ LRESULT CALLBACK dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         // (cancel) result instead of leaving the owner disabled forever.
         st->done = true;
         st->editing = false;
+        st->caret.disarm(hwnd, kCaretTimer);
         return 0;
     default:
         break;
@@ -368,7 +398,7 @@ void register_dialog_class()
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = ltm_runtime_window_class(L"LightTaskMgr.Dialog");
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     RegisterClassExW(&wc);
     registered = true;
 }
@@ -419,8 +449,11 @@ int run_dialog(HWND owner, DialogState& st)
     center_on_owner(hwnd, owner, st.width, st.height, st.dpi);
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
-    st.caret_on = true;
-    SetTimer(hwnd, kCaretTimer, 530, nullptr);
+    st.editing = st.prompt;
+    if (st.editing)
+        st.caret.arm(hwnd, kCaretTimer);
+    else
+        st.caret.disarm(hwnd, kCaretTimer);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
 

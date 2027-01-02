@@ -114,6 +114,11 @@ void add_process_to_agg(Agg& a, const ProcessInfo& p)
     a.process_count += 1;
     a.thread_count += p.threads;
     a.handle_count += p.handles;
+    a.cpu_time_100ns += p.cpu_time_100ns;
+    // Lifetime peak is a high-water mark per process; a group shows the
+    // largest member peak instead of summing peaks (which would double count
+    // memory that was never resident at the same time).
+    a.peak_working_set = std::max(a.peak_working_set, p.peak_working_set);
 }
 
 std::wstring unique_group_key(std::unordered_set<std::wstring>& used, const std::wstring& base,
@@ -572,6 +577,7 @@ void rebuild_groups(Snapshot& s)
     Agg totals = s.totals;
     double sum_cpu = 0.0;
     uint64_t sum_mem = 0, sum_dr = 0, sum_dw = 0, sum_ns = 0, sum_nr = 0;
+    uint64_t sum_cpu_time = 0, max_peak = 0;
     double sum_gpu = 0.0;
     uint32_t sum_proc = 0, sum_threads = 0, sum_handles = 0;
     for (const ProcessInfo& p : s.processes) {
@@ -585,6 +591,8 @@ void rebuild_groups(Snapshot& s)
         sum_proc += 1;
         sum_threads += p.threads;
         sum_handles += p.handles;
+        sum_cpu_time += p.cpu_time_100ns;
+        max_peak = std::max(max_peak, p.peak_working_set);
     }
     if (totals.cpu_percent <= 0.0)
         totals.cpu_percent = sum_cpu;
@@ -597,6 +605,8 @@ void rebuild_groups(Snapshot& s)
     totals.process_count = sum_proc;
     totals.thread_count = sum_threads;
     totals.handle_count = sum_handles;
+    totals.cpu_time_100ns = sum_cpu_time;
+    totals.peak_working_set = max_peak;
 
     // Group memory percentages from the known physical-memory total, when available.
     if (totals.mem_percent > 0.0 && totals.mem_bytes > 0) {
@@ -645,6 +655,8 @@ void sort_processes(std::vector<ProcessInfo>& processes, ProcessSortKey key, boo
         case ProcessSortKey::Priority:
             return compare_values(priority_rank(a.priority_class), priority_rank(b.priority_class));
         case ProcessSortKey::Path: return icompare(a.path, b.path);
+        case ProcessSortKey::PeakWorkingSet: return compare_values(a.peak_working_set, b.peak_working_set);
+        case ProcessSortKey::CpuTime: return compare_values(a.cpu_time_100ns, b.cpu_time_100ns);
         }
         return 0;
     };
@@ -690,6 +702,9 @@ void sort_groups(std::vector<AppGroup>& groups, ProcessSortKey key, bool desc)
         case ProcessSortKey::Handles: return compare_values(a.aggregate.handle_count, b.aggregate.handle_count);
         case ProcessSortKey::Priority: return compare_values(a.status_flags, b.status_flags);
         case ProcessSortKey::Path: return icompare(a.name, b.name);
+        case ProcessSortKey::PeakWorkingSet:
+            return compare_values(a.aggregate.peak_working_set, b.aggregate.peak_working_set);
+        case ProcessSortKey::CpuTime: return compare_values(a.aggregate.cpu_time_100ns, b.aggregate.cpu_time_100ns);
         }
         return 0;
     };

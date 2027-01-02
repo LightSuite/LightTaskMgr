@@ -115,6 +115,7 @@ std::wstring settings_serialize(const Settings& settings)
     out += std::wstring(L"minimize_to_tray=") + (settings.minimize_to_tray ? L"1" : L"0") + L"\r\n";
     out += std::wstring(L"show_tray=") + (settings.show_tray ? L"1" : L"0") + L"\r\n";
     out += std::wstring(L"alerts_enabled=") + (settings.alerts_enabled ? L"1" : L"0") + L"\r\n";
+    out += std::wstring(L"always_on_top=") + (settings.always_on_top ? L"1" : L"0") + L"\r\n";
     out += L"window_w=" + std::to_wstring(settings.window_w) + L"\r\n";
     out += L"window_h=" + std::to_wstring(settings.window_h) + L"\r\n";
     out += L"window_x=" + std::to_wstring(settings.window_x) + L"\r\n";
@@ -130,9 +131,10 @@ std::wstring settings_serialize(const Settings& settings)
     out += std::wstring(L"perf_show_kernel=") + (settings.perf_show_kernel ? L"1" : L"0") + L"\r\n";
     out += L"perf_cpu_mode=" + std::to_wstring(settings.perf_cpu_mode) + L"\r\n";
     out += L"perf_cpu_core=" + std::to_wstring(settings.perf_cpu_core) + L"\r\n";
+    out += std::wstring(L"perf_all_graphs=") + (settings.perf_all_graphs ? L"1" : L"0") + L"\r\n";
     out += L"process_col_mask=" + std::to_wstring(settings.process_col_mask) + L"\r\n";
-    out += L"process_col_widths=" + serialize_int_list(settings.process_col_widths, 7) + L"\r\n";
-    out += L"process_col_order=" + serialize_int_list(settings.process_col_order, 7) + L"\r\n";
+    out += L"process_col_widths=" + serialize_int_list(settings.process_col_widths, 9) + L"\r\n";
+    out += L"process_col_order=" + serialize_int_list(settings.process_col_order, 9) + L"\r\n";
     out += L"detail_col_mask=" + std::to_wstring(settings.detail_col_mask) + L"\r\n";
     out += L"detail_col_widths=" + serialize_int_list(settings.detail_col_widths, 13) + L"\r\n";
     out += L"detail_col_order=" + serialize_int_list(settings.detail_col_order, 13) + L"\r\n";
@@ -148,6 +150,9 @@ std::wstring settings_serialize(const Settings& settings)
 bool settings_parse(const std::wstring& text, Settings& out)
 {
     bool applied_any = false;
+    bool process_mask_parsed = false;
+    bool process_cols_legacy = false;
+    bool process_cols_current = false;
     size_t pos = 0;
     while (pos < text.size()) {
         size_t nl = text.find(L'\n', pos);
@@ -192,6 +197,9 @@ bool settings_parse(const std::wstring& text, Settings& out)
         } else if (key == L"alerts_enabled" && parse_bool(value, bv)) {
             out.alerts_enabled = bv;
             applied_any = true;
+        } else if (key == L"always_on_top" && parse_bool(value, bv)) {
+            out.always_on_top = bv;
+            applied_any = true;
         } else if (key == L"window_w" && parse_int(value, iv) && iv >= 400 && iv <= 10000) {
             out.window_w = iv;
             applied_any = true;
@@ -213,7 +221,7 @@ bool settings_parse(const std::wstring& text, Settings& out)
         } else if (key == L"nav_page" && parse_int(value, iv) && iv >= 0 && iv <= 64) {
             out.nav_page = iv;
             applied_any = true;
-        } else if (key == L"process_sort_key" && parse_int(value, iv) && iv >= 0 && iv <= 12) {
+        } else if (key == L"process_sort_key" && parse_int(value, iv) && iv >= 0 && iv <= 14) {
             out.process_sort_key = iv;
             applied_any = true;
         } else if (key == L"process_sort_desc" && parse_bool(value, bv)) {
@@ -237,31 +245,68 @@ bool settings_parse(const std::wstring& text, Settings& out)
         } else if (key == L"perf_cpu_core" && parse_int(value, iv) && iv >= 0 && iv < 64) {
             out.perf_cpu_core = iv;
             applied_any = true;
-        } else if (key == L"process_col_mask" && parse_int(value, iv) && iv >= 1 && iv <= 0x7F) {
+        } else if (key == L"perf_all_graphs" && parse_bool(value, bv)) {
+            out.perf_all_graphs = bv;
+            applied_any = true;
+        } else if (key == L"process_col_mask" && parse_int(value, iv) && iv >= 1 && iv <= 0x1FF) {
             out.process_col_mask = static_cast<uint32_t>(iv) | 1u; // Name is always visible
+            process_mask_parsed = true;
             applied_any = true;
         } else if (key == L"process_col_widths") {
-            int widths[7] = {};
-            if (parse_int_list(value, widths, 7, 0, 4000)) {
-                for (int i = 0; i < 7; ++i)
-                    out.process_col_widths[i] = widths[i];
+            int widths9[9] = {};
+            int widths7[7] = {};
+            if (parse_int_list(value, widths9, 9, 0, 4000)) {
+                for (int i = 0; i < 9; ++i)
+                    out.process_col_widths[i] = widths9[i];
+                process_cols_current = true;
+                applied_any = true;
+            } else if (parse_int_list(value, widths7, 7, 0, 4000)) {
+                // Legacy 7-column layout: [Name, Status, CPU, Mem, Disk,
+                // Net, GPU] -> drop Status width, keep the rest, new columns
+                // use their defaults.
+                for (int i = 0; i < 9; ++i)
+                    out.process_col_widths[i] = 0;
+                out.process_col_widths[0] = widths7[0];
+                for (int i = 2; i < 7; ++i)
+                    out.process_col_widths[i] = widths7[i];
+                process_cols_legacy = true;
                 applied_any = true;
             }
         } else if (key == L"process_col_order") {
-            int order[7] = {};
-            if (parse_int_list(value, order, 7, 0, 6)) {
-                bool seen[7] = {};
+            int order9[9] = {};
+            int order7[7] = {};
+            if (parse_int_list(value, order9, 9, 0, 8)) {
+                bool seen[9] = {};
                 bool ok = true;
-                for (int i = 0; i < 7; ++i) {
-                    if (order[i] < 0 || order[i] >= 7 || seen[order[i]]) {
+                for (int i = 0; i < 9; ++i) {
+                    if (order9[i] < 0 || order9[i] >= 9 || seen[order9[i]]) {
                         ok = false;
                         break;
                     }
-                    seen[order[i]] = true;
+                    seen[order9[i]] = true;
+                }
+                if (ok) {
+                    for (int i = 0; i < 9; ++i)
+                        out.process_col_order[i] = order9[i];
+                    process_cols_current = true;
+                    applied_any = true;
+                }
+            } else if (parse_int_list(value, order7, 7, 0, 6)) {
+                bool seen[7] = {};
+                bool ok = true;
+                for (int i = 0; i < 7; ++i) {
+                    if (order7[i] < 0 || order7[i] >= 7 || seen[order7[i]]) {
+                        ok = false;
+                        break;
+                    }
+                    seen[order7[i]] = true;
                 }
                 if (ok) {
                     for (int i = 0; i < 7; ++i)
-                        out.process_col_order[i] = order[i];
+                        out.process_col_order[i] = order7[i];
+                    out.process_col_order[7] = 7;
+                    out.process_col_order[8] = 8;
+                    process_cols_legacy = true;
                     applied_any = true;
                 }
             }
@@ -317,6 +362,18 @@ bool settings_parse(const std::wstring& text, Settings& out)
             }
         }
     }
+    // Processes columns: the retired Status slot (bit 1) must never be
+    // persisted visible. Older layouts (or a mask without a current 9-column
+    // layout) get the two new columns enabled so they show up after upgrade.
+    out.process_col_mask &= 0x1FFu;
+    out.process_col_mask &= ~(1u << 1);
+    out.process_col_mask |= 1u;
+    if (process_cols_legacy || (process_mask_parsed && !process_cols_current))
+        out.process_col_mask |= (1u << 7) | (1u << 8);
+    // Rules are parsed into a transient vector; drop capacity slack left on
+    // the persistent settings copy after shrinking/replacing the rule list.
+    if (out.rules.capacity() > out.rules.size() + 8)
+        out.rules.shrink_to_fit();
     return applied_any;
 }
 

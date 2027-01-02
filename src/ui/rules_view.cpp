@@ -325,7 +325,8 @@ void MainWindow::paint_rules(Canvas& c)
         draw_text_edit(c, fonts().body, st.match_edit, st.field_match, th.text, th.text2,
                        L"e.g. msedge.exe or C:\\Program Files\\App\\*.exe",
                        st.form_focus == 0 && st.form_active, th.control,
-                       st.form_focus == 0 ? th.accent : th.border, th.accent);
+                       st.form_focus == 0 ? th.accent : th.border, th.accent,
+                       caret_blink_.visible);
         fy += s(30) + s(6);
 
         // Match full path checkbox.
@@ -365,7 +366,8 @@ void MainWindow::paint_rules(Canvas& c)
         st.field_affinity = RECT{ ctl_l, fy, ctl_r, fy + s(30) };
         draw_text_edit(c, fonts().body, st.affinity_edit, st.field_affinity, th.text, th.text2,
                        L"Hex mask, optional (e.g. 0xFF)", st.form_focus == 1 && st.form_active, th.control,
-                       st.form_focus == 1 ? th.accent : th.border, th.accent);
+                       st.form_focus == 1 ? th.accent : th.border, th.accent,
+                       caret_blink_.visible);
         fy += s(30) + s(6);
 
         // Watchdog row: checkbox + threshold/duration steppers inline.
@@ -543,12 +545,20 @@ bool MainWindow::mouse_rules_down(POINT pt, bool right_button)
             st.form_focus = 0;
             st.match_edit.active = true;
             st.affinity_edit.active = false;
+            // Single click places the caret under the pointer; double click
+            // selects the whole field (MainWindow::on_lbutton_dblclk).
+            const size_t c = text_edit_caret_from_x(fonts().body, st.match_edit, st.field_match, pt.x, dpi_);
+            st.match_edit.caret = st.match_edit.anchor = c;
+            sync_caret_blink(true);
             return true;
         }
         if (hit(st.field_affinity)) {
             st.form_focus = 1;
             st.affinity_edit.active = true;
             st.match_edit.active = false;
+            const size_t c = text_edit_caret_from_x(fonts().body, st.affinity_edit, st.field_affinity, pt.x, dpi_);
+            st.affinity_edit.caret = st.affinity_edit.anchor = c;
+            sync_caret_blink(true);
             return true;
         }
         if (hit(st.chk_path_row)) {

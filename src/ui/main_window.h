@@ -32,6 +32,7 @@
 #include "../platform/taskmgr_replace.h"
 #include "../platform/update.h"
 #include "../platform/users.h"
+#include "caret_blink.h"
 #include "cleaner_view.h"
 #include "details_view.h"
 #include "dialogs.h"
@@ -171,7 +172,9 @@ public:
     enum TimerId {
         TimerTick = 1,
         TimerStatus = 2,
-        TimerTrayClick = 4
+        TimerTrayClick = 4,
+        TimerCaret = 5,
+        TimerTrim = 6
     };
     static constexpr UINT_PTR kTickMs = 250;
 
@@ -213,6 +216,7 @@ public:
     void on_mouse_move(POINT pt);
     bool on_setcursor(); // true when a page custom cursor (column resize) is active
     void on_lbutton_down(POINT pt);
+    bool on_lbutton_dblclk(POINT pt);
     void on_lbutton_up(POINT pt);
     void on_rbutton_up(POINT pt);
     void on_mouse_wheel(int delta, POINT pt);
@@ -232,6 +236,12 @@ public:
     void set_status(const std::wstring& text, bool sticky = false);
     void load_settings();
     void persist_settings();
+    void apply_always_on_top();
+    void set_always_on_top(bool on);
+    void trim_working_set();
+    bool trim_busy() const;
+    void compact_idle_buffers();
+    void note_user_activity();
     void sample_now();
     void publish_link_state();
     void flush_history();
@@ -257,7 +267,6 @@ public:
     void request_services_refresh();
     void request_startup_refresh();
     void apply_sysinfo_message(std::unique_ptr<SysInfoMessage> msg);
-    void trim_working_set();
     RECT nav_item_rect(int index) const;
     RECT nav_pill_rect(int index) const; // 3x16 accent pill, left + vertically centered
     bool page_uses_search(int page) const;
@@ -537,6 +546,9 @@ private:
     bool in_size_move_ = false;
     void update_normal_rect();
     void save_window_placement(bool persist);
+    bool caret_field_focused() const;
+    void sync_caret_blink(bool reset_phase);
+    CaretBlink caret_blink_;
     std::wstring status_;
     bool status_sticky_ = false;
     int page_ = PageProcesses;
@@ -604,6 +616,8 @@ private:
     ULONGLONG last_history_flush_ms_ = 0;
     ULONGLONG last_link_publish_ms_ = 0;
     ULONGLONG last_cleaner_refresh_ms_ = 0;
+    ULONGLONG last_activity_tick_ = 0; // last mouse/key/tray/command interaction
+    ULONGLONG last_trim_tick_ = 0;     // last idle heap/working-set trim
 
     // page state (each page owns its struct in its own view header)
     ProcessesViewState processes_view_;

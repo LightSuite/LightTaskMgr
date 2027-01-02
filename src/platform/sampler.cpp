@@ -8,6 +8,7 @@
 #include <iterator>
 #include <dwmapi.h>
 #include <map>
+#include <psapi.h>
 #include <sddl.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -281,9 +282,12 @@ struct ProcessSampler::Impl {
         bool wow64 = false;
         bool elevated = false;
     };
-    std::unordered_map<uint32_t, PidMeta> pid_meta;
-    std::unordered_map<std::wstring, VersionMeta> version_cache;
-    std::unordered_map<std::wstring, std::wstring> sid_cache;
+    using PidMetaMap = std::unordered_map<uint32_t, PidMeta>;
+    using VersionCacheMap = std::unordered_map<std::wstring, VersionMeta>;
+    using SidCacheMap = std::unordered_map<std::wstring, std::wstring>;
+    PidMetaMap pid_meta;
+    VersionCacheMap version_cache;
+    SidCacheMap sid_cache;
 
     // Per-process GPU% supplied by the asynchronous performance sampler.
     std::unordered_map<uint32_t, double> gpu_percent;
@@ -305,7 +309,7 @@ struct ProcessSampler::Impl {
         const std::wstring account = lookup_sid_account(sid);
         sid_cache[sid_str] = account;
         if (sid_cache.size() > 4096)
-            sid_cache.clear();
+            SidCacheMap().swap(sid_cache); // release bucket array, not just entries
         return account;
     }
 
@@ -325,7 +329,7 @@ struct ProcessSampler::Impl {
                 auto vit = version_cache.find(key);
                 if (vit == version_cache.end()) {
                     if (version_cache.size() > 4096)
-                        version_cache.clear();
+                        VersionCacheMap().swap(version_cache);
                     vit = version_cache.emplace(key, read_version_info(meta.path)).first;
                 }
                 meta.description = vit->second.description;
@@ -444,7 +448,13 @@ struct ProcessSampler::Impl {
                         name = L"Unknown";
                 }
 
-                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                // PROCESS_VM_READ enables GetProcessMemoryInfo (lifetime peak
+                // working set); fall back to the limited query handle when the
+                // extra right is denied so every other field still works.
+                HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+                bool memory_query_ok = h != nullptr;
+                if (!h)
+                    h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
                 PidMeta& meta = meta_for(pid, start_ms, h, wall_ms);
 
                 // CPU%.
@@ -532,6 +542,14 @@ struct ProcessSampler::Impl {
                                     ? private_ws
                                     : static_cast<uint64_t>(spi->VirtualMemoryCounters.WorkingSetSize);
                 p.private_bytes = static_cast<uint64_t>(spi->PrivatePageCount);
+                // Lifetime peak working set: best effort, 0 means unavailable
+                // (access denied or protected process) and renders as "—".
+                if (memory_query_ok) {
+                    PROCESS_MEMORY_COUNTERS pmc{};
+                    pmc.cb = sizeof(pmc);
+                    if (GetProcessMemoryInfo(h, &pmc, sizeof(pmc)))
+                        p.peak_working_set = static_cast<uint64_t>(pmc.PeakWorkingSetSize);
+                }
                 p.cpu_percent = cpu_pct;
                 p.cpu_time_100ns = cpu_time;
                 p.disk_read_bps = read_bps;
@@ -566,8 +584,15 @@ struct ProcessSampler::Impl {
             else
                 ++it;
         }
-        if (pid_meta.size() > 8192)
-            pid_meta.clear();
+        if (pid_meta.size() > 8192) {
+            PidMetaMap().swap(pid_meta); // release oversized metadata bucket array
+        }
+        // A transiently huge process table must not keep its scratch buffer
+        // allocated forever; the normal working size is 512 KB.
+        if (buffer.size() > 2ULL * 1024 * 1024) {
+            std::vector<BYTE> fresh(512 * 1024);
+            buffer.swap(fresh);
+        }
 
         cpu_prev.swap(next_cpu);
         io_prev.swap(next_io);
@@ -631,8 +656,11 @@ void ProcessSampler::set_gpu_percent(const std::unordered_map<uint32_t, double>&
 void ProcessSampler::reset()
 {
     impl_->reset_baselines();
-    impl_->pid_meta.clear();
+    ProcessSampler::Impl::PidMetaMap().swap(impl_->pid_meta);
+    ProcessSampler::Impl::VersionCacheMap().swap(impl_->version_cache);
+    ProcessSampler::Impl::SidCacheMap().swap(impl_->sid_cache);
     impl_->snapshot = core::Snapshot{};
+    std::vector<BYTE>().swap(impl_->buffer);
 }
 
 } // namespace platform

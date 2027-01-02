@@ -23,21 +23,40 @@ namespace {
 
 const wchar_t* const kProcsCatNames[3] = { L"Apps", L"Background processes", L"Windows processes" };
 
-// Processes table column model (7 columns, index = column id).
-// Name (0) is always visible and fills the leftover width; columns 1..6 are
-// right-anchored with fixed logical widths (overridable per column).
-constexpr int kProcsColCount = 7;
-const wchar_t* const kProcsHeaders[kProcsColCount] = { L"NAME", L"STATUS", L"CPU", L"MEMORY", L"DISK", L"NETWORK", L"GPU" };
-const wchar_t* const kProcsMenuLabels[kProcsColCount] = { L"Name", L"Status", L"CPU", L"Memory", L"Disk", L"Network", L"GPU" };
-const int kProcsDefaultWidths[kProcsColCount] = { 0, 96, 64, 104, 84, 76, 58 };
-// Generous minimums: every column can be shrunk well below its default.
-const int kProcsMinWidths[kProcsColCount] = { 76, 40, 30, 44, 36, 44, 30 };
-const uint32_t kProcsDefaultMask = 0x7Fu;
-const core::ProcessSortKey kProcsSortKeys[kProcsColCount] = {
-    core::ProcessSortKey::Name,  core::ProcessSortKey::Status, core::ProcessSortKey::Cpu,
-    core::ProcessSortKey::Memory, core::ProcessSortKey::Disk,  core::ProcessSortKey::Net,
-    core::ProcessSortKey::Gpu
+// Processes table column model (9 slots, index = stable column id).
+// Name (0) is always visible and fills the leftover width; columns 2..8 are
+// numeric, right-aligned with fixed logical widths (overridable per column).
+// Slot 1 is the retired Status column: its id stays reserved so old persisted
+// masks/orders/widths keep mapping to the same columns; it is never visible.
+constexpr int kProcsColCount = 9;
+constexpr int kProcsStatusCol = 1; // retired; mask bit must stay clear
+const wchar_t* const kProcsHeaders[kProcsColCount] = {
+    L"NAME", L"", L"CPU", L"MEMORY", L"DISK", L"NETWORK", L"GPU", L"PEAK USAGE", L"CPU TIME"
 };
+const wchar_t* const kProcsMenuLabels[kProcsColCount] = {
+    L"Name", L"", L"CPU", L"Memory", L"Disk", L"Network", L"GPU", L"Peak usage", L"CPU time"
+};
+const int kProcsDefaultWidths[kProcsColCount] = { 0, 0, 64, 104, 84, 76, 58, 92, 84 };
+// Generous minimums: every column can be shrunk well below its default.
+const int kProcsMinWidths[kProcsColCount] = { 76, 44, 30, 44, 36, 44, 30, 44, 44 };
+// Name + CPU..GPU + Peak usage + CPU time (Status slot 1 stays clear).
+const uint32_t kProcsDefaultMask = 0x1FDu;
+const core::ProcessSortKey kProcsSortKeys[kProcsColCount] = {
+    core::ProcessSortKey::Name,        core::ProcessSortKey::Status, core::ProcessSortKey::Cpu,
+    core::ProcessSortKey::Memory,      core::ProcessSortKey::Disk,   core::ProcessSortKey::Net,
+    core::ProcessSortKey::Gpu,         core::ProcessSortKey::PeakWorkingSet,
+    core::ProcessSortKey::CpuTime
+};
+
+uint32_t procs_sanitize_mask(uint32_t mask)
+{
+    // Status slot can never come back from persisted settings.
+    mask &= ~(1u << kProcsStatusCol);
+    mask &= 0x1FFu;
+    if (mask == 0)
+        return kProcsDefaultMask;
+    return mask | 1u;
+}
 
 int procs_col_min_px(const MainWindow& w, int col)
 {
@@ -142,7 +161,7 @@ ProcsIconInfo procs_icon_for_group(const core::Snapshot& snap, const core::AppGr
 
 void procs_sync_settings(MainWindow& w, const ProcessesViewState& st)
 {
-    w.settings().process_col_mask = st.col_mask | 1u;
+    w.settings().process_col_mask = procs_sanitize_mask(st.col_mask);
     for (int i = 0; i < kProcsColCount; ++i) {
         w.settings().process_col_widths[i] = st.col_widths[i];
         w.settings().process_col_order[i] = st.col_order[i];
@@ -281,14 +300,12 @@ COLORREF procs_heat_color(const Theme& t, int col)
     case 4: return t.good;                           // Disk
     case 5: return t.warn;                           // Network
     case 6: return blend_color(t.accent, t.bad, 0.5); // GPU
+    case 7: return t.accent;                         // Peak usage
     default: return t.accent;
     }
 }
 
-COLORREF procs_eco_fg(const Theme& t) { return t.dark ? t.good : blend_color(t.good, t.text, 0.30); }
-COLORREF procs_eco_bg(const Theme& t) { return blend_color(t.card, t.good, t.dark ? 0.22 : 0.16); }
 COLORREF procs_warn_fg(const Theme& t) { return t.dark ? t.warn : blend_color(t.warn, t.text, 0.42); }
-COLORREF procs_warn_bg(const Theme& t) { return blend_color(t.card, t.warn, t.dark ? 0.24 : 0.18); }
 
 std::wstring procs_alert_text(const core::Alert& a)
 {
@@ -363,6 +380,18 @@ ProcsCell procs_group_cell(const MainWindow& w, const core::AppGroup& g, bool ne
         out.text = core::format_percent(a.gpu_percent, 0);
         out.pct = a.gpu_percent;
         break;
+    case 7:
+        if (a.peak_working_set == 0) {
+            out.text = L"\u2014";
+            out.known = false;
+        } else {
+            out.text = core::format_bytes(a.peak_working_set);
+            out.pct = procs_mem_pct(w, a.peak_working_set);
+        }
+        break;
+    case 8:
+        out.text = core::format_cpu_time(a.cpu_time_100ns);
+        break;
     default:
         break;
     }
@@ -401,30 +430,22 @@ ProcsCell procs_proc_cell(const MainWindow& w, const core::ProcessInfo& p, int c
         out.text = core::format_percent(p.gpu_percent, 0);
         out.pct = p.gpu_percent;
         break;
+    case 7:
+        if (p.peak_working_set == 0) {
+            out.text = L"\u2014";
+            out.known = false;
+        } else {
+            out.text = core::format_bytes(p.peak_working_set);
+            out.pct = procs_mem_pct(w, p.peak_working_set);
+        }
+        break;
+    case 8:
+        out.text = core::format_cpu_time(p.cpu_time_100ns);
+        break;
     default:
         break;
     }
     return out;
-}
-
-COLORREF procs_pb_fg(const Theme& t) { return t.dark ? t.accent : blend_color(t.accent, t.text, 0.35); }
-COLORREF procs_pb_bg(const Theme& t) { return blend_color(t.card, t.accent, t.dark ? 0.22 : 0.16); }
-
-void procs_draw_badges(Canvas& c, MainWindow& w, uint32_t flags, bool restrained, int right_x, int mid_y)
-{
-    const Theme& th = w.theme();
-    if ((flags & core::ProcessFlags::Suspended) != 0) {
-        int left = right_x;
-        w.paint_badge(c, right_x, mid_y, L"Suspended", procs_warn_fg(th), procs_warn_bg(th), &left);
-        right_x = left - c.s(4);
-    }
-    if ((flags & core::ProcessFlags::Efficient) != 0) {
-        int left = right_x;
-        w.paint_badge(c, right_x, mid_y, L"Eco", procs_eco_fg(th), procs_eco_bg(th), &left);
-        right_x = left - c.s(4);
-    }
-    if (restrained)
-        w.paint_badge(c, right_x, mid_y, L"Restrained", procs_pb_fg(th), procs_pb_bg(th), nullptr);
 }
 
 bool procs_filter_active(const MainWindow& w)
@@ -489,6 +510,18 @@ ProcsCell procs_tree_cell(const MainWindow& w, const core::TreeNode& node, int c
     case 6:
         out.text = core::format_percent(a.gpu_percent, 0);
         out.pct = a.gpu_percent;
+        break;
+    case 7:
+        if (a.peak_working_set == 0) {
+            out.text = L"\u2014";
+            out.known = false;
+        } else {
+            out.text = core::format_bytes(a.peak_working_set);
+            out.pct = procs_mem_pct(w, a.peak_working_set);
+        }
+        break;
+    case 8:
+        out.text = core::format_cpu_time(a.cpu_time_100ns);
         break;
     default:
         break;
@@ -858,6 +891,8 @@ void procs_build_model(MainWindow& w, ProcessesViewState& st)
             a.process_count += 1;
             a.thread_count += p.threads;
             a.handle_count += p.handles;
+            a.cpu_time_100ns += p.cpu_time_100ns;
+            a.peak_working_set = std::max(a.peak_working_set, p.peak_working_set);
         };
         for (const core::AppGroup& g : snap.groups) {
             if (g.pids.empty())
@@ -922,6 +957,8 @@ void procs_build_model(MainWindow& w, ProcessesViewState& st)
             g.aggregate.process_count = 1;
             g.aggregate.thread_count = p.threads;
             g.aggregate.handle_count = p.handles;
+            g.aggregate.cpu_time_100ns = p.cpu_time_100ns;
+            g.aggregate.peak_working_set = p.peak_working_set;
             const int ci = p.category == core::ProcessCategory::App ? 0
                            : (p.category == core::ProcessCategory::Background ? 1 : 2);
             cats[ci].push_back(g);
@@ -1036,14 +1073,20 @@ void procs_build(MainWindow& w, ProcessesViewState& st)
         // chosen a sort (including PID descending) it is preserved verbatim.
         if (!w.settings().process_sort_explicit && k == 1 && desc)
             k = static_cast<int>(core::ProcessSortKey::Cpu);
-        if (k >= 0 && k <= static_cast<int>(core::ProcessSortKey::Path)) {
+        // The Status column was removed: a persisted Status sort has no
+        // selectable header, so fall back to the default CPU descending view.
+        if (k == static_cast<int>(core::ProcessSortKey::Status)) {
+            k = static_cast<int>(core::ProcessSortKey::Cpu);
+            desc = true;
+        }
+        if (k >= 0 && k <= static_cast<int>(core::ProcessSortKey::CpuTime)) {
             st.sort_key = static_cast<core::ProcessSortKey>(k);
             st.sort_desc = desc;
         } else {
             st.sort_key = core::ProcessSortKey::Cpu;
             st.sort_desc = true;
         }
-        st.col_mask = collayout::sanitize_mask(w.settings().process_col_mask, kProcsDefaultMask, kProcsColCount);
+        st.col_mask = procs_sanitize_mask(w.settings().process_col_mask);
         st.widths_custom = false;
         for (int i = 0; i < kProcsColCount; ++i) {
             const int v = w.settings().process_col_widths[i];
@@ -1184,37 +1227,8 @@ int procs_measure_col_px(MainWindow& w, const ProcessesViewState& st, int col)
                                           w.s(6));
             }
             (void)extra;
-        } else if (col == 1) {
-            uint32_t flags = 0;
-            bool restrained = false;
-            if (row.kind == 1) {
-                flags = st.display_groups[static_cast<size_t>(row.group_index)].status_flags;
-                restrained = w.probalance_restrained(row.pid);
-            } else if (row.kind == 3) {
-                flags = st.tree.nodes[static_cast<size_t>(row.tree_node)].status_flags;
-                restrained = w.probalance_restrained(row.pid);
-            } else {
-                const core::ProcessInfo* p = core::find_process(snap, row.pid);
-                if (!p)
-                    continue;
-                flags = p->flags;
-                restrained = w.probalance_restrained(row.pid);
-            }
-            int bw = 0;
-            if ((flags & core::ProcessFlags::Suspended) != 0)
-                bw += static_cast<int>(text_measure(f.small_strong, L"Suspended").cx) + w.s(16);
-            if ((flags & core::ProcessFlags::Efficient) != 0) {
-                if (bw > 0)
-                    bw += w.s(4);
-                bw += static_cast<int>(text_measure(f.small_strong, L"Eco").cx) + w.s(16);
-            }
-            if (restrained) {
-                if (bw > 0)
-                    bw += w.s(4);
-                bw += static_cast<int>(text_measure(f.small_strong, L"Restrained").cx) + w.s(16);
-            }
-            if (bw > 0)
-                need = std::max(need, bw + w.s(12));
+        } else if (col == kProcsStatusCol) {
+            continue; // retired Status column: never visible
         } else if (row.kind == 1) {
             const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
             const std::wstring text = procs_group_cell(w, g, procs_net_known(snap, g), col).text;
@@ -1239,7 +1253,7 @@ int procs_measure_col_px(MainWindow& w, const ProcessesViewState& st, int col)
 void procs_autofit_column(MainWindow& w, ProcessesViewState& st, int col)
 {
     procs_build(w, st);
-    if (col < 0 || col >= kProcsColCount)
+    if (col < 0 || col >= kProcsColCount || col == kProcsStatusCol)
         return;
     if (col == 0 && (st.col_mask & 1u) == 0)
         return;
@@ -1270,8 +1284,8 @@ void procs_autofit_all(MainWindow& w, ProcessesViewState& st)
 
 void procs_toggle_column(MainWindow& w, ProcessesViewState& st, int col)
 {
-    if (col <= 0 || col >= kProcsColCount)
-        return; // Name is always visible
+    if (col <= 0 || col >= kProcsColCount || col == kProcsStatusCol)
+        return; // Name is always visible; Status is retired
     st.col_mask ^= (1u << col);
     st.col_mask |= 1u;
     procs_sync_settings(w, st);
@@ -1284,12 +1298,25 @@ void procs_show_columns_menu(MainWindow& w, ProcessesViewState& st, POINT screen
     HWND hwnd = w.hwnd();
     if (!hwnd)
         return;
-    const int cmd = collayout::columns_popup_menu(hwnd, w.theme(), w.fonts(), w.dpi(), kProcsMenuLabels,
-                                                  kProcsColCount, st.col_mask, screen_pt);
+    // Build a menu without the retired Status slot; menu indices map back to
+    // the stable column ids so persisted masks/orders stay compatible.
+    const wchar_t* labels[kProcsColCount] = {};
+    int col_of_item[kProcsColCount] = {};
+    int item_count = 0;
+    for (int i = 0; i < kProcsColCount; ++i) {
+        if (i == kProcsStatusCol || !kProcsMenuLabels[i] || kProcsMenuLabels[i][0] == L'\0')
+            continue;
+        labels[item_count] = kProcsMenuLabels[i];
+        col_of_item[item_count] = i;
+        ++item_count;
+    }
+    const int cmd = collayout::columns_popup_menu(hwnd, w.theme(), w.fonts(), w.dpi(), labels,
+                                                  item_count, st.col_mask, screen_pt);
     if (cmd == 0)
         return;
-    if (cmd >= static_cast<int>(collayout::kMenuColBase) && cmd < static_cast<int>(collayout::kMenuColBase) + kProcsColCount) {
-        procs_toggle_column(w, st, cmd - static_cast<int>(collayout::kMenuColBase));
+    if (cmd >= static_cast<int>(collayout::kMenuColBase) &&
+        cmd < static_cast<int>(collayout::kMenuColBase) + item_count) {
+        procs_toggle_column(w, st, col_of_item[cmd - static_cast<int>(collayout::kMenuColBase)]);
     } else if (cmd == static_cast<int>(collayout::kMenuAutoFitAll)) {
         procs_autofit_all(w, st);
     } else if (cmd == static_cast<int>(collayout::kMenuResetDefaults)) {
@@ -1540,7 +1567,7 @@ void procs_export_csv(MainWindow& w, ProcessesViewState& st)
 {
     procs_build(w, st);
     std::wstring csv;
-    csv += L"Category,Name,PID,Status,CPU %,Memory bytes,Disk bytes/s,Network known,Network bytes/s,GPU %\r\n";
+    csv += L"Category,Name,PID,Status,CPU %,Memory bytes,Disk bytes/s,Network known,Network bytes/s,GPU %,Peak usage bytes,CPU time 100ns\r\n";
     const core::Snapshot& snap = w.snapshot();
     for (const ProcessesViewState::Row& row : st.rows) {
         if (row.kind == 0)
@@ -1550,7 +1577,7 @@ void procs_export_csv(MainWindow& w, ProcessesViewState& st)
         uint32_t pid = row.pid;
         std::wstring status;
         double cpu = 0.0, gpu = 0.0;
-        uint64_t mem = 0, disk = 0, net = 0;
+        uint64_t mem = 0, disk = 0, net = 0, peak = 0, cpu_time = 0;
         bool net_known = false;
         if (row.kind == 1) {
             const core::AppGroup& g = st.display_groups[static_cast<size_t>(row.group_index)];
@@ -1564,6 +1591,8 @@ void procs_export_csv(MainWindow& w, ProcessesViewState& st)
             net = g.aggregate.net_sent_bps + g.aggregate.net_recv_bps;
             net_known = procs_net_known(snap, g);
             gpu = g.aggregate.gpu_percent;
+            peak = g.aggregate.peak_working_set;
+            cpu_time = g.aggregate.cpu_time_100ns;
         } else if (row.kind == 3) {
             // Export each process's own values; aggregated parent-row metrics
             // would double-count descendants when summed in a spreadsheet.
@@ -1580,6 +1609,8 @@ void procs_export_csv(MainWindow& w, ProcessesViewState& st)
             net = p.net_sent_bps + p.net_recv_bps;
             net_known = p.net_known;
             gpu = p.gpu_percent;
+            peak = p.peak_working_set;
+            cpu_time = p.cpu_time_100ns;
         } else {
             const core::ProcessInfo* p = core::find_process(snap, row.pid);
             if (!p)
@@ -1593,11 +1624,14 @@ void procs_export_csv(MainWindow& w, ProcessesViewState& st)
             net = p->net_sent_bps + p->net_recv_bps;
             net_known = p->net_known;
             gpu = p->gpu_percent;
+            peak = p->peak_working_set;
+            cpu_time = p->cpu_time_100ns;
         }
         csv += procs_csv_field(cat) + L"," + procs_csv_field(name) + L"," + std::to_wstring(pid) + L"," +
                procs_csv_field(status) + L"," + core::format_percent(cpu, 1) + L"," + std::to_wstring(mem) + L"," +
                std::to_wstring(disk) + L"," + (net_known ? L"1" : L"0") + L"," +
-               (net_known ? std::to_wstring(net) : std::wstring()) + L"," + core::format_percent(gpu, 1) + L"\r\n";
+               (net_known ? std::to_wstring(net) : std::wstring()) + L"," + core::format_percent(gpu, 1) + L"," +
+               std::to_wstring(peak) + L"," + std::to_wstring(cpu_time) + L"\r\n";
     }
     const std::wstring file_name = L"processes_" + procs_timestamp() + L".csv";
     std::wstring path;
@@ -1733,18 +1767,17 @@ void procs_handle_action(MainWindow& w, ProcessesViewState& st, int cmd, const P
         if (sel.valid)
             w.do_add_rule_for_process_id(sel.identity());
         break;
+    case 30:
+        w.set_always_on_top(!w.settings().always_on_top);
+        break;
     default:
         break;
     }
 }
 
-void procs_show_popup(MainWindow& w, ProcessesViewState& st, POINT screen_pt)
+std::vector<ThemedMenuSpec> procs_menu_specs(MainWindow& w, const ProcsSel& sel,
+                                             const std::vector<ProcsSel>& list)
 {
-    HWND hwnd = w.hwnd();
-    if (!hwnd)
-        return;
-    const ProcsSel sel = procs_resolve_selection(w, st);
-    const std::vector<ProcsSel> list = procs_resolve_selection_list(w, st);
     bool any_actionable = false;
     for (const ProcsSel& s : list) {
         if (!s.is_protected)
@@ -1778,6 +1811,20 @@ void procs_show_popup(MainWindow& w, ProcessesViewState& st, POINT screen_pt)
         specs.emplace_back(L"", 0, true);
     }
     specs.emplace_back(L"Export CSV", 8);
+    if (!specs.empty())
+        specs.emplace_back(L"", 0, true);
+    specs.emplace_back(L"Always on top", 30, false, w.settings().always_on_top);
+    return specs;
+}
+
+void procs_show_popup(MainWindow& w, ProcessesViewState& st, POINT screen_pt)
+{
+    HWND hwnd = w.hwnd();
+    if (!hwnd)
+        return;
+    const ProcsSel sel = procs_resolve_selection(w, st);
+    const std::vector<ProcsSel> list = procs_resolve_selection_list(w, st);
+    const std::vector<ThemedMenuSpec> specs = procs_menu_specs(w, sel, list);
     const int cmd = show_themed_menu(hwnd, w.theme(), w.fonts(), w.dpi(), screen_pt, specs);
     if (cmd != 0)
         procs_handle_action(w, st, cmd, sel, &list);
@@ -1788,12 +1835,14 @@ void procs_sort_by(MainWindow& w, ProcessesViewState& st, int col)
     core::ProcessSortKey key = core::ProcessSortKey::Name;
     switch (col) {
     case 0: key = core::ProcessSortKey::Name; break;
-    case 1: key = core::ProcessSortKey::Status; break;
+    case kProcsStatusCol: return; // retired Status column is not clickable
     case 2: key = core::ProcessSortKey::Cpu; break;
     case 3: key = core::ProcessSortKey::Memory; break;
     case 4: key = core::ProcessSortKey::Disk; break;
     case 5: key = core::ProcessSortKey::Net; break;
     case 6: key = core::ProcessSortKey::Gpu; break;
+    case 7: key = core::ProcessSortKey::PeakWorkingSet; break;
+    case 8: key = core::ProcessSortKey::CpuTime; break;
     default: return;
     }
     if (st.sort_key == key) {
@@ -2072,11 +2121,8 @@ void MainWindow::paint_processes(Canvas& c)
                 const std::wstring label = g.display_name.empty() ? g.name : g.display_name;
                 c.text(fonts_.body, label, RECT{ nl.text_left, y, st.col_rects[0].right - s(6), y + h },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
-                if ((st.col_mask & (1u << 1)) != 0)
-                    procs_draw_badges(c, *this, g.status_flags, probalance_restrained(row.pid),
-                                      st.col_rects[1].right - s(8), y + h / 2);
                 const bool net_known = procs_net_known(snapshot_, g);
-                for (int col = 2; col <= 6; ++col) {
+                for (int col = 2; col < kProcsColCount; ++col) {
                     if ((st.col_mask & (1u << col)) == 0)
                         continue;
                     const ProcsCell v = procs_group_cell(*this, g, net_known, col);
@@ -2102,10 +2148,7 @@ void MainWindow::paint_processes(Canvas& c)
                 const std::wstring label = p.name.empty() ? p.display_name : p.name;
                 c.text(fonts_.small, label, RECT{ nl.text_left, y, st.col_rects[0].right - s(6), y + h },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
-                if ((st.col_mask & (1u << 1)) != 0)
-                    procs_draw_badges(c, *this, node.status_flags, probalance_restrained(row.pid),
-                                      st.col_rects[1].right - s(8), y + h / 2);
-                for (int col = 2; col <= 6; ++col) {
+                for (int col = 2; col < kProcsColCount; ++col) {
                     if ((st.col_mask & (1u << col)) == 0)
                         continue;
                     const ProcsCell v = procs_tree_cell(*this, node, col);
@@ -2124,10 +2167,7 @@ void MainWindow::paint_processes(Canvas& c)
                 const std::wstring label = p->name.empty() ? p->display_name : p->name;
                 c.text(fonts_.small, label, RECT{ nl.text_left, y, st.col_rects[0].right - s(6), y + h },
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX, th.text);
-                if ((st.col_mask & (1u << 1)) != 0)
-                    procs_draw_badges(c, *this, p->flags, probalance_restrained(row.pid),
-                                      st.col_rects[1].right - s(8), y + h / 2);
-                for (int col = 2; col <= 6; ++col) {
+                for (int col = 2; col < kProcsColCount; ++col) {
                     if ((st.col_mask & (1u << col)) == 0)
                         continue;
                     const ProcsCell v = procs_proc_cell(*this, *p, col);

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <malloc.h>
 #include <thread>
 
 #include <objbase.h>
@@ -11,6 +12,7 @@
 
 #include "../app_version.h"
 #include "../core/file_lock.h"
+#include "../core/memory_trim.h"
 #include "../core/ui_scale.h"
 #include "../platform/lightlink.h"
 #include "../platform/process_actions.h"
@@ -223,7 +225,7 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = instance;
     wc.hIcon = icon_big_;
@@ -269,6 +271,7 @@ bool MainWindow::create(HINSTANCE instance, bool start_minimized, bool start_sil
         ShowWindow(hwnd_, settings_.window_maximized ? SW_SHOWMAXIMIZED : SW_SHOW);
         UpdateWindow(hwnd_);
     }
+    apply_always_on_top();
     // Allow an unelevated launcher/second instance to wake or quit this
     // elevated instance (--quit and the single-instance show path).
     ChangeWindowMessageFilterEx(hwnd_, WM_APP_SHOW, MSGFLT_ALLOW, nullptr);
@@ -321,6 +324,9 @@ void MainWindow::open_show()
     }
     if (GetForegroundWindow() != hwnd_)
         SwitchToThisWindow(hwnd_, TRUE);
+    // Re-apply after the foreground fallback above (which cycles topmost) and
+    // after restore/show so the persisted always-on-top state stays in sync.
+    apply_always_on_top();
     sync_presence();
     if (deferred_done_ && hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -357,6 +363,7 @@ void MainWindow::clear_search_filter()
         search_edit_.clear();
         focus_ = FocusNone;
         search_edit_.active = false;
+        sync_caret_blink(false);
     }
 }
 
@@ -379,19 +386,67 @@ void MainWindow::sync_presence()
         if (hwnd_)
             InvalidateRect(hwnd_, nullptr, FALSE);
     } else {
-        // Parked in tray or minimized: release touched pages and stop graphs.
-        trim_working_set();
+        // Parked in tray or minimized: stop graphs; the throttled idle trim
+        // timer compacts the heap/working set after the quiet period.
     }
     update_perf_activity();
 }
 
+void MainWindow::note_user_activity()
+{
+    last_activity_tick_ = GetTickCount64();
+}
+
+bool MainWindow::trim_busy() const
+{
+    if (finder_view_.busy)
+        return true; // background file-lock scan
+    if (boost_pending_ || shell_toggle_busy_)
+        return true; // LightCleaner boost / Explorer integration worker
+    if (update_state_ == UpdateUiState::Checking || update_state_ == UpdateUiState::Downloading ||
+        update_state_ == UpdateUiState::Installing)
+        return true;
+    if (quick_panel_open_)
+        return true; // tray flyout is visible/interactive
+    // Modal dialogs, prompts and menus disable their owner window.
+    if (hwnd_ && !IsWindowEnabled(hwnd_))
+        return true;
+    return false;
+}
+
+void MainWindow::compact_idle_buffers()
+{
+    // Release capacity slack only when a container is far larger than its
+    // live elements, so steady-state sampling never reallocates.
+    auto shrink = [](auto& v) {
+        if (v.capacity() > 256 && v.capacity() > v.size() * 2 + 64)
+            v.shrink_to_fit();
+    };
+    shrink(snapshot_.processes);
+    shrink(snapshot_.groups);
+    shrink(snapshot_.windows);
+    shrink(processes_view_.rows);
+    shrink(processes_view_.display_groups);
+    shrink(processes_view_.tree.nodes);
+    shrink(processes_view_.tree.rows);
+    shrink(history_);
+    shrink(services_);
+    shrink(startup_);
+    shrink(user_sessions_);
+    shrink(finder_view_.entries);
+    shrink(rules_view_.rows);
+}
+
 void MainWindow::trim_working_set()
 {
-    // Called only when the app is parked in the tray (hide-to-tray or
-    // --minimized start): releases touched pages so idle tray memory is small;
-    // Windows pages them back in on the next show.
+    // Idle footprint: compact the heap and release touched pages; Windows
+    // pages the UI/data back in on demand without changing behavior.
+    compact_idle_buffers();
+    _heapmin();
+    HeapCompact(GetProcessHeap(), 0);
     HANDLE proc = GetCurrentProcess();
     SetProcessWorkingSetSize(proc, static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    last_trim_tick_ = GetTickCount64();
 }
 
 LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -411,6 +466,26 @@ LRESULT CALLBACK MainWindow::wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
 
 LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
 {
+    switch (msg) {
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_MOUSEWHEEL:
+    case WM_KEYDOWN:
+    case WM_CHAR:
+    case WM_TRAYICON:
+    case WM_APP_SHOW:
+    case WM_APP_SHELL_REQUEST:
+    case WM_APP_DIRECT_ACTION:
+    case WM_DROPFILES:
+        note_user_activity();
+        break;
+    default:
+        break;
+    }
     switch (msg) {
     case WM_CREATE:
         return on_create(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd_, GWLP_HINSTANCE))) ? 0 : -1;
@@ -475,6 +550,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
                     sync_ui_scale(nullptr, false);
             }
             save_window_placement(true);
+            apply_always_on_top();
         }
         return 0;
     case WM_DPICHANGED: {
@@ -493,6 +569,7 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         return 0;
     }
     case WM_SETTINGCHANGE:
+        caret_blink_.sync_setting(hwnd_, TimerCaret);
         if (lparam && wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"WorkArea") == 0) {
             sync_ui_scale(nullptr, false);
             return 0;
@@ -524,6 +601,16 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
         POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
         SetCapture(hwnd_);
         on_lbutton_down(pt);
+        sync_caret_blink(true);
+        return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        POINT pt{ GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam) };
+        SetCapture(hwnd_);
+        if (on_lbutton_dblclk(pt))
+            sync_caret_blink(true);
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
     case WM_LBUTTONUP: {
@@ -546,9 +633,11 @@ LRESULT MainWindow::handle_message(UINT msg, WPARAM wparam, LPARAM lparam)
     }
     case WM_KEYDOWN:
         on_key_down(static_cast<UINT>(wparam));
+        sync_caret_blink(true);
         return 0;
     case WM_CHAR:
         on_char(static_cast<wchar_t>(wparam));
+        sync_caret_blink(true);
         return 0;
     case WM_TIMER:
         on_timer(static_cast<UINT_PTR>(wparam));
@@ -765,12 +854,12 @@ void MainWindow::run_deferred_init()
     last_history_flush_ms_ = now;
     last_link_publish_ms_ = now;
     last_cleaner_refresh_ms_ = now;
+    last_activity_tick_ = now;
+    last_trim_tick_ = 0;
+    SetTimer(hwnd_, TimerTrim, 5000, nullptr);
     present_ = vis;
-    if (vis) {
+    if (vis)
         update_perf_activity();
-    } else if (!silent_) {
-        trim_working_set(); // started minimized: park light in the tray
-    }
     InvalidateRect(hwnd_, nullptr, FALSE);
     apply_pending_shell_request();
 }
@@ -1104,6 +1193,48 @@ void MainWindow::save_window_placement(bool persist)
         persist_settings();
 }
 
+void MainWindow::apply_always_on_top()
+{
+    if (!hwnd_)
+        return;
+    SetWindowPos(hwnd_, settings_.always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void MainWindow::set_always_on_top(bool on)
+{
+    settings_.always_on_top = on;
+    apply_always_on_top();
+    persist_settings();
+    set_status(on ? L"Always on top enabled." : L"Always on top disabled.");
+}
+
+bool MainWindow::caret_field_focused() const
+{
+    if (lt_.search_visible && focus_ == FocusSearch && search_edit_.active)
+        return true;
+    if (page_ == PageFinder && finder_view_.path_focused && finder_view_.path_edit.active)
+        return true;
+    if (page_ == PageRules && rules_view_.form_active &&
+        (rules_view_.match_edit.active || rules_view_.affinity_edit.active))
+        return true;
+    return false;
+}
+
+void MainWindow::sync_caret_blink(bool reset_phase)
+{
+    const bool focused = caret_field_focused();
+    if (!focused) {
+        caret_blink_.disarm(hwnd_, TimerCaret);
+        return;
+    }
+    if (reset_phase || !caret_blink_.active || !hwnd_) {
+        caret_blink_.arm(hwnd_, TimerCaret);
+    } else if (caret_blink_.interval_ms != system_caret_blink_ms()) {
+        caret_blink_.sync_setting(hwnd_, TimerCaret);
+    }
+}
+
 void MainWindow::on_destroy()
 {
     closing_ = true;
@@ -1114,6 +1245,8 @@ void MainWindow::on_destroy()
     KillTimer(hwnd_, TimerTick);
     KillTimer(hwnd_, TimerStatus);
     KillTimer(hwnd_, TimerTrayClick);
+    KillTimer(hwnd_, TimerTrim);
+    caret_blink_.disarm(hwnd_, TimerCaret);
     if (finder_cancel_)
         finder_cancel_->store(true);
     apply_probalance_restore_on_exit();
@@ -1330,6 +1463,7 @@ void MainWindow::switch_page(int page)
     }
     update_perf_activity();
     relayout();
+    sync_caret_blink(false);
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1510,7 +1644,12 @@ void MainWindow::on_lbutton_down(POINT pt)
     if (lt_.search_visible && rect_contains(lt_.search, pt)) {
         focus_ = FocusSearch;
         search_edit_.active = true;
-        search_edit_.select_all_text();
+        // Single click places the caret under the pointer (clearing any
+        // selection); double click selects all (see on_lbutton_dblclk).
+        const size_t c = text_edit_caret_from_x(fonts_.body, search_edit_, lt_.search, pt.x, dpi_);
+        search_edit_.caret = search_edit_.anchor = c;
+        // Show the caret immediately in its visible phase on the first click.
+        sync_caret_blink(true);
         if (hwnd_)
             InvalidateRect(hwnd_, nullptr, FALSE);
         return;
@@ -1541,6 +1680,53 @@ void MainWindow::on_lbutton_down(POINT pt)
     }
     if (hwnd_)
         InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+bool MainWindow::on_lbutton_dblclk(POINT pt)
+{
+    // Double click in any editable field selects its entire text; the single
+    // click that preceded it already focused the field and placed the caret.
+    if (lt_.search_visible && rect_contains(lt_.search, pt)) {
+        focus_ = FocusSearch;
+        search_edit_.active = true;
+        search_edit_.select_all_text();
+        sync_caret_blink(true);
+        return true;
+    }
+    if (page_ == PageFinder) {
+        FinderViewState& st = finder_view_;
+        if (st.path_field.right > st.path_field.left && rect_contains(st.path_field, pt)) {
+            st.path_focused = true;
+            st.path_edit.active = true;
+            st.path_edit.select_all_text();
+            sync_caret_blink(true);
+            return true;
+        }
+    } else if (page_ == PageRules) {
+        RulesViewState& st = rules_view_;
+        if (st.form_active) {
+            if (st.field_match.right > st.field_match.left && rect_contains(st.field_match, pt)) {
+                st.form_focus = 0;
+                st.match_edit.active = true;
+                st.affinity_edit.active = false;
+                st.match_edit.select_all_text();
+                sync_caret_blink(true);
+                return true;
+            }
+            if (st.field_affinity.right > st.field_affinity.left && rect_contains(st.field_affinity, pt)) {
+                st.form_focus = 1;
+                st.affinity_edit.active = true;
+                st.match_edit.active = false;
+                st.affinity_edit.select_all_text();
+                sync_caret_blink(true);
+                return true;
+            }
+        }
+    }
+    // Non-field double clicks reuse the normal press handling so divider
+    // auto-fit and row actions keep working.
+    on_lbutton_down(pt);
+    return false;
 }
 
 void MainWindow::on_lbutton_up(POINT pt)
@@ -1729,6 +1915,12 @@ void MainWindow::on_char(wchar_t ch)
 
 void MainWindow::on_timer(UINT_PTR id)
 {
+    if (id == TimerCaret) {
+        caret_blink_.advance(hwnd_, TimerCaret);
+        if (hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
     if (id == TimerStatus) {
         if (!status_sticky_ && !status_.empty()) {
             status_.clear();
@@ -1745,6 +1937,15 @@ void MainWindow::on_timer(UINT_PTR id)
             // (Light family pattern); double click opens the main window.
             show_tray_quick_panel();
         }
+        return;
+    }
+    if (id == TimerTrim) {
+        // Idle footprint: hidden/minimized after ~3-5 s, visible after 15 s
+        // without input, at most once per 30 s and never while busy.
+        const ULONGLONG now = GetTickCount64();
+        const bool hidden = !hwnd_ || !IsWindowVisible(hwnd_) || IsIconic(hwnd_) != FALSE;
+        if (core::should_trim_working_set(now, last_activity_tick_, last_trim_tick_, hidden, trim_busy()))
+            trim_working_set();
         return;
     }
     if (id != TimerTick)
@@ -1786,6 +1987,8 @@ void MainWindow::on_timer(UINT_PTR id)
             flush_history();
         last_history_flush_ms_ = now;
     }
+    // Keep the caret timer in sync with focus changes and system settings.
+    sync_caret_blink(false);
     if (hwnd_ && (shown || quick) && repaint)
         InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -1968,7 +2171,8 @@ void MainWindow::draw_header(Canvas& c)
     if (lt_.search_visible) {
         draw_text_edit(c, fonts_.body, search_edit_, lt_.search, theme_.text, theme_.text2,
                        L"Search name, PID, cpu>20, mem>500 \u2026", focus_ == FocusSearch,
-                       theme_.control, focus_ == FocusSearch ? theme_.accent : theme_.border, theme_.accent);
+                       theme_.control, focus_ == FocusSearch ? theme_.accent : theme_.border, theme_.accent,
+                       caret_blink_.visible);
     }
 
     // LightCleaner pill (accent chip; busy state shows a sync glyph and is
@@ -2744,6 +2948,7 @@ void MainWindow::delete_history()
     if (r != 0)
         return;
     history_.clear();
+    history_.shrink_to_fit();
     history_dirty_ = true;
     flush_history();
     set_status(L"Usage history deleted.");

@@ -37,9 +37,17 @@ int draw_wrapped(Canvas& c, const UiFont& font, const std::wstring& text, RECT r
 int measure_wrapped(Canvas& c, const UiFont& font, const std::wstring& text, int width, int line_height);
 
 // Draws a single-line text field with placeholder, selection and caret.
+// caret_visible is the focused field's blink phase (only the focused editable
+// field blinks; the border/selection stay while the caret is in its off half).
 void draw_text_edit(Canvas& c, const UiFont& font, const TextEdit& edit, RECT rect,
                     COLORREF text_color, COLORREF hint_color, const std::wstring& placeholder,
-                    bool focused, COLORREF bg, COLORREF border, COLORREF accent);
+                    bool focused, COLORREF bg, COLORREF border, COLORREF accent,
+                    bool caret_visible = true);
+
+// Maps a client x inside the field rect to the caret index for a single left
+// click, using the same inner inset, font metrics and horizontal scroll as
+// draw_text_edit so the caret lands under the pointer at any scroll offset.
+size_t text_edit_caret_from_x(const UiFont& font, const TextEdit& edit, RECT rect, int x, int dpi);
 
 // Vertical scrollbar. offset is the first visible row, total/visible are row
 // counts. The gutter is part of track (already inset by the caller).
